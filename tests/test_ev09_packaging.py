@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parents[1]
 PYPROJECT = ROOT / "pyproject.toml"
@@ -135,6 +136,24 @@ class TestEv09SkepticAllExtraCoverage:
         assert block is not None
         for req in re.findall(r'"([^"]+)"', block.group(1)):
             Requirement(req)  # raises InvalidRequirement on drift
+
+
+class TestExtractionExtrasKeepNumpy1:
+    """medspacy resolves spaCy 3.7 below Python 3.12, and those wheels are
+    built against NumPy 1.x. Left alone, a resolver that maximizes NumPy
+    pairs spaCy with thinc 8.2.4, the last release without a NumPy cap:
+    consistent on paper, broken at import ("numpy.dtype size changed").
+    Every extra that pulls in medspacy keeps NumPy below 2 there."""
+
+    @pytest.mark.parametrize("extra", ["extraction", "all", "dev"])
+    def test_extra_keeps_numpy_below_2_before_python_312(self, extra):
+        tomllib = pytest.importorskip("tomllib")  # stdlib from Python 3.11
+        extras = tomllib.loads(_pyproject_text())["project"]["optional-dependencies"]
+        requirements = [Requirement(line) for line in extras[extra]]
+        assert any(req.name == "medspacy" for req in requirements)
+        numpy = [req for req in requirements if req.name == "numpy"]
+        assert [str(req.specifier) for req in numpy] == ["<2"]
+        assert str(numpy[0].marker) == 'python_version < "3.12"'
 
 
 class TestEv09HistorianExtractDocsKwargs:

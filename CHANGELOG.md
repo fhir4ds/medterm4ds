@@ -54,13 +54,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process no longer exists, dropping that refresh's partial download. A
   refresh that is still running is left alone. On Windows a leftover is
   never restored (the process check is POSIX-only).
+- **Extraction installs on Python <= 3.11.** The extras that pull in
+  medspacy (`extraction`, `all`, `dev`) now pin
+  `numpy<2; python_version < "3.12"`. medspacy resolves spaCy 3.7 there,
+  whose wheels are built against NumPy 1.x, and a resolver that maximizes
+  NumPy pairs it with thinc 8.2.4, the last release that does not cap
+  NumPy: consistent on paper, but `import medspacy` fails at runtime with
+  "numpy.dtype size changed". With the pin a fresh resolution takes numpy
+  1.26.4 and thinc 8.2.5. Extraction tests (313) pass on Python 3.10 with
+  transformers 5.15.0 / torch 2.7.1 / faiss-cpu 1.14.3 / gliner 0.2.30.
+  uv.lock changes only NumPy below 3.12 (1.26.4); 3.12 and up keep 2.4.6.
 
 ### Notes
 
-- **Extraction on Python <= 3.11 with NumPy 2 is still unsupported**,
-  independently of transformers: medspacy resolves spaCy 3.7 there, whose
-  wheels are built against NumPy 1.x, so `import medspacy` fails with
-  "numpy.dtype size changed". Search and hybrid are unaffected.
+- **An environment on Python <= 3.11 that already carries NumPy 2 cannot
+  import medspacy until its packages are reinstalled under the pin above.**
+  Upgrading medterm4ds alone does not change installed versions (the
+  shared dev user-site is such an environment). Search and hybrid are
+  unaffected.
 
 ## [0.0.14] - 2026-11-21
 
