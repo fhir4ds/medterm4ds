@@ -38,6 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from medterm4ds.core.env import env_str
+
 logger = logging.getLogger(__name__)
 
 ATHENA_DIRNAME = "athena"
@@ -234,7 +236,7 @@ def download(
             repo_type="model",
             local_dir=str(tmp),
             allow_patterns=patterns,
-            token=token if token is not None else os.getenv("HF_TOKEN"),
+            token=token if token is not None else env_str("HF_TOKEN"),
         )
         validate_manifest(_read_manifest(tmp), tmp, rel)
         _check_files(tmp)

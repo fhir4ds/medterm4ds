@@ -33,6 +33,7 @@ from types import MappingProxyType
 from typing import Any
 
 from medterm4ds.core import paths as _paths
+from medterm4ds.core.env import env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.core.normalize import SOURCE_LABELS, expand_source_aliases
 from medterm4ds.core.paths import env_pin, terminology_root
@@ -369,7 +370,7 @@ def _hf_download(allow_patterns: list[str]) -> None:
         repo_type="model",
         local_dir=str(_CACHE_DIR),
         allow_patterns=allow_patterns,
-        token=os.getenv("HF_TOKEN"),
+        token=env_str("HF_TOKEN"),
     )
     # Provenance marker so cache-info/refresh can report WHAT the cache
     # holds without trusting mtimes or file contents.
@@ -436,7 +437,7 @@ def _hf_download_atomic(
         repo_type="model",
         local_dir=str(tmp_root),
         allow_patterns=allow_patterns,
-        token=os.getenv("HF_TOKEN"),
+        token=env_str("HF_TOKEN"),
     )
     if unit_subpath is None:
         atomic_rename_dir(tmp_root / family, target_root / family)
@@ -448,8 +449,6 @@ def _hf_download_atomic(
 
 def _remote_latest_data_revision() -> str:
     """Latest data revision published on the HF repo's main branch."""
-    import os as _os
-
     try:
         from huggingface_hub import HfApi
     except ImportError:
@@ -457,7 +456,7 @@ def _remote_latest_data_revision() -> str:
             "huggingface_hub is required to resolve the latest data "
             "revision. Install with: pip install huggingface_hub"
         ) from None
-    api = HfApi(token=_os.getenv("HF_TOKEN"))
+    api = HfApi(token=env_str("HF_TOKEN"))
     files = api.list_repo_files(_HF_REPO_ID, repo_type="model", revision="main")
     revs = [
         m.group(1)

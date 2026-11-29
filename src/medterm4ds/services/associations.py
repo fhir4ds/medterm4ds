@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from medterm4ds.core.env import env_str
 from medterm4ds.engines.fhir import system_to_fhir_uri
 
 logger = logging.getLogger(__name__)
@@ -520,7 +521,7 @@ def download(cache_root: Path, *, rel: str | None = None) -> Path:
             repo_type="model",
             local_dir=str(tmp),
             allow_patterns=patterns,
-            token=os.getenv("HF_TOKEN"),
+            token=env_str("HF_TOKEN"),
         )
         validate_manifest(_read_manifest(tmp), tmp, rel)
         if not graph_file(tmp, rel).is_file():

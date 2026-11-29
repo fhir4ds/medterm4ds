@@ -29,6 +29,8 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from medterm4ds.core.env import env_str
+
 logger = logging.getLogger(__name__)
 
 TERMINOLOGY_DIRNAME = "terminology"
@@ -318,7 +320,7 @@ def download(
         repo_type="model",
         local_dir=str(tmp),
         allow_patterns=patterns,
-        token=os.getenv("HF_TOKEN"),
+        token=env_str("HF_TOKEN"),
     )
     base.parent.mkdir(parents=True, exist_ok=True)
     if base.exists():

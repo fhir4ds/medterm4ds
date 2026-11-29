@@ -13,6 +13,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from medterm4ds.core.env import env_str
+
 ARTIFACT_FAMILIES = ("canonical", "semantic", "lexical")
 
 PROVENANCE_FILENAME = "artifact_provenance.json"
@@ -402,7 +404,7 @@ def cache_refresh(
             repo_type="model",
             local_dir=str(staging),
             allow_patterns=patterns,
-            token=os.getenv("HF_TOKEN"),
+            token=env_str("HF_TOKEN"),
         )
         missing = [fam for fam in families if not (staging / fam).is_dir()]
         if missing:
@@ -473,9 +475,7 @@ def cache_list_remote() -> dict[str, Any]:
             "huggingface_hub is required for cache-list. "
             "Install with: pip install huggingface_hub"
         ) from None
-    import os
-
-    api = HfApi(token=os.getenv("HF_TOKEN"))
+    api = HfApi(token=env_str("HF_TOKEN"))
     refs = api.list_repo_refs(_search._HF_REPO_ID, repo_type="model")
     return {
         "repo_id": _search._HF_REPO_ID,
