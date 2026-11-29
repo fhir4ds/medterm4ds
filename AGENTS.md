@@ -2,7 +2,7 @@
 
 Clinical terminology layer for the fhir4ds stack: lexical + semantic + canonical
 serving over UMLS-derived vocabularies, shipped on PyPI as `medterm4ds`
-(v0.0.13). Consumed by fhir4ds (pinned dep) and the canonical curation team.
+(v0.0.14). Consumed by fhir4ds (pinned dep) and the canonical curation team.
 
 ## Layout
 - `src/medterm4ds/` — the library (lexical/semantic/canonical serving, embedding
@@ -15,10 +15,25 @@ serving over UMLS-derived vocabularies, shipped on PyPI as `medterm4ds`
   duplicate GLiNER/HF-download storms — fleet rule, medterm4ds iter-107/110)
 
 ## Commands
-- Install: `pip install -e .` (or `pip install medterm4ds==0.0.13` for released)
-- Test: `pytest -x` (serial; see the one-gate rule)
+- Install: `.venv/bin/uv sync --frozen --extra dev` (or `pip install medterm4ds==0.0.14` for released)
+- Test: `.venv/bin/python -m pytest -x` (serial; see the one-gate rule). The gate
+  runs in the repo's lock-built `.venv` (uv-managed CPython 3.13 from `uv.lock`;
+  resync: `.venv/bin/uv sync --frozen --extra dev`). Never run it on
+  `/usr/bin/python3`: its user-site is the shared consumer runtime (see
+  Environments; 2026-11-27: 128 false reds there, 0 in `.venv`).
 - Space build: `docker build -f deploy/hf-spaces/fhir-server/Dockerfile ...`
 - The AI loop advances via `fleet-loop-v2 status medterm4ds` / amux sends
+
+## Environments
+Two environments, one owner each (agreed with the fhir4ds lane, 2026-11-28):
+- The shared `/usr/bin/python3` user-site (`~/.local/lib/python3.10/site-packages`)
+  is the runtime baseline where released medterm4ds is consumed by fhir4ds.
+  Never install, upgrade or downgrade anything there without asking the owner:
+  fhir4ds and other projects share it.
+- medterm4ds develops and tests only in this repo's `.venv`. The user-site
+  carries the PyPI release, not this branch, and its `medspacy` import is
+  broken there (NumPy 2 vs spaCy 3.7 wheels) — known, and not ours to fix
+  unilaterally.
 
 ## Gotchas
 - Default terminology release is 2026.11.14.2 (encoder esp_f6c5c18d5f3ee3b5);
@@ -28,3 +43,8 @@ serving over UMLS-derived vocabularies, shipped on PyPI as `medterm4ds`
 - Never edit `docs/.ai_loop/` state files by hand; the loop owns them.
 - Licensing: demo/public artifacts exclude SNOMED/UMLS-CUI/CPT content
   (Joel ruling 2026-10-30).
+- Dev box fault (2026-11-27): "impossible" TypeErrors (`'int' object is not
+  callable`, `str_iterator` arguments) or `segfault at 0 ip 0` inside pure-Python
+  loops are a machine-level fault on this host (a bytecode instruction executing
+  twice; core-dump evidence), not a code bug — rerun in a fresh process. Evidence:
+  `~/.local/share/medterm4ds-f51-evidence/`.
