@@ -34,6 +34,11 @@ Two environments, one owner each (agreed with the fhir4ds lane, 2026-11-28):
   carries the PyPI release, not this branch, and its `medspacy` import is
   broken there (NumPy 2 vs spaCy 3.7 wheels) — known, and not ours to fix
   unilaterally.
+- Never expose the user-site to an installer through symlinks (a venv whose
+  `site-packages` links into it): `uv pip install` then rewrites those
+  packages in place inside the user-site (2026-11-28/29: 51 distributions,
+  same versions). Test venvs are real copies, and a file count is not an
+  integrity check — compare hashes.
 
 ## Gotchas
 - Default terminology release is 2026.11.14.2 (encoder esp_f6c5c18d5f3ee3b5);
