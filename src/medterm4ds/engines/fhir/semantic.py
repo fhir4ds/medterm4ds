@@ -154,9 +154,9 @@ class SemanticSearchEngine:
                 # legacy operator dirs without a manifest remain None.
                 pass
 
-            # FHIR4-51: pin torch/faiss OpenMP pools before the native
-            # libs load — default pools race DuckDB workers and corrupt
-            # the process (see core/runtime.py).
+            # Opt-in pool sizing (MEDTERM4DS_NATIVE_THREADS): applied before
+            # the native libs load so the pin precedes their pools (see
+            # core/runtime.py).
             from medterm4ds.core.runtime import apply_thread_pinning
 
             apply_thread_pinning()

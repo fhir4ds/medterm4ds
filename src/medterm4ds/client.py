@@ -734,10 +734,9 @@ def open_duckdb_engine(
 
     if config is None:
         config = local_duckdb_config("balanced")
-    # FHIR4-51: the library's default profile is threads=None (all
-    # cores). When the caller did not choose a thread count, honor the
-    # native pin so mt.connect()'s engine does not race the pinned ML
-    # pools; an explicit config.threads stays authoritative.
+    # When the caller did not choose a thread count and the operator
+    # opted into MEDTERM4DS_NATIVE_THREADS, size the engine connection
+    # to it; an explicit config.threads stays authoritative.
     if config.threads is None:
         from dataclasses import replace
 
@@ -746,13 +745,10 @@ def open_duckdb_engine(
         pinned = native_thread_count()
         if pinned is not None:
             config = replace(config, threads=pinned)
-    # FHIR4-51 round 3: hand the thread count to duckdb.connect itself,
-    # not only the post-connect PRAGMA the engine mixin issues. The
-    # PRAGMA does pin the pool, but the connection briefly spins up at
-    # DuckDB's ambient default (all cores) before it lands — host-side
-    # instrumentation of duckdb.connect sees config=None, and the
-    # strongest form of the corruption test never materializes an
-    # oversized C++ pool at all.
+    # A configured thread count is handed to duckdb.connect itself, not
+    # only to the post-connect PRAGMA the engine mixin issues: the PRAGMA
+    # alone would let the connection start its pool at DuckDB's default
+    # and resize it afterwards.
     connect_kwargs: dict[str, Any] = {"read_only": read_only}
     if config.threads is not None:
         connect_kwargs["config"] = {"threads": int(config.threads)}

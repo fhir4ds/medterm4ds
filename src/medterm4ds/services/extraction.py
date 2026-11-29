@@ -1269,7 +1269,8 @@ class NlpPipeline:
         # env var) loads the repo head / local path unpinned.
         from gliner import GLiNER
 
-        # FHIR4-51: pin native thread pools before GLiNER drags in torch.
+        # Opt-in pool sizing (MEDTERM4DS_NATIVE_THREADS): applied before
+        # GLiNER drags in torch.
         from medterm4ds.core.runtime import apply_thread_pinning
 
         apply_thread_pinning()

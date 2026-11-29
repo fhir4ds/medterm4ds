@@ -1733,8 +1733,9 @@ class SearchService:
         if not index_path.exists() or not meta_path.exists():
             self._concepts_loaded = True  # mark as checked; concept search unavailable
             return
-        # FHIR4-51: pin faiss OpenMP pool before faiss loads (no-op if the
-        # semantic engine already pinned it — once-latched).
+        # Opt-in pool sizing (MEDTERM4DS_NATIVE_THREADS): applied before
+        # faiss loads; a no-op when unset, once-latched if the semantic
+        # engine already applied it.
         from medterm4ds.core.runtime import apply_thread_pinning
 
         apply_thread_pinning()
@@ -2085,8 +2086,8 @@ class SearchService:
             )
             return []
         try:
-            # FHIR4-51: size the pool this library opens — an ambient
-            # default (all cores) races the pinned ML pools.
+            # Size the pool this library opens when the operator opted in
+            # (MEDTERM4DS_NATIVE_THREADS); None leaves DuckDB's default.
             from medterm4ds.core.runtime import duckdb_thread_config
 
             con = duckdb.connect(
