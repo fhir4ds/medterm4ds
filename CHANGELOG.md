@@ -26,10 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extraction scores collapsed on transformers 5 [287f00e]; gliner 0.2.30
   does not. Tested: search, hybrid, canonical and API on transformers
   5.15.0 / torch 2.7.1 / faiss-cpu 1.14.3 / numpy 2.2.6 /
-  huggingface-hub 1.27.0 (Python 3.10), and extraction on transformers
-  5.15.0 + gliner 0.2.30 (Python 3.13, spaCy 3.8; full suite 9,567
-  passed, 0 failed). uv.lock changes only in the specifier: it still
-  resolves transformers 4.57.6 + gliner 0.2.28.
+  huggingface-hub 1.27.0 (Python 3.10); extraction on transformers 5.15.0
+  + gliner 0.2.30 (Python 3.13, spaCy 3.8; full suite 9,567 passed,
+  0 failed); and the full suite on transformers 5.20.2, the version a
+  fresh install resolves today under `<6`, with gliner 0.2.30 /
+  huggingface-hub 2.5.0 / tokenizers 0.23.3 (Python 3.13; 9,576 passed,
+  0 failed). uv.lock changes only in the specifier: it still resolves
+  transformers 4.57.6 + gliner 0.2.28.
 
 ### Fixed
 
