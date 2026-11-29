@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Opt-in thread-pool pinning**: `MEDTERM4DS_NATIVE_THREADS=N` pins the
+  torch (intra- and inter-op) and faiss thread pools, sizes the DuckDB
+  connections medterm4ds opens itself, and forwards the value to
+  `OMP_NUM_THREADS` / `MKL_NUM_THREADS` / `OPENBLAS_NUM_THREADS`. Unset or
+  `0` pins nothing, as before the knob existed. It bounds thread
+  oversubscription when several processes share a machine; it is not a
+  stability measure (it costs wall time: ~45% in one benchmark with three
+  concurrent legs). Separate from `MEDTERM4DS_THREADS`, which sizes DuckDB
+  for the bundled apps.
+
+### Changed
+
+- **`transformers` 5.x allowed** (`>=4.30.0,<6`, was `<5`), gated on the
+  full suite before the change. The old cap came from gliner 0.2.27, whose
+  extraction scores collapsed on transformers 5 [287f00e]; gliner 0.2.30
+  does not. Tested: search, hybrid, canonical and API on transformers
+  5.15.0 / torch 2.7.1 / faiss-cpu 1.14.3 / numpy 2.2.6 /
+  huggingface-hub 1.27.0 (Python 3.10), and extraction on transformers
+  5.15.0 + gliner 0.2.30 (Python 3.13, spaCy 3.8; full suite 9,567
+  passed, 0 failed). uv.lock changes only in the specifier: it still
+  resolves transformers 4.57.6 + gliner 0.2.28.
+
+### Fixed
+
+- **An empty `HF_TOKEN` no longer breaks Hugging Face downloads.** The
+  value was passed to the hub raw, so `HF_TOKEN=""` became the token `""`
+  and went on the wire as `Authorization: Bearer ` (nothing after the
+  space). huggingface-hub 0.x sent it; huggingface-hub 1.x (the line
+  transformers 5 requires) rejects it on every request, so a fresh install
+  could not provision its models and `$search` answered 503. Typical
+  trigger: a CI pipeline that injects an unset secret as an empty string
+  (`HF_TOKEN: ${{ secrets.HF_TOKEN }}` in a fork). Empty now means no
+  token. [5cf7431]
+
+### Notes
+
+- **Extraction on Python <= 3.11 with NumPy 2 is still unsupported**,
+  independently of transformers: medspacy resolves spaCy 3.7 there, whose
+  wheels are built against NumPy 1.x, so `import medspacy` fails with
+  "numpy.dtype size changed". Search and hybrid are unaffected.
+
 ## [0.0.14] - 2026-11-21
 
 ### Added
