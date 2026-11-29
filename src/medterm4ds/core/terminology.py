@@ -130,6 +130,66 @@ def is_present(base: Path) -> bool:
     return (base / "manifest.json").is_file()
 
 
+# Leftovers of ``data cache-refresh --terminology`` (artifact_cache): the
+# refresh parks the active release in .stale-<release>-<pid> while it
+# re-downloads, and download() stages into .tmp-<release>-<pid>.
+STALE_PREFIX = ".stale-"
+TMP_PREFIX = ".tmp-"
+
+
+def stale_release_dir(base: Path) -> Path:
+    """Where cache-refresh parks the active release while re-downloading."""
+    return base.parent / f"{STALE_PREFIX}{base.name}-{os.getpid()}"
+
+
+def _leftover_pid(leftover: Path, base: Path) -> int | None:
+    """pid encoded in ``<prefix><release>-<pid>``, or None when there is none."""
+    for prefix in (STALE_PREFIX, TMP_PREFIX):
+        head = f"{prefix}{base.name}-"
+        if leftover.name.startswith(head) and leftover.name[len(head):].isdigit():
+            return int(leftover.name[len(head):])
+    return None
+
+
+def _pid_is_running(pid: int) -> bool:
+    """False only when the kernel says no such process exists.
+
+    ``os.kill(pid, 0)`` is POSIX-only (on Windows it terminates the
+    process), so there the answer stays True and a leftover is left alone.
+    """
+    if os.name != "posix":
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def recover_interrupted_refresh(base: Path) -> bool:
+    """Put back a release that a dead cache-refresh left in ``.stale-*``.
+
+    Returns True when a release was put back. A leftover whose refresh is
+    still running is not a leftover and is left alone.
+    """
+    if is_present(base):
+        return False
+    for leftover in sorted(base.parent.glob(f"{STALE_PREFIX}{base.name}-*")):
+        pid = _leftover_pid(leftover, base)
+        if pid is None or _pid_is_running(pid) or not is_present(leftover):
+            continue
+        try:
+            leftover.rename(base)
+        except OSError:
+            # Another reader put it back first: nothing left to do.
+            continue
+        shutil.rmtree(base.parent / f"{TMP_PREFIX}{base.name}-{pid}", ignore_errors=True)
+        return True
+    return False
+
+
 def _read_manifest(base: Path) -> dict:
     try:
         return json.loads((base / "manifest.json").read_text())
@@ -220,6 +280,8 @@ def resolve(
     rel = rel or release()
     base = base_dir(cache_root, rel)
     if not is_present(base):
+        recover_interrupted_refresh(base)
+    if not is_present(base):
         return None
     manifest = _read_manifest(base)
     if os.getenv("MEDTERM4DS_TERMINOLOGY_DIR") and manifest.get("release"):
@@ -294,6 +356,8 @@ def download(
             f"terminology release base {base} is a symlink — refusing to "
             "rmtree through it. Remove the symlink and re-provision."
         )
+    if not is_present(base):
+        recover_interrupted_refresh(base)
     if is_present(base):
         resolved = resolve(cache_root, space_id=space_id, rel=rel)
         if resolved is not None:
@@ -306,26 +370,31 @@ def download(
         else:
             patterns.append(f"{fam}/{rel}/*")
 
-    tmp = base.parent / f".tmp-{base.name}-{os.getpid()}"
+    tmp = base.parent / f"{TMP_PREFIX}{base.name}-{os.getpid()}"
     if tmp.exists():
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True, exist_ok=True)
-    logger.info(
-        "Downloading terminology artifacts from Hugging Face (%s, %s)...",
-        repo_id(), rel,
-    )
-    snapshot_download(
-        repo_id=repo_id(),
-        revision=rel,
-        repo_type="model",
-        local_dir=str(tmp),
-        allow_patterns=patterns,
-        token=env_str("HF_TOKEN"),
-    )
-    base.parent.mkdir(parents=True, exist_ok=True)
-    if base.exists():
-        shutil.rmtree(base)
-    tmp.rename(base)
+    try:
+        logger.info(
+            "Downloading terminology artifacts from Hugging Face (%s, %s)...",
+            repo_id(), rel,
+        )
+        snapshot_download(
+            repo_id=repo_id(),
+            revision=rel,
+            repo_type="model",
+            local_dir=str(tmp),
+            allow_patterns=patterns,
+            token=env_str("HF_TOKEN"),
+        )
+        base.parent.mkdir(parents=True, exist_ok=True)
+        if base.exists():
+            shutil.rmtree(base)
+        tmp.rename(base)
+    except BaseException:
+        # An interrupted fetch must not leave its partial download behind.
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     resolved = resolve(cache_root, space_id=space_id, rel=rel)
     if resolved is None:
         raise TerminologyLayoutError(

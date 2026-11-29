@@ -295,9 +295,12 @@ def cache_refresh(
     from medterm4ds.core import terminology as _term
 
     if terminology is None:
+        term_base = _term.base_dir(_search._terminology_root())
+        # A refresh killed mid-download leaves the release in .stale-*: put
+        # it back before deciding whether this layout exists at all.
+        _term.recover_interrupted_refresh(term_base)
         terminology = _search._LAYOUT_ENV == "terminology" or (
-            _search._LAYOUT_TERMINOLOGY
-            and _term.is_present(_term.base_dir(_search._terminology_root()))
+            _search._LAYOUT_TERMINOLOGY and _term.is_present(term_base)
         )
     if (associations or athena) and not terminology:
         # An associations/athena-only refresh must not silently also
@@ -327,23 +330,27 @@ def cache_refresh(
             )
         root = _search._terminology_root()
         base = _term.base_dir(root)
+        _term.recover_interrupted_refresh(base)
         # EV07-QA-01 (HIGH): never delete before the download succeeds —
         # rename the existing release aside, restore it if the download
         # fails, and only remove it once the fresh download has landed
         # (download() itself is atomic via tmp+rename).
         stale: Path | None = None
         if base.exists():
-            stale = base.parent / f".stale-{base.name}-{os.getpid()}"
+            stale = _term.stale_release_dir(base)
             base.rename(stale)
         try:
             resolved = _term.download(root)
-        except Exception:
+        except BaseException:
             # EV03-QA-04 (HIGH): restore UNCONDITIONALLY. download()
             # renames tmp→base BEFORE its own resolve check — when that
             # resolve fails, base holds the failed download's output
             # (junk), not operator data. Clear it so the good release
             # stranded in .stale-* comes back; the restore must not
             # depend on base's existence.
+            # BaseException, not Exception: a Ctrl-C or SystemExit during
+            # the download must put the release back too, or nothing is
+            # active afterwards.
             if stale is not None:
                 shutil.rmtree(base, ignore_errors=True)
                 stale.rename(base)

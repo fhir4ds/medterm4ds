@@ -42,6 +42,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trigger: a CI pipeline that injects an unset secret as an empty string
   (`HF_TOKEN: ${{ secrets.HF_TOKEN }}` in a fork). Empty now means no
   token. [5cf7431]
+- **An interrupted `data cache-refresh --terminology` no longer leaves no
+  active release.** The refresh renames the active release to
+  `.stale-<release>-<pid>` before its multi-GB download and renamed it back
+  only from an `except Exception` handler, so a Ctrl-C (KeyboardInterrupt)
+  or a kill left nothing active: the next search fell back to the legacy
+  layout (a `ManifestError` against the serving embedding space) or started
+  the whole download again. The release is now put back on any exit, and
+  readers (`terminology.resolve`, `terminology.download`, and the refresh's
+  own layout detection) first restore a release left by a refresh whose
+  process no longer exists, dropping that refresh's partial download. A
+  refresh that is still running is left alone. On Windows a leftover is
+  never restored (the process check is POSIX-only).
 
 ### Notes
 
