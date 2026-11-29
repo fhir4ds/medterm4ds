@@ -5,15 +5,19 @@ FHIR4-51 (2026-11-25): fhir4ds' hybrid-search benchmark hit SIGSEGV
 plus intermittent *impossible* pure-Python errors on the search path
 (``unicodedata.combining() argument must be a unicode character, not
 str_iterator``, ``string index out of range``, ``'int' object is not
-callable``) — the latter being the interpreter-visible face of the same
-native corruption, not logic bugs. Stable only with
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 and DuckDB
-threads=1: the torch/faiss OpenMP pools racing DuckDB workers corrupt
-the process. ``MEDTERM4DS_DEVICE=cpu`` alone does not help.
+callable``). This module was built on the theory that the torch/faiss
+OpenMP pools racing DuckDB workers corrupt the process. That theory is
+REFUTED (2026-11-27): the smallest reproduction — the bare distance
+loop plus one faiss call per batch, with no torch, DuckDB or
+medterm4ds code — faulted the same way, and its core dump shows one
+bytecode instruction executing twice with memory intact: an execution
+fault below the interpreter on the reporting machine, not a pool race.
+Several OpenMP runtimes in one process are normal for this pip stack
+and are not reported as a fault cause.
 
-medterm4ds therefore pins its OWN native pools (torch + faiss) to 1 by
-default, via the explicit post-import APIs, so hosts only have to
-control their own DuckDB connections. The knob:
+medterm4ds can still pin its OWN native pools (torch + faiss), via the
+explicit post-import APIs, so hosts only have to control their own
+DuckDB connections. The knob:
 
 - ``MEDTERM4DS_NATIVE_THREADS`` (default 1): thread count pinned into
   ``torch.set_num_threads`` / ``faiss.omp_set_num_threads`` at engine
@@ -31,7 +35,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 
 from medterm4ds.core.env import env_int
 
@@ -42,7 +45,6 @@ logger = logging.getLogger(__name__)
 _FORWARDED_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
 
 _applied: int | None = None
-_warned_runtimes: tuple[str, ...] | None = None
 
 
 def native_thread_count() -> int | None:
@@ -62,75 +64,14 @@ def native_thread_count() -> int | None:
 def duckdb_thread_config() -> dict[str, int] | None:
     """DuckDB connect ``config=`` for connections the LIBRARY opens.
 
-    FHIR4-51 round 2: the ancestor-fallback path on the hybrid search
-    opened a fresh DuckDB connection with no config, inheriting the
-    ambient default (32 threads on the reporting host). Those C++
-    worker threads are invisible to faulthandler, so a crash stack
-    showing only the Python thread does NOT mean single-threaded — this
-    pool churning connect/teardown inside the hybrid loop is a prime
-    corruption suspect. Connections the HOST opens remain the host's
+    Returns None when no pin is configured, which leaves DuckDB's own
+    default in place. Connections the HOST opens remain the host's
     responsibility.
     """
     threads = native_thread_count()
     if threads is None:
         return None
     return {"threads": threads}
-
-
-def detect_duplicate_omp_runtimes() -> list[str]:
-    """List distinct OpenMP runtime instances loaded in this process.
-
-    FHIR4-51 round 4: 1/10 SIGSEGV + impossible-type errors survived
-    every thread pin. Structural finding: the pip stack maps several
-    separate GOMP runtimes into one process — torch's
-    ``torch/lib/libgomp.so.1``, faiss's auditwheel-renamed
-    ``faiss_cpu.libs/libgomp-*.so.1.0.0``, and scikit-learn's
-    ``scikit_learn.libs/libgomp-*.so.1.0.0`` as soon as ``transformers``
-    is imported (it imports scikit-learn). Only the torch and faiss
-    pools are known to run work for medterm4ds. Returns the distinct
-    runtime file paths (empty when healthy/unavailable).
-    """
-    try:
-        with open("/proc/self/maps") as f:
-            maps = f.read()
-    except OSError:
-        return []  # not Linux — no diagnostic available
-    runtimes = {
-        m.group(0)
-        for m in re.finditer(r"/\S*lib(gomp|omp|iomp)[^/\s]*\.so\S*", maps)
-    }
-    return sorted(runtimes)
-
-
-def warn_duplicate_omp_runtimes() -> None:
-    """Log LOUDLY when more than one OpenMP runtime is resident.
-
-    Thread pinning cannot fix duplicate runtimes; the operator needs to
-    know the process is structurally crash-prone, not mysteriously
-    flaky. Call it AFTER a native stack has finished loading: detection
-    only sees runtimes that are already mapped, and the load itself maps
-    more (``import transformers`` brings in scikit-learn's libgomp), so
-    a call made before the load under-reports. Each distinct runtime set
-    is reported once per process, so later load sites stay quiet.
-    """
-    global _warned_runtimes
-    runtimes = detect_duplicate_omp_runtimes()
-    if len(runtimes) <= 1:
-        return
-    current = tuple(runtimes)
-    if current == _warned_runtimes:
-        return
-    _warned_runtimes = current
-    logger.warning(
-        "DUPLICATE OpenMP RUNTIMES in this process (%d instances): %s. "
-        "Thread pinning does not remove them — separate OpenMP runtimes "
-        "in one process can crash or corrupt it, and they are the leading "
-        "(unproven) suspect for FHIR4-51's null-call SIGSEGV in unrelated "
-        "pure-Python frames. Isolate faiss from torch/transformers into "
-        "separate processes, or use a build where they share one OpenMP "
-        "runtime.",
-        len(runtimes), ", ".join(runtimes),
-    )
 
 
 def apply_thread_pinning() -> int | None:

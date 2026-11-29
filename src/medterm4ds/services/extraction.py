@@ -1276,12 +1276,6 @@ class NlpPipeline:
         self._ner_model = GLiNER.from_pretrained(
             self._ner_model_name, revision=self._ner_model_revision,
         )
-        # FHIR4-51: report once the stack is resident. `import gliner`
-        # pulls in transformers, which maps scikit-learn's libgomp on top
-        # of torch's and faiss's.
-        from medterm4ds.core.runtime import warn_duplicate_omp_runtimes
-
-        warn_duplicate_omp_runtimes()
         # GPU/MPS placement (MEDTERM4DS_DEVICE, default auto-detect). GLiNER
         # inference is the bulk of extract() cost; everything else in this
         # pipeline (medspaCy, PyRuSH, en_core_web_sm parser) is CPU-native.
