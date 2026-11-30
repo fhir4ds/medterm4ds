@@ -268,6 +268,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opt-in thread pin ran after `from gliner import GLiNER` had already
   loaded torch, so the variables it exports arrived too late for the
   OpenMP runtime that import had started [2094cbb].
+- **The FHIR API answers an unreadable request body with a 400, never a
+  500.** A `Parameters` body with `parameter: 5` or `parameter: null`, a
+  parameter `name` that is not a string, `codeableConcept.coding: 5`, a
+  `$closure` coding whose `system` or `code` is a number, or a `$expand`
+  compose block with a null or non-string `system` reached the client as a
+  bare `500 Internal Server Error` (`text/plain`), and the batch endpoint
+  turned each into a per-entry 500. Every reader now goes through one
+  boundary: such a member reads as absent and the request follows the
+  operation's own missing-parameter path, a 400 `OperationOutcome`; a
+  compose `system` that is not a string is a 400 that names the element.
+  [2126e06]
+- **`/fhir/metadata` advertises the address clients can call.** The
+  advertised address is now the FHIR service base URL,
+  `<scheme>://<host>:<port>[/prefix]/fhir`. Before, the HF Space (bound to
+  `0.0.0.0`) advertised `http://0.0.0.0:7860`, a deployment behind an https
+  proxy advertised the http scheme of the internal request,
+  `implementation.url` stopped at the host although every REST interface
+  lives under `/fhir`, and `TerminologyCapabilities.url` pointed at a path
+  the server does not serve (it is now `<base>/metadata?mode=terminology`).
+  `MEDTERM4DS_API_HOST` naming a server is advertised; a wildcard bind
+  address, or nothing configured, advertises the request's own address,
+  read through `X-Forwarded-Proto` and `X-Forwarded-Host` when a proxy set
+  them. An unusable host (another scheme, a userinfo, a query, a missing
+  host, a port out of range) or port (`MEDTERM4DS_FHIR_API_PORT` outside
+  1-65535) is one named error at startup; before, a host with a path
+  prefix produced `https://example.org/fhir:8001`, a bare `https://` failed
+  with "not enough values to unpack", and the port was read three ways.
+  The value is not repeated in the message, because a userinfo may hold a
+  secret. [cddbf93]
+- **The FHIR API refuses a body it will not read before parsing it.** A
+  body in a media type the server does not read (XML, form data,
+  `text/plain`) answered 422 `Parameter 'unknown': Input should be a valid
+  dictionary`: the JSON parser's complaint about a request that had no
+  parameter problem. It is now `415 Unsupported Media Type`. A body over
+  10 MB (the REST facade's limit, now one shared value) is `413`; before,
+  a 20 MB Bundle was parsed. Both are an `OperationOutcome` in the
+  negotiated format. A batch Bundle carries at most 1000 entries (413
+  above): each entry runs an operation in turn on the single database
+  connection. [d69df0a]
+- **Two FHIR refusals say what the request lacked.** A POST whose body
+  failed validation was reported as a parameter the request never had
+  (`Parameter 'unknown': Field required` with no body, `Parameter '42':
+  JSON decode error` for bytes that are not JSON); the body is now named as
+  the body. A path no route matches echoed the whole client-supplied
+  resource type into the diagnostics (5,000 characters of path became
+  5,198 characters of `OperationOutcome`) and called a supported type
+  unsupported (`/fhir/metadata/` said `metadata` was not supported). The
+  echoed type is bounded to 64 characters and a supported type name, or
+  `metadata`, gets the path where it is served. [a7f580b]
+- **Advertised search parameters name their definitions.**
+  `CapabilityStatement.rest.resource.searchParam` listed `url`, `version`,
+  `name`, `title` and `status` without `definition`, which FHIR R4 requires
+  for the standard parameters. Each now carries its canonical
+  `SearchParameter` URL. [42c0ae6]
+- **`$subsumes` is promised only for a code system whose hierarchy the
+  database holds.** `TerminologyCapabilities` advertised
+  `subsumption: true` from the source strategy alone, so HCPCS promised it
+  on UMLS 2026AA, which carries no HCPCS hierarchy rows: every HCPCS
+  `$subsumes` answers `not-subsumed`. The set is computed once at startup
+  from the served database (the prepared `walk_edges` table, else the raw
+  relationship table). [04f9de3]
 
 ### Notes
 
