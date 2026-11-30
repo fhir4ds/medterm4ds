@@ -1,0 +1,116 @@
+"""QC-08 optimize (EV1522 SKEPTIC): lifecycle and optimize-rule regressions.
+
+Every test builds its own synthetic DuckDB or throw-away directory tree; none
+touches the operator's cache or database.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import duckdb
+
+from medterm4ds.core.config import local_duckdb_config
+from medterm4ds.engines.duckdb import LocalDuckDBEngine
+from medterm4ds.engines.duckdb import prepared as prepared_mod
+
+ROWS = [
+    ("73211009", "PT", "Diabetes mellitus", "A73211009", "N", "SNOMEDCT_US", "C0011849"),
+    ("44054006", "PT", "Type 2 diabetes mellitus", "A44054006", "N", "SNOMEDCT_US", "C0011847"),
+    ("E11", "HT", "Type 2 diabetes mellitus", "AE11", "N", "ICD10CM", "C0011847"),
+    ("E11.9", "HT", "Type 2 diabetes mellitus with complications", "AE119", "N", "ICD10CM", "C0011847"),
+    ("E11.65", "HT", "Type 2 diabetes mellitus with hyperglycemia", "AE1165", "N", "ICD10CM", "C0011847"),
+    ("860975", "SCD", "24 HR metformin 500 MG Oral Tablet", "A860975", "N", "RXNORM", "C0978484"),
+    ("A10AB01", "PT", "insulin (human)", "AA10AB01", "N", "ATC", "C0000001"),
+]
+RELS = [
+    ("A44054006", "A73211009", "isa", "PAR"),
+    ("AE119", "AE11", "isa", "PAR"),
+    ("AE1165", "AE11", "isa", "PAR"),
+]
+
+
+def _mkdb(path: Path, *, mrrel: bool = True) -> Path:
+    con = duckdb.connect(str(path))
+    con.execute(
+        "CREATE TABLE mrconso (CODE VARCHAR, TTY VARCHAR, STR VARCHAR, AUI VARCHAR, "
+        "SUPPRESS VARCHAR, SAB VARCHAR, CUI VARCHAR)"
+    )
+    con.executemany("INSERT INTO mrconso VALUES (?, ?, ?, ?, ?, ?, ?)", ROWS)
+    if mrrel:
+        con.execute("CREATE TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
+        con.executemany("INSERT INTO mrrel VALUES (?, ?, ?, ?)", RELS)
+    con.close()
+    return path
+
+
+def _engine(db: Path, **overrides):
+    con = duckdb.connect(str(db))
+    return con, LocalDuckDBEngine(con, config=local_duckdb_config("low", **overrides))
+
+
+def _temp_tables(con) -> list[str]:
+    rows = con.execute(
+        "SELECT table_name FROM duckdb_tables() WHERE database_name = 'temp' "
+        "AND schema_name = 'main'"
+    ).fetchall()
+    return sorted(row[0] for row in rows)
+
+
+# -- prepare_mt4ds_schema: the version stamp is a completion marker --------
+
+
+class TestPreparedSchemaStamp:
+    def test_failed_builder_leaves_the_schema_stamped_as_not_current(self, tmp_path, caplog):
+        """A builder that fails (or a prepare that is killed) leaves some mt4ds
+        tables missing. The manifest used to record the package's version
+        BEFORE the builders ran, so the runtime staleness gate reported the
+        half-built schema as current."""
+        con = duckdb.connect(str(_mkdb(tmp_path / "db.duckdb")))
+        try:
+            prepared_mod.prepare_mt4ds_schema(con, replace=True)
+
+            def dying_builder(con, *, replace):
+                raise RuntimeError("disk full")
+
+            saved = prepared_mod._TABLE_BUILDERS
+            prepared_mod._TABLE_BUILDERS = [
+                dying_builder if builder is prepared_mod._prepare_walk_edges else builder
+                for builder in saved
+            ]
+            try:
+                report = prepared_mod.prepare_mt4ds_schema(con, replace=True)
+            finally:
+                prepared_mod._TABLE_BUILDERS = saved
+            assert report["errors"]
+            version = con.execute(
+                "SELECT value FROM mt4ds.prepare_manifest WHERE key = 'prepared_schema_version'"
+            ).fetchone()[0]
+            assert version != prepared_mod.PREPARED_SCHEMA_VERSION
+            with caplog.at_level(logging.WARNING):
+                engine = LocalDuckDBEngine(con)
+                flags = [engine._prepared_schema_version_is_current() for _ in range(2)]
+            assert flags == [False, False]
+            assert sum("does not match package" in rec.message for rec in caplog.records) == 1
+
+            # A successful rebuild restores the stamp.
+            report = prepared_mod.prepare_mt4ds_schema(con, replace=True)
+            assert report["errors"] == []
+            assert report["prepared_schema_version"] == prepared_mod.PREPARED_SCHEMA_VERSION
+            assert LocalDuckDBEngine(con)._prepared_schema_version_is_current() is True
+        finally:
+            con.close()
+
+    def test_successful_prepare_reports_the_stamped_version(self, tmp_path):
+        con = duckdb.connect(str(_mkdb(tmp_path / "db.duckdb")))
+        try:
+            report = prepared_mod.prepare_mt4ds_schema(con, replace=True)
+            assert report["errors"] == []
+            stamped = con.execute(
+                "SELECT value FROM mt4ds.prepare_manifest WHERE key = 'prepared_schema_version'"
+            ).fetchone()[0]
+            assert stamped == prepared_mod.PREPARED_SCHEMA_VERSION
+            assert report["prepared_schema_version"] == stamped
+        finally:
+            con.close()

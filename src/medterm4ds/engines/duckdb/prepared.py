@@ -37,6 +37,10 @@ logger = logging.getLogger(__name__)
 # (QC-404 walk_edges, QC-405 best_atoms, QC-412 same_cui_edges). ANY change
 # to builder SQL below must bump this value.
 PREPARED_SCHEMA_VERSION = "0.10"
+# Written in place of the version while the builders run. It differs from
+# PREPARED_SCHEMA_VERSION, so a schema whose build failed or was interrupted
+# is read as stale by the runtime gate instead of as current.
+PREPARED_SCHEMA_BUILDING = f"building:{PREPARED_SCHEMA_VERSION}"
 PATIENT_FRIENDLY_POLICY_VERSION = "0.2"
 
 _UMLS_TABLES = ("mrconso", "mrrel", "mrsat")
@@ -1580,7 +1584,9 @@ def prepare_mt4ds_schema(
     except Exception:
         pkg_version = "unknown"
     _upsert_manifest(con, "package_version", pkg_version)
-    _upsert_manifest(con, "prepared_schema_version", PREPARED_SCHEMA_VERSION)
+    # The version row is stamped with the BUILDING marker until every builder
+    # has succeeded (see the end of this function).
+    _upsert_manifest(con, "prepared_schema_version", PREPARED_SCHEMA_BUILDING)
     _upsert_manifest(con, "patient_friendly_policy_version", PATIENT_FRIENDLY_POLICY_VERSION)
     if db_role:
         _upsert_manifest(con, "db_role", db_role)
@@ -1633,6 +1639,16 @@ def prepare_mt4ds_schema(
                 f"{table_info.get('status', 'unknown')}:{table_info.get('rows', '?')}",
             )
 
+    # The version is a completion marker: with replace=True the previous
+    # schema is already gone, so stamping the package version BEFORE the
+    # builders ran reported a half-built schema (failed builder, or a prepare
+    # that was killed) as current. The runtime staleness gate reads the
+    # BUILDING marker as "not current": prepared paths are disabled and the
+    # operator is told to rebuild.
+    if report["errors"]:  # type: ignore[operator]
+        report["prepared_schema_version"] = PREPARED_SCHEMA_BUILDING
+    else:
+        _upsert_manifest(con, "prepared_schema_version", PREPARED_SCHEMA_VERSION)
     return report
 
 
