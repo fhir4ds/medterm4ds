@@ -86,8 +86,6 @@ BOTH = [pytest.param(False, id="raw-mrconso"), pytest.param(True, id="prepared-a
 
 
 @pytest.mark.parametrize("prepared", BOTH)
-
-
 class TestNameSearchFoldsAccents:
     def test_unaccented_query_finds_accented_names(self, tmp_path, prepared):
         """'Guillain-Barre' (what an ASCII keyboard types) missed every term
