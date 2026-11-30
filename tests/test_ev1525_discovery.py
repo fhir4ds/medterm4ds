@@ -1,0 +1,142 @@
+"""QC-09 discovery (EV1525 SKEPTIC): name search, inventory and browse boundaries.
+
+Every test builds its own synthetic DuckDB (UMLS-shaped tables plus, where the
+test asks for it, the prepared mt4ds schema); nothing touches the operator's
+database or cache.
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import duckdb
+import pytest
+
+from medterm4ds.engines.duckdb import LocalDuckDBEngine
+from medterm4ds.engines.duckdb import prepared as prepared_mod
+from medterm4ds.services.discovery import get_source_stats, sample_source_codes, search_names
+
+ROWS = [
+    ("73211009", "PT", "Diabetes mellitus", "A73211009", "N", "SNOMEDCT_US", "C0011849"),
+    ("44054006", "PT", "Type 2 diabetes mellitus", "A44054006", "N", "SNOMEDCT_US", "C0011847"),
+    ("G61.0", "HT", "Guillain-Barré syndrome", "AG610", "N", "ICD10CM", "C0000001"),
+    ("G62.9", "HT", "Ménière disease of ear", "AG629", "N", "ICD10CM", "C0000002"),
+    ("E11", "HT", "Type 2 diabetes mellitus", "AE11", "N", "ICD10CM", "C0011847"),
+    ("E11.9", "HT", "Type 2 diabetes mellitus with complications", "AE119", "N", "ICD10CM", "C0011847"),
+    ("Z99.9", "HT", "Insülin test", "AZ99", "N", "ICD10CM", "C0000003"),
+    ("2160-0", "PT", "Creatinine [Mass/volume] in Serum", "A21600", "N", "LNC", "C0033756"),
+    ("LP128793-9", "PT", "Diabetes", "ALP128793", "N", "LNC", "C0000004"),
+    ("MTHU040702", "CN", "Diabetes", "AMTHU040702", "N", "LNC", "C0000005"),
+    ("6809", "IN", "metFORMIN", "A6809", "N", "RXNORM", "C0025339"),
+    ("860975", "SCD", "24 HR metformin 500 MG Oral Tablet", "A860975", "N", "RXNORM", "C0978484"),
+    ("140", "PT", "Influenza, seasonal, injectable, preservative free", "A140", "N", "CVX", "C2816439"),
+]
+RELS = [
+    ("A44054006", "A73211009", "isa", "PAR"),
+    ("AE119", "AE11", "isa", "PAR"),
+]
+
+
+_PREPARED_DB: Path | None = None
+
+
+def _build(db: Path, *, prepared: bool) -> None:
+    con = duckdb.connect(str(db))
+    con.execute(
+        "CREATE TABLE mrconso (CODE VARCHAR, TTY VARCHAR, STR VARCHAR, AUI VARCHAR, "
+        "SUPPRESS VARCHAR, SAB VARCHAR, CUI VARCHAR)"
+    )
+    con.executemany("INSERT INTO mrconso VALUES (?, ?, ?, ?, ?, ?, ?)", ROWS)
+    con.execute("CREATE TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
+    con.executemany("INSERT INTO mrrel VALUES (?, ?, ?, ?)", RELS)
+    if prepared:
+        prepared_mod.prepare_mt4ds_schema(con, replace=True)
+    con.close()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _one_prepared_database(tmp_path_factory):
+    """Build the prepared schema once for the module. Its builders insert their
+    strategy rows one statement at a time, which costs seconds per build on
+    this disk; every test copies the result."""
+    global _PREPARED_DB
+    _PREPARED_DB = tmp_path_factory.mktemp("ev1525-prepared") / "prepared.duckdb"
+    _build(_PREPARED_DB, prepared=True)
+    yield
+    _PREPARED_DB = None
+
+
+def _engine(tmp_path: Path, *, prepared: bool):
+    """Open a synthetic database: raw tables, or with the prepared schema."""
+    db = tmp_path / "db.duckdb"
+    if prepared:
+        assert _PREPARED_DB is not None
+        shutil.copy(_PREPARED_DB, db)
+    else:
+        _build(db, prepared=False)
+    con = duckdb.connect(str(db))
+    return con, LocalDuckDBEngine(con)
+
+
+BOTH = [pytest.param(False, id="raw-mrconso"), pytest.param(True, id="prepared-atoms")]
+
+
+@pytest.mark.parametrize("prepared", BOTH)
+
+
+class TestSourcesFilter:
+    def test_sample_codes_rejects_an_empty_filter(self, tmp_path, prepared):
+        """sample_codes(sources=[]) answered [] with no error while
+            source_stats and search_names reject it (QC-395/QC-416)."""
+        con, engine = _engine(tmp_path, prepared=prepared)
+        try:
+            for blank in ([], "", " , "):
+                with pytest.raises(ValueError, match="at least one non-empty vocabulary name"):
+                    sample_source_codes(engine, sources=blank)
+            assert {c.source for c in sample_source_codes(engine, sources=["lnc"])} == {"LNC"}
+        finally:
+            con.close()
+
+    def test_uri_form_source_gets_the_sab_diagnostic(self, tmp_path, prepared):
+        """code_ttys and discover say 'looks like a URI/OID; use the SAB form';
+            the inventory and name search answered 'not found in this
+            database' with the URI upper-cased."""
+        con, engine = _engine(tmp_path, prepared=prepared)
+        try:
+            uri = "http://hl7.org/fhir/sid/icd-10-cm"
+            for call in (lambda: get_source_stats(engine, sources=[uri]),
+                         lambda: get_source_stats(engine, sources=uri),
+                         lambda: sample_source_codes(engine, sources=uri),
+                         lambda: search_names("diabetes", engine, sources=[uri])):
+                with pytest.raises(ValueError, match="looks like a URI/OID"):
+                    call()
+            with pytest.raises(TypeError, match="source must be a string"):
+                get_source_stats(engine, sources=[5])
+        finally:
+            con.close()
+
+
+@pytest.mark.parametrize("prepared", BOTH)
+class TestArgumentTypes:
+    def test_query_must_be_a_string(self, tmp_path, prepared):
+        con, engine = _engine(tmp_path, prepared=prepared)
+        try:
+            for bad in (None, 7, b"diabetes", ["diabetes"]):
+                with pytest.raises(TypeError, match="query must be a string"):
+                    search_names(bad, engine)
+        finally:
+            con.close()
+
+    def test_counts_must_be_integers(self, tmp_path, prepared):
+        con, engine = _engine(tmp_path, prepared=prepared)
+        try:
+            for bad in (2.5, True, "5", None):
+                with pytest.raises(TypeError, match="limit must be an integer"):
+                    search_names("diabetes", engine, limit=bad)
+                with pytest.raises(TypeError, match="per_source must be an integer"):
+                    sample_source_codes(engine, sources=["LNC"], per_source=bad)
+            assert len(search_names("diabetes", engine, limit=1)) == 1
+            assert len(sample_source_codes(engine, sources=["LNC"], per_source=1)) == 1
+        finally:
+            con.close()

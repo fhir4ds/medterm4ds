@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import numbers
 from collections.abc import Sequence
 
 from medterm4ds.core.display import join_limited
 from medterm4ds.core.models import CodeInfo, CodeRef, NameSearchResult, SourceStats
+from medterm4ds.core.normalize import validate_source_sab
 from medterm4ds.engines.base import DiscoveryEngine
 from medterm4ds.services.inventory import normalize_sources
 
@@ -39,23 +41,61 @@ def _validate_source_presence(
         )
 
 
+def _require_int(name: str, value: object) -> int:
+    """A whole number (numpy integers included; a bool is not a count)."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    return int(value)
+
+
+def _require_str(name: str, value: object) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string, got {type(value).__name__}")
+    return value
+
+
+def _normalize_sources_filter(
+    sources: Sequence[str] | str | None, *, what: str = "sources"
+) -> tuple[str, ...] | None:
+    """Normalize a ``sources`` filter, or return None when none was given.
+
+    A malformed name gets the canonical diagnostic (blank, URI/OID form,
+    wrong type). A filter that names no source at all is an error: an
+    explicitly-empty filter must not widen to every source (QC-395/QC-416).
+    """
+    if sources is None:
+        return None
+    if isinstance(sources, str):
+        entries: list[object] = sources.split(",")
+    elif isinstance(sources, Sequence):
+        entries = list(sources)
+    else:
+        entries = [sources]
+    for entry in entries:
+        if isinstance(entry, str) and not entry.strip():
+            continue
+        validate_source_sab(entry)
+    normalized = normalize_sources(sources)
+    if not normalized:
+        raise ValueError(
+            f"{what} must contain at least one non-empty vocabulary name "
+            "(e.g. SNOMEDCT_US) when provided."
+        )
+    return normalized
+
+
 def get_source_stats(
     engine: DiscoveryEngine,
     *,
     sources: Sequence[str] | str | None = None,
 ) -> list[SourceStats]:
     """Return code and atom counts by source."""
-    normalized = normalize_sources(sources) if sources is not None else None
-    if normalized is not None and not normalized:
-        # QC-395 (LOW): an explicitly-supplied filter whose entries are all
-        # empty (e.g. MCP source_stats(sources=['']) or CLI
-        # ``sources --sources ''``) previously WIDENED scope — the caller
-        # asked for one (empty) source and received stats for every source
-        # in the database. Reject instead; ``sources=None`` still means all.
-        raise ValueError(
-            "sources must contain at least one non-empty vocabulary name "
-            "(e.g. SNOMEDCT_US) when provided."
-        )
+    # QC-395 (LOW): an explicitly-supplied filter whose entries are all
+    # empty (e.g. MCP source_stats(sources=['']) or CLI
+    # ``sources --sources ''``) previously WIDENED scope — the caller
+    # asked for one (empty) source and received stats for every source
+    # in the database. Reject instead; ``sources=None`` still means all.
+    normalized = _normalize_sources_filter(sources)
     stats = engine.get_source_stats(normalized)
     if normalized:
         _validate_source_presence(normalized, {stat.source for stat in stats})
@@ -69,13 +109,18 @@ def sample_source_codes(
     per_source: int = 10,
 ) -> list[CodeRef]:
     """Return sample active codes by source."""
+    per_source = _require_int("per_source", per_source)
     if per_source < 1:
         raise ValueError("per_source must be at least 1")
     if per_source > MAX_DISCOVERY_LIMIT:
         raise ValueError(
             f"per_source must be at most {MAX_DISCOVERY_LIMIT} (got {per_source})"
         )
-    normalized = normalize_sources(sources)
+    # An empty filter is an error here too (it used to answer [] with no
+    # error while the sibling inventory and name search reject it).
+    normalized = _normalize_sources_filter(sources)
+    if normalized is None:
+        normalized = normalize_sources(None)  # the default inventory
     codes = engine.sample_source_codes(normalized, per_source=per_source)
     if normalized:
         _validate_source_presence(normalized, {code.source for code in codes})
@@ -122,6 +167,8 @@ def search_names(
     limit: int = 25,
 ) -> list[NameSearchResult]:
     """Search active terminology names."""
+    query = _require_str("query", query)
+    limit = _require_int("limit", limit)
     stripped = query.strip()
     if not stripped:
         raise ValueError("query must not be empty")
@@ -137,18 +184,13 @@ def search_names(
         raise ValueError("limit must be at least 1")
     if limit > MAX_DISCOVERY_LIMIT:
         raise ValueError(f"limit must be at most {MAX_DISCOVERY_LIMIT} (got {limit})")
-    normalized_sources = normalize_sources(sources) if sources is not None else None
-    if normalized_sources is not None and not normalized_sources:
-        # QC-416/425 (MEDIUM): an explicitly-supplied filter whose entries
-        # are all empty (e.g. search_names(sources=['']) or CLI
-        # ``search-names --sources ''``) previously WIDENED to all sources —
-        # the caller asked for one (empty) source and got unfiltered
-        # multi-source results. Reject instead, matching get_source_stats'
-        # QC-395 guard; ``sources=None`` still means all.
-        raise ValueError(
-            "sources must contain at least one non-empty vocabulary name "
-            "(e.g. SNOMEDCT_US) when provided."
-        )
+    # QC-416/425 (MEDIUM): an explicitly-supplied filter whose entries are
+    # all empty (e.g. search_names(sources=['']) or CLI
+    # ``search-names --sources ''``) previously WIDENED to all sources —
+    # the caller asked for one (empty) source and got unfiltered
+    # multi-source results. Reject instead, matching get_source_stats'
+    # QC-395 guard; ``sources=None`` still means all.
+    normalized_sources = _normalize_sources_filter(sources)
     # QC-424 (MEDIUM): unknown-source presence is validated inside the
     # engine against the exact table this search reads (see
     # _DiscoveryOps.search_names) — the service layer cannot know whether
