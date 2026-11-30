@@ -323,6 +323,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `charset` parameter made the requested format unrecognised. The same
   string in `Accept` was honoured. Parameters are now ignored on `_format`
   as they are on `Accept`. [6027c63]
+- **Only an address is taken from `X-Forwarded-Host`.** With no address
+  configured, `/fhir/metadata` advertises the request's own address and
+  reads it through `X-Forwarded-Host` behind a proxy. The header was used as
+  given, so a value carrying a scheme and a path was advertised as
+  `http://https://evil.example.org/x/fhir` and one carrying a userinfo as
+  `http://user:pw@evil.example.org/fhir`. Only an authority (host, or
+  host:port) is taken from the header; anything else is ignored and the
+  request's own host is advertised. [f33a016]
+- **`ValueSet/$validate-code` resolves the implicit value set URL of every
+  code system.** FHIR R4 names the value set of all codes of a code system
+  `<system-url>/vs`, and `$expand` resolves it for every advertised system.
+  `$validate-code` did not: `http://snomed.info/sct/vs` was read as an
+  intensional SNOMED URL with the root concept `vs` (400, "Unknown root
+  concept 'vs'") and `http://loinc.org/vs` was called unresolvable. The form
+  now scopes membership to the whole code system. [c3954df]
+- **A method a path does not serve is reported as not-supported.** A
+  request with a method the path does not serve (DELETE on an instance
+  path, PUT on `/fhir/metadata`) answered 405 with issue.code `processing`
+  and the text "Method Not Allowed". It is now `not-supported`, like the
+  405 the read-only handlers issue themselves, and the text names the
+  method, the path and the methods the path serves. [db4404a]
 - **Advertised search parameters name their definitions.**
   `CapabilityStatement.rest.resource.searchParam` listed `url`, `version`,
   `name`, `title` and `status` without `definition`, which FHIR R4 requires
