@@ -211,6 +211,16 @@ class _DiscoveryOps:
             filter_params.extend(normalized_ttys)
 
         lowered_query = stripped_query.lower()
+        # Accent folding on both sides: 'Guillain-Barre' (an ASCII keyboard)
+        # used to miss every term spelled 'Guillain-Barré', and the accented
+        # spelling missed the unaccented ones. The same SQL function folds
+        # the column and the query, so the two cannot drift.
+        folded_name = f"strip_accents(LOWER({name_col}))"
+        folded_query = str(
+            self.con.execute("SELECT strip_accents(?)", [lowered_query]).fetchone()[0]
+        )
+        if not folded_query:
+            raise ValueError("query must contain a letter or a digit")
         # QC-218: escape LIKE metacharacters so user input is matched
         # literally. A bare '%' query previously matched ~all 10M active
         # atoms; the ranking CTE materialized and sorted the full match set
@@ -218,7 +228,7 @@ class _DiscoveryOps:
         # duckdb temp storage. DuckDB has no default LIKE escape character,
         # so each LIKE below carries an explicit ESCAPE '\'.
         escaped_query = (
-            lowered_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            folded_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         )
         prefix_pattern = f"{escaped_query}%"
         contains_pattern = f"%{escaped_query}%"
@@ -230,16 +240,16 @@ class _DiscoveryOps:
                        {name_col} AS STR, {cui_col} AS CUI,
                        {aui_col} AS AUI, {tty_col} AS TTY,
                        CASE
-                           WHEN LOWER({name_col}) = ? THEN 'exact'
-                           WHEN LOWER({name_col}) LIKE ? ESCAPE '\\' THEN 'prefix'
+                           WHEN {folded_name} = ? THEN 'exact'
+                           WHEN {folded_name} LIKE ? ESCAPE '\\' THEN 'prefix'
                            ELSE 'contains'
                        END AS match_type,
                        ROW_NUMBER() OVER (
                            PARTITION BY {source_col}, {code_col}
                            ORDER BY
                                CASE
-                                   WHEN LOWER({name_col}) = ? THEN 0
-                                   WHEN LOWER({name_col}) LIKE ? ESCAPE '\\' THEN 1
+                                   WHEN {folded_name} = ? THEN 0
+                                   WHEN {folded_name} LIKE ? ESCAPE '\\' THEN 1
                                    ELSE 2
                                END,
                                CASE {tty_col}
@@ -253,7 +263,7 @@ class _DiscoveryOps:
                        ) AS atom_rn
                 FROM {table_name}
                 WHERE {' AND '.join(filters)}
-                  AND LOWER({name_col}) LIKE ? ESCAPE '\\'
+                  AND {folded_name} LIKE ? ESCAPE '\\'
             ),
             deduped AS (
                 SELECT *
@@ -274,9 +284,9 @@ class _DiscoveryOps:
             LIMIT ?
             """,
             [
-                lowered_query,
+                folded_query,
                 prefix_pattern,
-                lowered_query,
+                folded_query,
                 prefix_pattern,
                 *filter_params,
                 contains_pattern,

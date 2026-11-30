@@ -85,6 +85,44 @@ BOTH = [pytest.param(False, id="raw-mrconso"), pytest.param(True, id="prepared-a
 @pytest.mark.parametrize("prepared", BOTH)
 
 
+class TestNameSearchFoldsAccents:
+    def test_unaccented_query_finds_accented_names(self, tmp_path, prepared):
+        """'Guillain-Barre' (what an ASCII keyboard types) missed every term
+        spelled 'Guillain-Barré'; the accented spelling missed the unaccented
+        ones. Both directions now match, on every surface built on
+        search_names (CLI, REST, MCP, FHIR $expand?filter=)."""
+        con, engine = _engine(tmp_path, prepared=prepared)
+        try:
+            found = {r.code.code for r in search_names("Guillain-Barre", engine)}
+            assert "G61.0" in found
+            assert "G62.9" in {r.code.code for r in search_names("Meniere", engine)}
+            assert "Z99.9" in {r.code.code for r in search_names("insulin", engine)}
+            assert "G61.0" in {r.code.code for r in search_names("guillain-barré", engine)}
+        finally:
+            con.close()
+
+    def test_match_type_is_judged_on_the_folded_name(self, tmp_path, prepared):
+        con, engine = _engine(tmp_path, prepared=prepared)
+        try:
+            exact = search_names("guillain-barre syndrome", engine)
+            assert [(r.code.code, r.match_type) for r in exact] == [("G61.0", "exact")]
+            prefix = search_names("guillain", engine)
+            assert {r.code.code for r in prefix} == {"G61.0"}
+            assert prefix[0].match_type == "prefix"
+        finally:
+            con.close()
+
+    def test_like_metacharacters_stay_literal(self, tmp_path, prepared):
+        con, engine = _engine(tmp_path, prepared=prepared)
+        try:
+            assert search_names("G61%", engine) == []
+            assert search_names("Barré syndrome", engine)[0].code.code == "G61.0"
+            assert search_names("metFORMIN", engine)[0].code.code == "6809"
+        finally:
+            con.close()
+
+
+@pytest.mark.parametrize("prepared", BOTH)
 class TestSourcesFilter:
     def test_sample_codes_rejects_an_empty_filter(self, tmp_path, prepared):
         """sample_codes(sources=[]) answered [] with no error while
