@@ -30,7 +30,7 @@ from medterm4ds.services.hierarchy import (
     get_descendants_bfs,
     normalize_hierarchy_direction,
 )
-from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, normalize_sources
+from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, sources_from_env
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.optimize import optimize_codes
@@ -70,7 +70,7 @@ class McpSettings:
             raise RuntimeError("MEDTERM4DS_DB is required for the MCP server.")
         return cls(
             db_path=Path(db_path),
-            sources=normalize_sources(os.getenv("MEDTERM4DS_SOURCES")),
+            sources=sources_from_env(os.getenv("MEDTERM4DS_SOURCES")),
             memory_profile=os.getenv("MEDTERM4DS_MEMORY_PROFILE", "fast"),  # type: ignore[arg-type]
             # CR-044 (review-5 finding 6): env_str treats whitespace-only as
             # unset like the facade/CLI; the old ``or None`` idiom passed

@@ -36,6 +36,19 @@ def normalize_sources(sources: Sequence[str] | str | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(normalized))
 
 
+def sources_from_env(raw: str | None) -> tuple[str, ...]:
+    """Inventory sources from ``MEDTERM4DS_SOURCES``.
+
+    An unset value, a blank one, or one that names no source (``","``) means
+    the default inventory — the rule the other env pins follow. A set-but-
+    empty variable (the CI ``${VAR:-}`` shape) used to prepare an EMPTY
+    shadow, so the server started and answered not-found for every code.
+    """
+    if raw is None:
+        return DEFAULT_INVENTORY_SOURCES
+    return normalize_sources(raw) or DEFAULT_INVENTORY_SOURCES
+
+
 def count_source_codes(con, sources: Sequence[str] | str | None = None) -> dict[str, int]:
     """Count distinct active codes by source in a DuckDB UMLS schema."""
     normalized_sources = normalize_sources(sources)

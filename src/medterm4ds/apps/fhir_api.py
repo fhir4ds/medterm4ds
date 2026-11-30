@@ -75,7 +75,7 @@ from medterm4ds.services.extraction import (
     DEFAULT_SEARCH_MODE as DEFAULT_EXTRACT_MODE,
 )
 from medterm4ds.services.hierarchy import get_descendants_bfs, is_descendant
-from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, normalize_sources
+from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, sources_from_env
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.search import MAX_QUERY_CHARS as MAX_SEARCH_QUERY_CHARS
@@ -619,7 +619,7 @@ class FhirApiSettings:
             search_index_dir=env_pin("MEDTERM4DS_SEARCH_INDEX_DIR"),
             # QC-390: same env contract as the MCP server (apps/mcp.py
             # McpSettings.from_env) so operators tune both surfaces once.
-            sources=normalize_sources(os.getenv("MEDTERM4DS_SOURCES")),
+            sources=sources_from_env(os.getenv("MEDTERM4DS_SOURCES")),
             # CR-044 (review-5 finding 6): env_str treats whitespace-only as
             # unset like the facade/CLI; the old ``or None`` idiom passed
             # " " through to validate_memory_limit and crashed at startup.

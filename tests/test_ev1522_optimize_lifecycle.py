@@ -117,6 +117,42 @@ class TestPreparedSchemaStamp:
             con.close()
 
 
+# -- prepare_cache: the temp-table shadow ---------------------------------
+
+
+class TestServerSourceSettings:
+    @pytest.mark.parametrize(
+        "settings_path",
+        [
+            "medterm4ds.apps.mcp.McpSettings",
+            "medterm4ds.apps.api.ApiSettings",
+            "medterm4ds.apps.fhir_api.FhirApiSettings",
+        ],
+    )
+    def test_blank_sources_env_means_the_default_inventory(
+        self, monkeypatch, tmp_path, settings_path
+    ):
+        """MEDTERM4DS_SOURCES set but blank (the CI `${VAR:-}` shape) used to
+        prepare an EMPTY shadow: a server that answers not-found for everything."""
+        import importlib
+
+        module, _, name = settings_path.rpartition(".")
+        settings = getattr(importlib.import_module(module), name)
+        from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES
+
+        monkeypatch.setenv("MEDTERM4DS_DB", str(tmp_path / "db.duckdb"))
+        for raw in ("", " ", " , "):
+            monkeypatch.setenv("MEDTERM4DS_SOURCES", raw)
+            assert settings.from_env().sources == DEFAULT_INVENTORY_SOURCES
+
+    def test_sources_env_still_parses_a_list(self, monkeypatch, tmp_path):
+        from medterm4ds.apps.mcp import McpSettings
+
+        monkeypatch.setenv("MEDTERM4DS_DB", str(tmp_path / "db.duckdb"))
+        monkeypatch.setenv("MEDTERM4DS_SOURCES", " rxnorm , atc ")
+        assert McpSettings.from_env().sources == ("RXNORM", "ATC")
+
+
 # -- memory profile honoring ---------------------------------------------
 
 
