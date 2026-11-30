@@ -9,6 +9,7 @@ from pathlib import Path
 import duckdb
 
 from medterm4ds.core.config import LocalDuckDBConfig
+from medterm4ds.core.normalize import normalize_source
 from medterm4ds.core.sql import chunks, sql_literal
 from medterm4ds.engines.duckdb._engine_base import *  # noqa: F401,F403
 
@@ -113,6 +114,19 @@ class _EngineState:
         if self.cache_prepared:
             return
 
+        # The sources are SABs: normalize case and aliases (the same
+        # normalization every (source, code) boundary applies), and never
+        # build an EMPTY shadow — it would answer not-found for every code.
+        requested = _dedupe(
+            normalize_source(source) for source in sources if str(source).strip()
+        )
+        if not requested:
+            raise ValueError(
+                "prepare_cache needs at least one source, got "
+                f"{list(sources)!r}; an empty list would shadow mrconso and "
+                "mrrel with nothing"
+            )
+
         # prepare_cache creates/drops multiple temp tables and mt4ds tables;
         # invalidate the existence cache so probes during and after prepare
         # don't return stale state from before the schema changed.
@@ -121,33 +135,56 @@ class _EngineState:
         catalog = self._base_catalog_name()
         base_conso = f'"{catalog}".main.mrconso'
         base_rel = f'"{catalog}".main.mrrel'
-        relevant_sources = tuple(_dedupe([*sources, "MEDLINEPLUS", "CHV"]))
+        relevant_sources = tuple(_dedupe([*requested, "MEDLINEPLUS", "CHV"]))
         placeholders = ",".join(["?"] * len(relevant_sources))
 
-        self.con.execute(
-            f"""
-            CREATE TEMP TABLE mrconso AS
-            SELECT CODE, TTY, STR, AUI, SUPPRESS, SAB, CUI
-            FROM {base_conso}
-            WHERE SUPPRESS = 'N'
-              AND CODE IS NOT NULL
-              AND CODE != ''
-              AND SAB IN ({placeholders})
-            """,
-            list(relevant_sources),
-        )
-        self.con.execute("CREATE TEMP TABLE mt4ds_cache_aui AS SELECT AUI FROM mrconso WHERE AUI IS NOT NULL")
-        self.con.execute("CREATE TEMP TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
-        self.con.execute(
-            f"""
-            INSERT INTO mrrel
-            SELECT r.AUI1, r.AUI2, r.RELA, r.REL
-            FROM {base_rel} r
-            WHERE r.AUI1 IN (SELECT AUI FROM mt4ds_cache_aui)
-              AND r.AUI2 IN (SELECT AUI FROM mt4ds_cache_aui)
-            """
-        )
-        self.con.execute("DROP TABLE mt4ds_cache_aui")
+        try:
+            self.con.execute(
+                f"""
+                CREATE TEMP TABLE mrconso AS
+                SELECT CODE, TTY, STR, AUI, SUPPRESS, SAB, CUI
+                FROM {base_conso}
+                WHERE SUPPRESS = 'N'
+                  AND CODE IS NOT NULL
+                  AND CODE != ''
+                  AND SAB IN ({placeholders})
+                """,
+                list(relevant_sources),
+            )
+            self.con.execute("CREATE TEMP TABLE mt4ds_cache_aui AS SELECT AUI FROM mrconso WHERE AUI IS NOT NULL")
+            self.con.execute("CREATE TEMP TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
+            self.con.execute(
+                f"""
+                INSERT INTO mrrel
+                SELECT r.AUI1, r.AUI2, r.RELA, r.REL
+                FROM {base_rel} r
+                WHERE r.AUI1 IN (SELECT AUI FROM mt4ds_cache_aui)
+                  AND r.AUI2 IN (SELECT AUI FROM mt4ds_cache_aui)
+                """
+            )
+            self.con.execute("DROP TABLE mt4ds_cache_aui")
+        except BaseException:
+            # A half-built shadow must not survive: lookups would keep
+            # answering from the new temp mrconso while every relationship
+            # query read the EMPTY temp mrrel, and the retry would fail on
+            # 'mrconso already exists' instead of the real cause. The names
+            # are catalog-qualified so only the TEMP tables can be dropped.
+            for table in ("mrconso", "mt4ds_cache_aui", "mrrel"):
+                self.con.execute(f"DROP TABLE IF EXISTS temp.main.{table}")
+            self._invalidate_table_exists_cache()
+            raise
+
+        served = {
+            str(row[0])
+            for row in self.con.execute("SELECT DISTINCT SAB FROM mrconso").fetchall()
+        }
+        absent = [source for source in relevant_sources if source not in served]
+        if absent:
+            logger.warning(
+                "prepare_cache: source(s) %s have no active codes in this database "
+                "and are not served through this connection.",
+                ", ".join(repr(source) for source in absent),
+            )
 
         if create_indexes:
             for ddl in (

@@ -13,6 +13,7 @@ import duckdb
 import pytest
 
 from medterm4ds.core.config import local_duckdb_config
+from medterm4ds.core.models import CodeRef
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.engines.duckdb import prepared as prepared_mod
 
@@ -118,6 +119,62 @@ class TestPreparedSchemaStamp:
 
 
 # -- prepare_cache: the temp-table shadow ---------------------------------
+
+
+class TestPrepareCacheShadow:
+    def test_rejects_an_empty_source_list(self, tmp_path):
+        con, engine = _engine(_mkdb(tmp_path / "db.duckdb"))
+        try:
+            with pytest.raises(ValueError, match="at least one source"):
+                engine.prepare_cache([])
+            assert _temp_tables(con) == []
+            assert engine.cache_prepared is False
+        finally:
+            con.close()
+
+    def test_normalizes_source_names_and_warns_about_absent_ones(self, tmp_path, caplog):
+        con, engine = _engine(_mkdb(tmp_path / "db.duckdb"))
+        try:
+            with caplog.at_level(logging.WARNING):
+                engine.prepare_cache(["atc", "NOPE"])
+            infos = engine.get_code_infos([CodeRef("ATC", "A10AB01"), CodeRef("RXNORM", "860975")])
+            # 'atc' was served through its UMLS abbreviation; a source that is
+            # not in the request (RXNORM) is not visible through the shadow.
+            assert [bool(info) for info in infos] == [True, False]
+            warnings = [rec.message for rec in caplog.records if "NOPE" in rec.message]
+            assert len(warnings) == 1
+        finally:
+            con.close()
+
+    def test_failure_leaves_no_half_shadow(self, tmp_path):
+        """The mrrel build failing (here: no mrrel table) used to leave the
+        temp mrconso and an EMPTY temp mrrel behind: lookups kept working
+        while every hierarchy answer was silently empty, and the retry failed
+        with 'mrconso already exists' instead of the real cause."""
+        con, engine = _engine(_mkdb(tmp_path / "norel.duckdb", mrrel=False))
+        try:
+            ref = CodeRef("SNOMEDCT_US", "44054006")
+            with pytest.raises(duckdb.CatalogException, match="mrrel"):
+                engine.prepare_cache()
+            assert _temp_tables(con) == []
+            assert engine.cache_prepared is False
+            base_tables = sorted(r[0] for r in con.execute("SHOW TABLES").fetchall())
+            assert base_tables == ["mrconso"]  # the base table survived the rollback
+            # The unprepared connection is honest about the missing table.
+            with pytest.raises(duckdb.CatalogException, match="mrrel"):
+                engine.get_code_relations([ref], direction="ancestors", max_depth=1)
+            # A retry reports the cause again, not 'mrconso already exists'.
+            with pytest.raises(duckdb.CatalogException, match="mrrel does not exist"):
+                engine.prepare_cache()
+            # Once the cause is fixed the same connection prepares normally.
+            con.execute("CREATE TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
+            con.executemany("INSERT INTO mrrel VALUES (?, ?, ?, ?)", RELS)
+            engine.prepare_cache()
+            assert _temp_tables(con) == ["mrconso", "mrrel"]
+            relations = engine.get_code_relations([ref], direction="ancestors", max_depth=1)
+            assert [rel.target.code for rel in relations] == ["73211009"]
+        finally:
+            con.close()
 
 
 class TestServerSourceSettings:
