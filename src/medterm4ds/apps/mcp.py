@@ -1360,6 +1360,11 @@ def create_mcp_server(
     ) -> dict[str, Any] | str:
         """Optimize a valueset into compact hierarchy include/exclude rules.
 
+        relationship is the UMLS hierarchy relationship (default: isa).
+        'is-a' is accepted for isa; any other value must be a RELA/REL the
+        source carries in this database. include_codes adds each rule's
+        covered and excluded codes to the result.
+
         Note: output_format here is the RENDER format (dict/table/tree); the
         rule format is rule_format (compact/flat). Passing
         output_format='compact'/'flat' (the Python/CLI rule-format

@@ -934,14 +934,23 @@ def _add_optimize_args(parser: argparse.ArgumentParser) -> None:
     _add_common_engine_args(parser)
     parser.add_argument("--source", required=True, help="Source vocabulary for all codes.")
     parser.add_argument("--code", action="append", required=True, help="Code to optimize.")
-    parser.add_argument("--relationship", default=None, help="Hierarchy relationship override.")
+    parser.add_argument(
+        "--relationship",
+        default=None,
+        help="Hierarchy relationship (default: isa). 'is-a' is accepted for isa; any other "
+             "value must be a UMLS RELA/REL the source carries in this database.",
+    )
     parser.add_argument(
         "--output-format",
         choices=("compact", "flat"),
         default="compact",
         help="Optimize rule format.",
     )
-    parser.add_argument("--include-codes", action="store_true", help="Include the input code list in the output payload.")
+    parser.add_argument(
+        "--include-codes",
+        action="store_true",
+        help="Include each rule's covered and excluded codes in the output.",
+    )
     parser.add_argument("--output", default=None, help="Optional output path. Defaults to stdout JSON.")
     parser.add_argument(
         "--format",

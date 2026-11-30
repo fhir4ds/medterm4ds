@@ -201,9 +201,17 @@ class ResolveRequest(BaseModel):
 
 class OptimizeRequest(BaseModel):
     codes: list[CodeInput] = Field(default_factory=list, max_length=MAX_CODES_PER_REQUEST)
-    relationship: str | None = None
+    relationship: str | None = Field(
+        default=None,
+        description=(
+            "UMLS hierarchy relationship (default: isa). 'is-a' is accepted for isa; any "
+            "other value must be a RELA/REL the source carries in this database."
+        ),
+    )
     output_format: Literal["compact", "flat"] = "compact"
-    include_codes: bool = False
+    include_codes: bool = Field(
+        default=False, description="Add each rule's covered and excluded codes to the result."
+    )
 
 
 def create_app(settings: ApiSettings | None = None) -> FastAPI:
