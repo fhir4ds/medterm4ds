@@ -136,6 +136,124 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now a `ValueError` at the boundary. A `temp_directory` that contains an
   apostrophe opened the connection instead of failing on the malformed
   statement. [9bb9b20, bcaa9cc]
+- **Mappings report each same-CUI target code once.** The prepared
+  crosswalk tables hold one row per target atom, and every reader mapped
+  rows one to one. A target concept with six active atoms (ICD-10-CM E11
+  to SNOMEDCT_US 44054006) came back as six identical mappings, `$translate`
+  emitted six identical matches, and `max_results_per_code` was spent on
+  duplicates. [f5bc8e0]
+- **A historical lookup keeps the atom's term type.** A lookup with
+  `resolve_mode="historical"` returned `tty=None` for an obsolete atom that
+  has one (the RxNorm brand 128793, "Vicodin", TTY BN). [0898e04]
+- **`bytes` is rejected as a code.** `lookup("SNOMEDCT_US", b"44054006")`
+  was accepted as a sequence of codes and answered with one not-found row
+  per byte. It now raises `TypeError`, as an integer code already did.
+  [e6f84e9]
+- **The source labels `ICD-10-CM` and `ICD-10-PCS` are accepted.** The
+  official hyphenated spellings were missing from the label map, so they
+  were silent not-founds on the Python surface while the FHIR surface
+  accepted the canonical URIs. [7074e45]
+- **The hierarchy service rejects empty and URI-form sources and empty
+  codes.** It answered a success-shaped `[]` where lookup, mapping and
+  patient-friendly raise, and logged "prepared tables stale" for the
+  source `''`. An unknown but well-formed source still answers `[]`.
+  [0b53b2b]
+- **`$lookup` survives a malformed patient-friendly baseline file.** A
+  well-formed JSON file whose top level is not an object was reported as
+  loaded at startup, and every `$lookup` for that code system then failed
+  with a text/plain 500. A non-string `canonical_system`, `name` or `tty`
+  in an entry did the same. The loader now requires a code-to-entry object
+  and otherwise reports the source as missing, with a warning that names
+  the file. [332d0eb]
+- **`patient_friendly` says what `max_depth=0` still returns.** `max_depth`
+  bounds the broader-hierarchy walk only. The RxNorm group/ingredient
+  ladder does not read it, so an RxNorm brand still answers at match depth
+  3. The service warning, the CLI warning and both help strings promised
+  "exact/same-CUI matches only". Wording only; no behaviour change.
+  [4101cee]
+- **`Terminology.search` forwards the caller's filters.** `tty_filters` was
+  dropped, so a caller asking for preferred terms got unfiltered rows with
+  no signal, and an explicitly empty `sources` was turned into "every
+  vocabulary". An empty `sources` now raises as the service does. A TTY
+  filter together with an intelligent mode (`lexical`, `semantic`,
+  `hybrid`, `canonical`) raises: those modes match codes, not atoms.
+  [41f3b3c]
+- **Unknown result types are rejected in every search mode.** Lexical,
+  semantic and hybrid search intersected unknown names away and returned
+  an empty result, so `result_types=["bogus"]` was indistinguishable from
+  "no match" while canonical mode raised. One request drew opposite
+  verdicts on `$search`: 200 with `total=0` on lexical and hybrid, 400 on
+  canonical. All modes now raise a `ValueError` that names the valid
+  types. [713d74f]
+- **`medterm4ds search` canonicalizes displays when `MEDTERM4DS_DB` is
+  set.** The engine settings were read from arguments the search parser
+  does not define; the error was swallowed and results shipped the raw
+  index display, which is the matched atom text (several codes all read
+  "Metformin"). [de7f07b]
+- **Name search folds accents.** `search_names` (the CLI, REST and MCP
+  `search-names`, and FHIR `$expand?filter=`) matched literally, so
+  `Guillain-Barre` missed every term spelled `Guillain-Barré` and the
+  accented spelling missed the unaccented ones. Both now return the same
+  results. [43b1ac0]
+- **LOINC surrogate codes stay out of name search.** `MTHU*` codes are
+  UMLS-assigned stand-ins for unpublished LOINC parts, not LOINC codes.
+  The implicit `http://loinc.org/vs` expansion already excluded them;
+  name search still offered them, so 8 of the first 100
+  `$expand?filter=creatinine` results were not LOINC codes. Other
+  vocabularies' `MTHU` codes are untouched. [c5b60fb]
+- **TTY filters are validated.** `tty_filters=[]`, `[""]` or `" , "`
+  silently returned unfiltered results, and an unknown TTY returned an
+  empty result that looked like "no match". A filter with no non-blank
+  entry now raises `ValueError`, and so does a filter none of whose TTYs
+  exist in the database (the error names them). A TTY that exists but not
+  in the selected vocabularies is still a real empty result. [c743d02]
+- **Discovery validates its arguments.** An explicitly empty source filter
+  (`sources=[]`, `""`, `" , "`) returned an empty result where an unknown
+  source raises. A source given as a FHIR URI or OID got a generic "not
+  found"; the message now says a UMLS source abbreviation is expected. A
+  float, boolean, string or `None` passed as `query`, `limit` or
+  `per_source` was compared or failed deeper down; it now raises
+  `TypeError` at the boundary. This covers source stats, sample codes,
+  name search and cross-reference. [b1784e8]
+- **`discover` and `cross_reference` validate their arguments.**
+  `cross_reference(to_sources=[])` fell through to the default targets, an
+  unknown `from_source` returned an empty success, and `mode=None`
+  crashed. `discover` accepted a float `depth` or `limit`, and an unknown
+  code came back as the root of the result as if it existed; the root is
+  now the usual missing-code shape (null fields) with no descendants.
+  [31e385f]
+- **Sources without a hierarchy are no longer called stale.** The
+  prepared-table gate logged "stale or partial; rebuild" on every hierarchy
+  call for CVX and HCPCS, which carry no hierarchy edges by design. The
+  warning now fires only for a source whose hierarchy the tables should
+  hold. [6d4d22d]
+- **One over-long mention no longer fails the whole `extract` call.** A
+  mention longer than the search query limit (a pasted URL or blob that
+  the model typed as an entity) raised the search layer's query-length
+  error for the whole document: Python raised, and FHIR `$extract`
+  answered 400 for a text well under its own size cap. Such a span cannot
+  resolve and is now dropped like any other unresolved mention. [072b322]
+- **`result_types` is a hard filter in every extraction mode.** In the
+  lexical, semantic and hybrid modes a `result_types` made only of names
+  the category indexes cannot serve (`drug_class`, `symptom`, `vital`) was
+  intersected to an empty set and the filter silently skipped:
+  `result_types=["vital"]` returned drugs and diagnoses. Such a request
+  now raises `ValueError` naming the served categories, as the search
+  surface does. [af665cb]
+- **`extract` validates per-call `ner_labels`.** An empty list reached the
+  model as its own `IndexError` on Python and MCP, and a blank label was
+  accepted and left the mention's vocabulary unconstrained. The labels
+  must now be a non-empty list of non-blank strings. `None` keeps the
+  pipeline defaults and a bare string is the single-label form. [b2d1961]
+- **Cache and download repairs.** The interrupted-refresh recovery parsed
+  the process id in a leftover's name with `str.isdigit()`, which is true
+  for characters such as a superscript two that `int()` rejects, so such a
+  directory next to an absent release aborted the recovery [575acda]. A
+  blank string passed as the explicit athena token reached the hub as a
+  malformed `Authorization` header on huggingface_hub 1.x [bba3f34]. The
+  opt-in thread pin ran after `from gliner import GLiNER` had already
+  loaded torch, so the variables it exports arrived too late for the
+  OpenMP runtime that import had started [2094cbb].
 
 ### Notes
 
