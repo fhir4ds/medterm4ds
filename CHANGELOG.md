@@ -247,6 +247,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accepted and left the mention's vocabulary unconstrained. The labels
   must now be a non-empty list of non-blank strings. `None` keeps the
   pipeline defaults and a bare string is the single-label form. [b2d1961]
+- **The default code sample works on a partial database.** `sample_codes()`
+  with no sources (Python, MCP, REST and the CLI) asked for the whole
+  standard inventory and failed on every source the database lacks
+  (`source(s) not found in this database: 'HCPCS', 'CVX', 'ATC'`), for
+  example on a database built from part of UMLS. It now samples the
+  standard inventory as far as the database carries it, and a database
+  with none of it from every source it has. An explicit `sources` list is
+  checked as before.
 - **The athena `$translate` answer names its target system.** Through
   `urn:medterm4ds:athena-conceptmap` each match carried `"system": "ATHENA"`
   in `match.concept`: an internal label, not a system URI. The map translates

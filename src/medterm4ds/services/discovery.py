@@ -108,7 +108,13 @@ def sample_source_codes(
     sources: Sequence[str] | str | None = None,
     per_source: int = 10,
 ) -> list[CodeRef]:
-    """Return sample active codes by source."""
+    """Return sample active codes by source.
+
+    With no sources the sample comes from the default inventory, narrowed to
+    the sources this database carries: a database built from part of UMLS
+    lacks some of them. A database with none of the inventory is sampled
+    from every source it has.
+    """
     per_source = _require_int("per_source", per_source)
     if per_source < 1:
         raise ValueError("per_source must be at least 1")
@@ -120,10 +126,16 @@ def sample_source_codes(
     # error while the sibling inventory and name search reject it).
     normalized = _normalize_sources_filter(sources)
     if normalized is None:
-        normalized = normalize_sources(None)  # the default inventory
+        present = {stat.source for stat in engine.get_source_stats()}
+        normalized = tuple(
+            source for source in normalize_sources(None) if source in present
+        )
+        if not normalized:
+            normalized = tuple(sorted(present))
+        # Derived from the database itself: nothing to check it against.
+        return engine.sample_source_codes(normalized, per_source=per_source)
     codes = engine.sample_source_codes(normalized, per_source=per_source)
-    if normalized:
-        _validate_source_presence(normalized, {code.source for code in codes})
+    _validate_source_presence(normalized, {code.source for code in codes})
     return codes
 
 

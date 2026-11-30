@@ -982,10 +982,15 @@ def _add_sources_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_sample_codes_args(parser: argparse.ArgumentParser) -> None:
     _add_common_engine_args(parser)
+    # No argparse default: the service samples the standard inventory as far
+    # as this database carries it. A literal default here was an explicit
+    # list, and a database built from part of UMLS failed on every source
+    # it lacks.
     parser.add_argument(
         "--sources",
-        default=",".join(DEFAULT_INVENTORY_SOURCES),
-        help="Comma-separated source vocabularies.",
+        default=None,
+        help="Comma-separated source vocabularies. Defaults to the standard "
+        "inventory, as far as this database carries it.",
     )
     parser.add_argument(
         "--per-source",
