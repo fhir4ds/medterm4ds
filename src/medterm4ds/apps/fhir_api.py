@@ -778,6 +778,32 @@ _EXTRACT_KNOWN_PARAMS = frozenset(
 )
 
 
+def fhir_parameter_entries(body: dict[str, Any]) -> list[Any]:
+    """``parameter`` entries of a FHIR Parameters body, read defensively.
+
+    The one iteration boundary for every reader of a Parameters body (the
+    nested ``_parameter_entries`` inside ``create_fhir_app`` delegates here).
+    Absent, JSON null, and non-array ``parameter`` values all read as "no
+    entries": iterating them raised TypeError that reached the client as a
+    bare 500. Per-entry shape guards stay with each reader.
+    """
+    if not isinstance(body, dict):
+        return []
+    raw = body.get("parameter")
+    return raw if isinstance(raw, list) else []
+
+
+def _coding_array(codeable_concept: dict[str, Any]) -> list[Any]:
+    """``coding`` entries of a client-supplied CodeableConcept, read defensively.
+
+    Absent, JSON null, and non-array ``coding`` values read as "no codings"
+    for the same reason as ``fhir_parameter_entries``: iterating a non-array
+    raised TypeError that reached the client as a bare 500.
+    """
+    raw = codeable_concept.get("coding")
+    return raw if isinstance(raw, list) else []
+
+
 def _parameter_names_present(body: dict[str, Any]) -> set[str]:
     """Names of every parameter entry in a FHIR Parameters body.
 
@@ -788,10 +814,7 @@ def _parameter_names_present(body: dict[str, Any]) -> set[str]:
     type.
     """
     names: set[str] = set()
-    # QC-245 family: a JSON null ``parameter`` value means absent —
-    # iterate nothing rather than crash on None.
-    entries = body.get("parameter") or []
-    for param in entries if isinstance(body, dict) else []:
+    for param in fhir_parameter_entries(body):
         if isinstance(param, dict) and "name" in param:
             names.add(str(param["name"]))
     return names
@@ -799,7 +822,7 @@ def _parameter_names_present(body: dict[str, Any]) -> set[str]:
 
 def _raw_parameter_value(body: dict[str, Any], name: str) -> Any:
     """First raw value[x] of a named parameter in a FHIR Parameters body."""
-    for param in body.get("parameter", []) if isinstance(body, dict) else []:
+    for param in fhir_parameter_entries(body):
         if (
             isinstance(param, dict)
             and param.get("name") == name
@@ -1160,6 +1183,26 @@ except ImportError:
     FastAPI = None  # type: ignore[assignment,misc]
 
 
+def _compose_system(block: dict[str, Any]) -> str:
+    """``system`` of a ValueSet compose include/exclude block.
+
+    An absent or JSON null ``system`` reads as "" (a system-less block).
+    Any other non-string is refused: forwarded as a URI it reached the
+    canonical-URI resolver as a number or a list and failed with a bare 500.
+    A ``ValueError`` here is rendered as a 400 OperationOutcome by the
+    ``$expand`` callers (the QC-252 contract for unresolvable systems).
+    """
+    system = block.get("system")
+    if system is None:
+        return ""
+    if not isinstance(system, str):
+        raise ValueError(
+            "ValueSet.compose include/exclude system must be a string URI; "
+            f"got {type(system).__name__}."
+        )
+    return system
+
+
 def expand_intensional_value_set(
     engine: Any, value_set: dict[str, Any], count: int = 1000,
     *, include_retired: bool = False,
@@ -1230,7 +1273,7 @@ def expand_intensional_value_set(
     for include in compose_includes:
         if not isinstance(include, dict):
             continue
-        inc_system = include.get("system", "")
+        inc_system = _compose_system(include)
         # QC-252 validation applies only when the block DECLARES a system.
         # A system-less include is the FHIR R4 §4.9.9 ``valueSet`` import
         # form (or a version-only include) — unimplemented here (CF-
@@ -1382,7 +1425,7 @@ def expand_intensional_value_set(
     for exclude in compose_excludes:
         if not isinstance(exclude, dict):
             continue
-        exc_system = exclude.get("system", "")
+        exc_system = _compose_system(exclude)
         # See the include loop: system-less blocks (valueSet imports) are
         # silently ignored, not rejected (QC-252 covers declared systems).
         exc_source = _resolve_compose_system(exc_system) if exc_system else ""
@@ -4788,6 +4831,14 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 continue
             system_uri = coding.get("system", "")
             code = coding.get("code", "")
+            # A system or code that is not a string (a number, a list) names
+            # no concept: read it as missing, like an absent one. Forwarded
+            # to the closure table it failed inside DuckDB and reached the
+            # client as a bare 500.
+            if not isinstance(system_uri, str):
+                system_uri = ""
+            if not isinstance(code, str):
+                code = ""
             if code and system_uri:
                 # QC-271 (HIGH): the prior ``fhir_uri_to_system(x) or x``
                 # fallback accepted unresolvable system URIs (uppercase
@@ -6210,8 +6261,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         the conformant fix at the iteration boundary. Found by QC-001
         (EDGE_CASE) — regression of the 10th PROMOTED pattern's intent.
         """
-        raw = body.get("parameter")
-        return raw if isinstance(raw, list) else []
+        return fhir_parameter_entries(body)
 
     def _wrong_typed_parameter(
         body: dict[str, Any], names: set[str], *, boolean_names: set[str] = frozenset()
@@ -6292,6 +6342,13 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             if not isinstance(param, dict):
                 continue
             name = param.get("name", "")
+            # A parameter is addressed by its name: an entry whose ``name``
+            # is not a string (a list, an object, a number) names nothing
+            # and is skipped here. Keying ``out`` on it raised TypeError
+            # (unhashable) for a list or object, which reached the client as
+            # a bare 500; the unknown-name check reports it as a 400.
+            if not isinstance(name, str):
+                continue
             # QC-046/QC-056 (HIGH): the previous iteration included
             # ``valueBoolean`` and called ``str(value)`` on it. Python's
             # ``str(True) == 'True'`` (capital T) silently coerces a wrong-
@@ -6335,8 +6392,9 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             if not isinstance(param, dict):
                 continue
             value = param.get("valueBoolean")
-            if isinstance(value, bool):
-                out[str(param.get("name", ""))] = value
+            name = param.get("name", "")
+            if isinstance(value, bool) and isinstance(name, str):
+                out[name] = value
         return out
 
     def _extract_coding_from_parameters(body: dict[str, Any]) -> tuple[str, str] | None:
@@ -6416,7 +6474,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             cc = param.get("valueCodeableConcept")
             if not isinstance(cc, dict):
                 continue
-            for coding in (cc.get("coding") or []):  # QC-245: explicit null ≠ absent
+            for coding in _coding_array(cc):
                 if not isinstance(coding, dict):
                     continue
                 system = coding.get("system")
@@ -6456,7 +6514,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             if not isinstance(cc, dict):
                 continue
             pairs: list[tuple[str, str]] = []
-            for coding in (cc.get("coding") or []):  # QC-245: explicit null ≠ absent
+            for coding in _coding_array(cc):
                 if not isinstance(coding, dict):
                     continue
                 system = coding.get("system")
