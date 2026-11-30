@@ -127,6 +127,28 @@ class _DiscoveryOps:
 
 
 
+    def _ttys_present(
+        self, table_name: str, tty_col: str, ttys: Sequence[str]
+    ) -> set[str]:
+        """The requested TTYs that exist in ``table_name`` (memoized per engine)."""
+        cache = getattr(self, "_tty_presence_cache", None)
+        if cache is None:
+            cache = {}
+            self._tty_presence_cache = cache
+        cache_key = (table_name, frozenset(ttys))
+        if cache_key not in cache:
+            placeholders = ",".join(["?"] * len(ttys))
+            cache[cache_key] = {
+                row[0]
+                for row in self.con.execute(
+                    f"SELECT DISTINCT {tty_col} FROM {table_name} WHERE {tty_col} IN ({placeholders})",
+                    list(ttys),
+                ).fetchall()
+            }
+        return cache[cache_key]
+
+
+
     def search_names(
         self,
         query: str,
@@ -214,6 +236,15 @@ class _DiscoveryOps:
             filter_params.extend(normalized_sources)
         if tty_filters:
             normalized_ttys = _dedupe([tty.upper() for tty in tty_filters])
+            # A typo'd TTY returned no rows, like a query without matches
+            # (the QC-424 shape, for TTYs). Reject when NO requested TTY
+            # exists in the table this search reads; a TTY that exists but
+            # not in the selected source is a real empty result.
+            if not self._ttys_present(table_name, tty_col, normalized_ttys):
+                raise ValueError(
+                    "tty filter(s) not found in this database: "
+                    + ", ".join(repr(tty) for tty in normalized_ttys)
+                )
             filters.append(f"{tty_col} IN ({','.join(['?'] * len(normalized_ttys))})")
             filter_params.extend(normalized_ttys)
 

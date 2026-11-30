@@ -140,6 +140,36 @@ class TestLoincSurrogateCodes:
 
 
 @pytest.mark.parametrize("prepared", BOTH)
+class TestTtyFilter:
+    def test_blank_filter_is_rejected_instead_of_widening(self, tmp_path, prepared):
+        """tty_filters=[''] (or ',' or []) was normalized to nothing, which the
+            engine read as 'no TTY filter': the caller asked for one (blank)
+            TTY and got every TTY. sources=[''] was already rejected."""
+        con, engine = _engine(tmp_path, prepared=prepared)
+        try:
+            for blank in ([""], " , ", []):
+                with pytest.raises(ValueError, match="tty_filters must contain"):
+                    search_names("metformin", engine, tty_filters=blank)
+            assert {r.tty for r in search_names("metformin", engine, tty_filters=None)} == {"IN", "SCD"}
+        finally:
+            con.close()
+
+    def test_unknown_tty_is_named(self, tmp_path, prepared):
+        """A typo'd TTY returned no rows, like a query with no matches
+            (the QC-424 shape for sources). Rejected when NO requested TTY
+            exists; a TTY that exists but not in the source is a real
+            empty result."""
+        con, engine = _engine(tmp_path, prepared=prepared)
+        try:
+            with pytest.raises(ValueError, match="ZZZ"):
+                search_names("metformin", engine, tty_filters=["ZZZ"])
+            assert [r.code.code for r in search_names("metformin", engine, tty_filters=["IN", "ZZZ"])] == ["6809"]
+            assert search_names("metformin", engine, sources=["RXNORM"], tty_filters=["PT"]) == []
+        finally:
+            con.close()
+
+
+@pytest.mark.parametrize("prepared", BOTH)
 class TestSourcesFilter:
     def test_sample_codes_rejects_an_empty_filter(self, tmp_path, prepared):
         """sample_codes(sources=[]) answered [] with no error while

@@ -205,11 +205,29 @@ def search_names(
 
 
 def _normalize_ttys(values: Sequence[str] | str | None) -> tuple[str, ...] | None:
+    """Normalize a TTY filter, or None when none was given.
+
+    A filter with no non-blank entry is an error, not "every TTY": the
+    caller asked for one (blank) TTY and used to get unfiltered results.
+    """
     if values is None:
         return None
     if isinstance(values, str):
-        raw_values = [part.strip() for part in values.split(",")]
+        raw_values: list[object] = values.split(",")
+    elif isinstance(values, Sequence):
+        raw_values = list(values)
     else:
-        raw_values = [str(value).strip() for value in values]
-    normalized = [value.upper() for value in raw_values if value]
-    return tuple(dict.fromkeys(normalized))
+        raise TypeError(
+            "tty_filters must be a list of strings or a comma-separated string, "
+            f"got {type(values).__name__}"
+        )
+    normalized: list[str] = []
+    for value in raw_values:
+        tty = _require_str("tty_filters entry", value).strip().upper()
+        if tty and tty not in normalized:
+            normalized.append(tty)
+    if not normalized:
+        raise ValueError(
+            "tty_filters must contain at least one non-blank TTY (e.g. PT) when provided."
+        )
+    return tuple(normalized)
