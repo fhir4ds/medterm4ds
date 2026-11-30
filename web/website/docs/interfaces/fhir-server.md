@@ -239,6 +239,10 @@ entry, in the same order. Each entry carries `response.status` and either
 OperationOutcome). Supported operations in batch: `$lookup`, `$validate-code`
 (CodeSystem + ValueSet), `$subsumes`, `$closure`, `$expand`, `$translate`.
 
+A batch Bundle carries at most 1000 entries (413 above that). Request bodies
+are JSON and at most 10 MB: a body in another media type, XML included, is
+answered `415 Unsupported Media Type`, a larger one `413`.
+
 medterm4ds is read-only; `type=transaction` is accepted and processed as
 `batch` (no write operations to roll back). Batch processing is sequential per
 FHIR R4 §3.7 — the value is HTTP-roundtrip amortization, not throughput

@@ -251,21 +251,24 @@ class TestMethodSemantics:
             r.json().get("resourceType") == "OperationOutcome"
         )
 
-    def test_c41_text_plain_body_422(self, fhir_client):
+    def test_c41_text_plain_body_415(self, fhir_client):
+        """A body in a media type the server does not read is 415
+        (was 422, the JSON parser's answer)."""
         r = fhir_client.post(
             "/fhir/CodeSystem/$lookup", content=b"not json",
             headers={"Content-Type": "text/plain"},
         )
-        assert r.status_code == 422
+        assert r.status_code == 415
+        assert r.json()["resourceType"] == "OperationOutcome"
 
-    def test_c42_xml_ct_json_body_422(self, fhir_client):
+    def test_c42_xml_ct_json_body_415(self, fhir_client):
         r = fhir_client.post(
             "/fhir/CodeSystem/$lookup",
             json={"resourceType": "Parameters",
                   "parameter": []},
             headers={"Content-Type": "application/fhir+xml"},
         )
-        assert r.status_code == 422
+        assert r.status_code == 415
 
 
 class TestOutParamShapes:

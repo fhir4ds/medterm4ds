@@ -9,6 +9,7 @@ such body now answers with the operation's own OperationOutcome.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import tempfile
@@ -340,4 +341,121 @@ class TestAdvertisedServiceAddress:
         assert fhir_api_port() == DEFAULT_PORT
         monkeypatch.setenv("MEDTERM4DS_FHIR_API_PORT", " 8001 ")
         assert fhir_api_port() == 8001
+
+
+# ---------------------------------------------------------------------------
+# Request-body limits
+# ---------------------------------------------------------------------------
+
+
+def _lookup_entry() -> dict:
+    return {
+        "request": {
+            "method": "GET",
+            "url": f"/fhir/CodeSystem/$lookup?system={SCT}&code=73211009",
+        },
+    }
+
+
+class TestBodyLimits:
+    """A body the server will not read is refused before any handler runs."""
+
+    @pytest.mark.parametrize(
+        "media_type",
+        [
+            "text/plain",
+            "application/fhir+xml",
+            "application/xml",
+            "text/xml",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data; boundary=x",
+            "application/octet-stream",
+        ],
+    )
+    def test_non_json_body_is_an_unsupported_media_type(
+        self, fhir_client, media_type: str
+    ) -> None:
+        response = fhir_client.post(
+            "/fhir/CodeSystem/$lookup",
+            content=b'{"resourceType": "Parameters"}',
+            headers={"content-type": media_type},
+        )
+        status, resource_type, text = _outcome(response)
+        assert (status, resource_type) == (415, "OperationOutcome")
+        assert "Unsupported Media Type" in text
+        assert media_type.split(";")[0] in text
+
+    def test_unsupported_media_type_honours_the_negotiated_format(
+        self, fhir_client
+    ) -> None:
+        response = fhir_client.post(
+            "/fhir/CodeSystem/$lookup",
+            content=b"<Parameters/>",
+            headers={"content-type": "application/fhir+xml", "accept": "application/fhir+xml"},
+        )
+        assert response.status_code == 415
+        assert response.headers["content-type"].startswith("application/fhir+xml")
+        assert "OperationOutcome" in response.text
+
+    @pytest.mark.parametrize("with_length", [True, False])
+    def test_oversized_body_is_refused(self, fhir_client, with_length: bool) -> None:
+        from medterm4ds.apps._request_limits import MAX_REQUEST_BODY_BYTES
+
+        head = b'{"resourceType": "Parameters", "parameter": [{"name": "display", "valueString": "'
+        pad = b"a" * MAX_REQUEST_BODY_BYTES
+        tail = b'"}]}'
+        if with_length:
+            response = fhir_client.post(
+                "/fhir/CodeSystem/$lookup", content=head + pad + tail, headers=JSON
+            )
+        else:
+            response = asyncio.run(
+                _post_streamed(fhir_client.app, [head, pad, tail])
+            )
+        text = response.json()["issue"][0]["diagnostics"]
+        assert response.status_code == 413
+        assert str(MAX_REQUEST_BODY_BYTES) in text
+
+    def test_body_within_the_limit_reaches_the_operation(self, fhir_client) -> None:
+        from medterm4ds.apps._request_limits import MAX_REQUEST_BODY_BYTES
+
+        body = _parameters(GOOD_SYSTEM, GOOD_CODE)
+        assert len(json.dumps(body)) < MAX_REQUEST_BODY_BYTES
+        response = _post(fhir_client, "/fhir/CodeSystem/$lookup", body)
+        assert (response.status_code, response.json()["resourceType"]) == (200, "Parameters")
+
+    def test_batch_over_the_entry_cap_is_refused(self, fhir_client) -> None:
+        bundle = {"resourceType": "Bundle", "type": "batch", "entry": [_lookup_entry()] * 1001}
+        status, resource_type, text = _outcome(_post(fhir_client, "/fhir", bundle))
+        assert (status, resource_type) == (413, "OperationOutcome")
+        assert "1001" in text and "1000" in text
+
+    def test_batch_at_the_entry_cap_is_processed(self, fhir_client) -> None:
+        bundle = {"resourceType": "Bundle", "type": "batch", "entry": [_lookup_entry()] * 1000}
+        response = _post(fhir_client, "/fhir", bundle)
+        assert (response.status_code, response.json()["resourceType"]) == (200, "Bundle")
+        assert [e["response"]["status"] for e in response.json()["entry"]][:1] == ["200"]
+        assert len(response.json()["entry"]) == 1000
+
+    def test_rest_facade_shares_the_limit(self) -> None:
+        pytest.importorskip("fastapi")
+        from medterm4ds.apps import _request_limits
+        from medterm4ds.apps import api as rest_api
+
+        assert rest_api.MAX_REQUEST_BODY_BYTES is _request_limits.MAX_REQUEST_BODY_BYTES
+
+
+async def _post_streamed(app, chunks: list[bytes]):
+    """POST a body in chunks, so no Content-Length is sent."""
+    import httpx
+
+    async def stream():
+        for chunk in chunks:
+            yield chunk
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        return await client.post(
+            "/fhir/CodeSystem/$lookup", content=stream(), headers=JSON
+        )
 

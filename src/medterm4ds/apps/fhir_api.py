@@ -29,6 +29,11 @@ if TYPE_CHECKING:
 
 from medterm4ds import __version__
 from medterm4ds.apps._asyncutil import run_db as _run_db
+from medterm4ds.apps._request_limits import (
+    MAX_BATCH_ENTRIES,
+    MAX_REQUEST_BODY_BYTES,
+    RequestBodyGuard,
+)
 from medterm4ds.core.config import local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_str
 from medterm4ds.core.models import CodeRef
@@ -1806,6 +1811,21 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             status=status,
         )
 
+    async def _unreadable_body(scope, receive, send, status: int, message: str) -> None:
+        """Answer a body the server will not read, in the negotiated format."""
+        outcome = _fhir_error_response(Request(scope, receive), status, message)
+        await outcome(scope, receive, send)
+
+    # FHIR R4 http.html §3.1.0.1.9: a body in a format the server does not
+    # read is answered 415, before any handler parses it. The same guard
+    # bounds the body at MAX_REQUEST_BODY_BYTES (413), declared or measured:
+    # the FHIR surface had no limit, so a 20 MB Bundle was parsed on request.
+    app.add_middleware(
+        RequestBodyGuard,
+        max_bytes=MAX_REQUEST_BODY_BYTES,
+        on_unreadable=_unreadable_body,
+    )
+
     def _wants_xml(request: Request) -> bool:
         """Negotiate XML vs JSON from the Accept header OR the _format query param.
 
@@ -2139,6 +2159,12 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             return _fhir_error_response(
                 request, 400,
                 "Bundle.entry must be a list (or omitted for an empty batch).",
+            )
+        if len(request_entries) > MAX_BATCH_ENTRIES:
+            return _fhir_error_response(
+                request, 413,
+                f"Bundle carries {len(request_entries)} entries; at most "
+                f"{MAX_BATCH_ENTRIES} are processed in one request.",
             )
 
         response_entries: list[dict[str, Any]] = []

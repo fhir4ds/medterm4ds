@@ -174,9 +174,10 @@ class TestBC1Q1Alive:
             )
             assert status == "404", url
 
-    def test_b21_xml_request_body_422(self, fhir_client):
-        """Q1 (iter 20) alive: XML Parameters body → 422 with the
-        JSON-parser artifact diagnostic (Q2)."""
+    def test_b21_xml_request_body_415(self, fhir_client):
+        """Q1 (iter 20): XML Parameters body → 415 Unsupported Media
+        Type, an OperationOutcome (was 422 with the JSON-parser
+        artifact diagnostic, Q2)."""
         xml = (
             '<?xml version="1.0"?>'
             '<Parameters xmlns="http://hl7.org/fhir">'
@@ -191,4 +192,5 @@ class TestBC1Q1Alive:
             content=xml.encode(),
             headers={"Content-Type": "application/fhir+xml"},
         )
-        assert r.status_code == 422
+        assert r.status_code == 415
+        assert r.json()["resourceType"] == "OperationOutcome"

@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 
 from medterm4ds import __version__
 from medterm4ds.apps._asyncutil import run_db
+from medterm4ds.apps._request_limits import MAX_REQUEST_BODY_BYTES
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_str
 from medterm4ds.core.models import CodeRef
@@ -120,12 +121,12 @@ class CodeInput(BaseModel):
 # 10k is generous; downstream notebooks typically batch in chunks of 100-1000.
 MAX_CODES_PER_REQUEST = 10_000
 
-# QC-474 (MEDIUM): request-body byte cap enforced on Content-Length before
-# parsing. 10k codes at the 256-char per-code cap plus JSON overhead is
+# Request-body byte cap, enforced on Content-Length before parsing (QC-474,
+# MEDIUM). 10k codes at the 256-char per-code cap plus JSON overhead is
 # ~3.7MB; 10MB leaves generous headroom for lists of sources/ttys while
 # stopping transport+pydantic cost from scaling with attacker-supplied
-# bytes (uvicorn/h11 impose no default limit).
-MAX_REQUEST_BODY_BYTES = 10_000_000
+# bytes (uvicorn/h11 impose no default limit). One value for both HTTP
+# surfaces: the FHIR API reads a body past it the same way.
 
 
 class PatientFriendlyRequest(BaseModel):

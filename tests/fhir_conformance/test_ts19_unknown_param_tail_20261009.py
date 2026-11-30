@@ -195,8 +195,9 @@ class TestJSONToleranceControls:
         assert r.status_code == 200
 
     def test_c12_content_type_matrix(self, fhir_client):
-        """garbage-as-json 422; json-as-text/plain 422; fhir+json
-        with charset accepted (documented channel behavior)."""
+        """garbage-as-json 422; json-as-text/plain 415 (the media type
+        is not one the server reads); fhir+json with charset accepted
+        (documented channel behavior)."""
         r1 = fhir_client.post(
             "/fhir/ConceptMap/$translate",
             content=b"not json",
@@ -208,7 +209,7 @@ class TestJSONToleranceControls:
             content=b'{"resourceType":"Parameters"}',
             headers={"Content-Type": "text/plain"},
         )
-        assert r2.status_code == 422
+        assert r2.status_code == 415
         r3 = fhir_client.post(
             "/fhir/ConceptMap/$translate",
             json=_translate_body(SNOMED_URI, T2DM, ICD10CM_URI),
