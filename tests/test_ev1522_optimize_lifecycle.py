@@ -114,3 +114,17 @@ class TestPreparedSchemaStamp:
             assert report["prepared_schema_version"] == stamped
         finally:
             con.close()
+
+
+# -- memory profile honoring ---------------------------------------------
+
+
+class TestTempDirectoryPragma:
+    def test_apostrophe_in_temp_directory_is_honored(self, tmp_path):
+        path = tmp_path / "o'brien"
+        con, engine = _engine(_mkdb(tmp_path / "db.duckdb"), temp_directory=path)
+        try:
+            observed = con.execute("SELECT current_setting('temp_directory')").fetchone()[0]
+            assert observed == str(path)
+        finally:
+            con.close()

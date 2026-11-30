@@ -9,7 +9,7 @@ from pathlib import Path
 import duckdb
 
 from medterm4ds.core.config import LocalDuckDBConfig
-from medterm4ds.core.sql import chunks
+from medterm4ds.core.sql import chunks, sql_literal
 from medterm4ds.engines.duckdb._engine_base import *  # noqa: F401,F403
 
 # Multi-row VALUES batch size for temp-table staging (QC-371). ~1000 keeps
@@ -82,9 +82,10 @@ class _EngineState:
         if threads is not None:
             self.con.execute(f"PRAGMA threads={int(threads)}")
         if memory_limit is not None:
-            self.con.execute(f"PRAGMA memory_limit='{memory_limit}'")
+            self.con.execute(f"PRAGMA memory_limit={sql_literal(memory_limit)}")
         if temp_directory is not None:
-            self.con.execute(f"PRAGMA temp_directory='{Path(temp_directory)}'")
+            # A path is free text: o'brien must not end the SQL literal.
+            self.con.execute(f"PRAGMA temp_directory={sql_literal(str(Path(temp_directory)))}")
 
 
 
