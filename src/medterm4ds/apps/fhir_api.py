@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import duckdb
@@ -1160,7 +1161,7 @@ def _log_startup_banner(
         )
 
     _ready_host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
-    _ready_port = int(env_str("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT)))
+    _ready_port = fhir_api_port()
     logger.info("FHIR API ready on %s:%d", _ready_host, _ready_port)
     logger.info("  Tunable env vars (set before startup):")
     logger.info("    FHIR_VS_MAX_DEPTH=%s   (cap on $expand?fhir_vs=isa descendant depth)", os.getenv("FHIR_VS_MAX_DEPTH", "5"))
@@ -1201,6 +1202,82 @@ def _compose_system(block: dict[str, Any]) -> str:
             f"got {type(system).__name__}."
         )
     return system
+
+
+def fhir_api_port() -> int:
+    """The port the FHIR API listens on: MEDTERM4DS_FHIR_API_PORT, 1-65535.
+
+    One reader for the startup banner, the advertised address and the
+    server's bind call, so an unusable value is the same named error at
+    startup and never a raw ValueError or a 500 at /fhir/metadata.
+    """
+    raw = env_str("MEDTERM4DS_FHIR_API_PORT")
+    if raw is None:
+        return DEFAULT_PORT
+    try:
+        port = int(raw)
+    except ValueError:
+        port = 0
+    if not 1 <= port <= 65535:
+        raise ValueError(
+            f"MEDTERM4DS_FHIR_API_PORT must be an integer between 1 and "
+            f"65535; got {raw!r}."
+        )
+    return port
+
+
+def deployment_base_url() -> str:
+    """The address configured for this deployment, without the FHIR path.
+
+    ``MEDTERM4DS_API_HOST`` is the address clients call: a host, a host with
+    a port, or a URL that may carry a path prefix. A host without a scheme
+    takes ``MEDTERM4DS_API_SCHEME`` (http by default) and, unless it names a
+    port itself, ``MEDTERM4DS_FHIR_API_PORT``.
+
+    Anything a client could not call raises a ValueError that names the
+    variable. The value is not repeated in the message: a URL may carry a
+    userinfo, and that may hold a secret.
+    """
+    host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
+    scheme = env_str("MEDTERM4DS_API_SCHEME", "http").lower()
+
+    def unusable() -> ValueError:
+        return ValueError(
+            "MEDTERM4DS_API_HOST must be an http or https server address, "
+            "such as fhir.example.org, fhir.example.org:8443 or "
+            "https://fhir.example.org/prefix, without userinfo, query or "
+            "fragment."
+        )
+
+    try:
+        parts = urlsplit(host if "://" in host else f"{scheme}://{host}")
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        raise unusable() from None
+    if (
+        parts.scheme not in ("http", "https")
+        or not hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+        or any(character.isspace() for character in host)
+    ):
+        raise unusable()
+    netloc = f"[{hostname}]" if ":" in hostname else hostname
+    port = fhir_api_port() if port is None else port
+    return f"{parts.scheme}://{netloc}:{port}{parts.path.rstrip('/')}"
+
+
+def _is_wildcard_host(host: str) -> bool:
+    """True for a bind-all address (0.0.0.0, ::): nobody can call it."""
+    try:
+        hostname = urlsplit(host if "://" in host else f"//{host}").hostname
+    except ValueError:
+        # Not an address at all; deployment_base_url() reports it.
+        return False
+    return hostname in ("", "0.0.0.0", "::")
 
 
 def expand_intensional_value_set(
@@ -1926,108 +2003,34 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         )
 
     # -- CapabilityStatement / TerminologyCapabilities --
-    def _deployment_base_url() -> str:
-        """Construct the deployment base URL from env vars.
+    def _advertised_root(request: Request) -> str:
+        """Scheme, host, port and path prefix of the address clients call.
 
-        Per GLOBAL_RULES.md "FHIR API Specifics": CapabilityStatement endpoint
-        URLs MUST reflect MEDTERM4DS_API_HOST and MEDTERM4DS_FHIR_API_PORT.
-
-        Scheme handling (found by SKEPTIC iteration TS-04, QA-037):
-        The prior `f"http://{host}:{port}"` literal produced a malformed
-        `http://https://host:port` URL when the operator set
-        MEDTERM4DS_API_HOST=https://fhir.example.com to advertise an HTTPS
-        deployment behind a reverse proxy. Per §4.7.2 'Servers SHOULD ensure
-        that all interactions occur over a secure connection' — the
-        advertisement MUST NOT silently downgrade an HTTPS deployment to
-        plain HTTP.
-
-        Resolution rules:
-        1. If MEDTERM4DS_API_HOST carries an explicit scheme (e.g.
-           `https://host`), honor it as-is and append port only when the
-           scheme's default port isn't already present.
-        2. Else use `http://` as the default scheme (localhost dev / behind
-           an HTTP reverse proxy). Operators wanting HTTPS MUST set the
-           host env var with a scheme OR set MEDTERM4DS_API_SCHEME=https.
+        ``MEDTERM4DS_API_HOST`` naming a server makes that the advertised
+        address. A wildcard such as 0.0.0.0 only says where the server
+        listens (HF Spaces binds one), so the request's own address is
+        advertised instead. ``MEDTERM4DS_FHIR_API_PORT`` alone advertises
+        the loopback address on that port. With neither set the address is
+        the request's, read through ``X-Forwarded-Proto`` and
+        ``X-Forwarded-Host`` when a reverse proxy set them. Raises the
+        operator error from ``deployment_base_url()``.
         """
-        host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
-        # QC-336 (EC-15 LOW): an invalid MEDTERM4DS_FHIR_API_PORT ('' / 'abc')
-        # raised an unhandled ValueError -> bare 500 text/plain. Validate on
-        # both axes (parse + range 1-65535) and raise a ValueError with an
-        # operator-actionable message; the metadata handler converts it into
-        # a FHIR OperationOutcome per §3.1.0.1.9.
-        port_raw = env_str("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT))
-        try:
-            port = int(port_raw)
-        except ValueError:
-            raise ValueError(
-                f"MEDTERM4DS_FHIR_API_PORT must be an integer between 1 and "
-                f"65535; got {port_raw!r}."
-            ) from None
-        if not 1 <= port <= 65535:
-            raise ValueError(
-                f"MEDTERM4DS_FHIR_API_PORT must be an integer between 1 and "
-                f"65535; got {port!r}."
-            )
-        # Honor an explicit scheme-on-host (e.g. "https://fhir.example.com")
-        # or a separate scheme env var. The prior behavior hardcoded "http://"
-        # which silently downgraded HTTPS deployments (QA-037).
-        #
-        # Edge cases (found by HISTORIAN TS-04 QA-040):
-        # - IPv6 host (e.g. "https://[::1]"): the previous port-stripping
-        #   check `":" not in stripped.split("://", 1)[1]` evaluated False
-        #   for IPv6 (brackets contain `:`), causing the port to be dropped.
-        # - Trailing slash on host without scheme (e.g. "example.com/"):
-        #   the previous strip-trailing-slash logic only ran when the host
-        #   had a scheme, so the slash ended up between host and port
-        #   ("http://example.com/:8000").
-        # Fix: normalize host by stripping trailing slashes unconditionally
-        # and detect IPv6 by bracket presence rather than colon presence.
-        #
-        # QC-335 (EC-15 LOW): the scheme-less branch appended the env port
-        # unconditionally, producing a double port for a scheme-less host
-        # that already carries one ('[::1]:9001' -> 'http://[::1]:9001:8001');
-        # and neither branch normalized scheme/host case
-        # ('HTTPS://FHIR.EXAMPLE.COM' passed through verbatim). Scheme and
-        # host are case-insensitive per RFC 3986 §3.1/§3.2.2 — lowercase both.
-        if "://" in host:
-            # Host already carries scheme — strip trailing slash and use as-is.
-            # Append port only if the host string doesn't already include one
-            # (excluding IPv6 brackets which always contain `:`).
-            stripped = host.rstrip("/")
-            scheme_part, rest = stripped.split("://", 1)
-            normalized = f"{scheme_part.lower()}://{rest.lower()}"
-            # IPv6 hosts are bracketed: [::1]:port or [::1]. If the host
-            # already has a port (form [::1]:port OR hostname:port), don't
-            # append another.
-            # Detect existing port by checking for `]:NNN` (IPv6) or `:NNN`
-            # at the end (regular host) — must come after the host portion.
-            if rest.startswith("["):
-                # IPv6 form. Look for `]:` to find a port.
-                if "]" in rest and rest.rfind("]:") != -1:
-                    return normalized  # already has port
-                return f"{normalized}:{port}"
-            # Regular host: a colon AFTER the first character indicates port.
-            # (hostname cannot contain `:`.)
-            if ":" in rest:
-                return normalized  # already has port
-            return f"{normalized}:{port}"
-        # Strip trailing slash from host portion (defends against operator
-        # typos like "example.com/" producing malformed "host/:port").
-        host = host.rstrip("/")
-        # QC-335: a scheme-less host may already carry an explicit port
-        # ('[::1]:9001' or 'fhir.example.com:9001') — honor it instead of
-        # appending a second one. Bracket-aware port detection: look for
-        # ']:' (IPv6) or a single ':' (regular host).
-        already_ported = (
-            (host.startswith("[") and "]:" in host)
-            or (not host.startswith("[") and ":" in host)
-        )
-        scheme = env_str("MEDTERM4DS_API_SCHEME", "http")
-        if already_ported:
-            # Still a URL: prefix the (lowercased) scheme so implementation.url
-            # is never scheme-less ('[::1]:9001' -> 'http://[::1]:9001').
-            return f"{scheme.lower()}://{host.lower()}"
-        return f"{scheme.lower()}://{host.lower()}:{port}"
+        host = env_str("MEDTERM4DS_API_HOST")
+        if (host is not None and not _is_wildcard_host(host)) or (
+            host is None and env_str("MEDTERM4DS_FHIR_API_PORT") is not None
+        ):
+            return deployment_base_url()
+        scheme = request.url.scheme
+        forwarded_proto = request.headers.get("x-forwarded-proto", "")
+        first_proto = forwarded_proto.split(",", 1)[0].strip().lower()
+        if first_proto in ("http", "https"):
+            scheme = first_proto
+        netloc = request.url.netloc
+        forwarded_host = request.headers.get("x-forwarded-host", "")
+        first_host = forwarded_host.split(",", 1)[0].strip()
+        if first_host:
+            netloc = first_host
+        return f"{scheme}://{netloc}"
 
     @app.get("/fhir/metadata")
     async def metadata(request: Request, mode: str | None = Query(None)):
@@ -2050,16 +2053,13 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # server started on a non-default uvicorn port no longer advertises
         # the DEFAULT_PORT endpoint. Explicit env configuration still wins
         # (GLOBAL_RULES.md "FHIR API Specifics").
-        if (
-            env_str("MEDTERM4DS_API_HOST") is None
-            and env_str("MEDTERM4DS_FHIR_API_PORT") is None
-        ):
-            base_url = f"{request.url.scheme}://{request.url.netloc}"
-        else:
-            try:
-                base_url = _deployment_base_url()
-            except ValueError as exc:
-                return _fhir_error_response(request, 500, str(exc))
+        try:
+            root = _advertised_root(request)
+        except ValueError as exc:
+            return _fhir_error_response(request, 500, str(exc))
+        # The REST interfaces of this server live under /fhir: the service
+        # base URL a client can call ends with that path.
+        base_url = f"{root.rstrip('/')}/fhir"
 
         if mode is None or mode in ("full", "normative"):
             payload = build_capability_statement(base_url)
@@ -6964,7 +6964,7 @@ def main() -> int:
         host = host.split("]", 1)[0] + "]"
     elif ":" in host:
         host = host.split(":", 1)[0]
-    port = int(env_str("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT)))
+    port = fhir_api_port()
     if host not in {"127.0.0.1", "::1", "localhost"}:
         logger.warning(
             "Binding to %s — this exposes the FHIR API to external networks.", host

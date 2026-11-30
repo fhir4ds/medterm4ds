@@ -494,20 +494,22 @@ OPDEF_SEARCH = f"{CAPABILITY_STATEMENT_URL}/OperationDefinition/CodeSystem-searc
 OPDEF_EXTRACT = f"{CAPABILITY_STATEMENT_URL}/OperationDefinition/CodeSystem-extract"
 
 
-def build_capability_statement(base_url: str = "http://127.0.0.1:8001") -> dict[str, Any]:
+DEFAULT_FHIR_BASE_URL = "http://127.0.0.1:8001/fhir"
+
+
+def build_capability_statement(base_url: str = DEFAULT_FHIR_BASE_URL) -> dict[str, Any]:
     """Build a FHIR CapabilityStatement advertising supported operations.
 
     Conforms to FHIR R4 terminology-service §4.7.1.1 item 4: includes the
     required elements url, version, name, title, status, date, description,
     kind=instance, fhirVersion.
 
-    The ``base_url`` carries the deployment scheme + host + port (e.g.
-    ``https://fhir.example.com:443``). It is surfaced as
-    ``implementation.url`` and ``rest[].url`` per FHIR R4 §3.2.1.0.5 so
-    clients can discover the deployment endpoint — including the correct
-    scheme for HTTPS deployments (per §4.7.2 'Servers SHOULD ensure that
-    all interactions occur over a secure connection'). Found by SKEPTIC
-    iteration TS-04 (QA-037).
+    ``base_url`` is the FHIR service base URL (``https://fhir.example.com/fhir``):
+    the scheme, host, port and path clients call. It is surfaced as
+    ``implementation.url`` ("An absolute base URL for the implementation.
+    This forms the base for REST interfaces", FHIR R4 §3.2.1.0.5), including
+    the correct scheme for HTTPS deployments (per §4.7.2 'Servers SHOULD
+    ensure that all interactions occur over a secure connection').
     """
     return {
         "resourceType": "CapabilityStatement",
@@ -659,7 +661,7 @@ def build_capability_statement(base_url: str = "http://127.0.0.1:8001") -> dict[
     }
 
 
-def build_terminology_capabilities(base_url: str = "http://127.0.0.1:8001") -> dict[str, Any]:
+def build_terminology_capabilities(base_url: str = DEFAULT_FHIR_BASE_URL) -> dict[str, Any]:
     """Build a FHIR TerminologyCapabilities resource.
 
     Conforms to FHIR R4 terminology-service §4.7.1.1 item 5 and the R4
@@ -690,7 +692,8 @@ def build_terminology_capabilities(base_url: str = "http://127.0.0.1:8001") -> d
         code_systems.append(entry)
     return {
         "resourceType": "TerminologyCapabilities",
-        "url": f"{base_url}/TerminologyCapabilities/terminology",
+        # The address that returns this resource.
+        "url": f"{base_url.rstrip('/')}/metadata?mode=terminology",
         "name": CAPABILITY_STATEMENT_NAME,
         "title": CAPABILITY_STATEMENT_TITLE,
         "status": "active",

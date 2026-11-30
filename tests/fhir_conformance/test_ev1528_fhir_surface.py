@@ -10,6 +10,10 @@ such body now answers with the operation's own OperationOutcome.
 from __future__ import annotations
 
 import json
+import logging
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 
@@ -180,4 +184,160 @@ class TestComposeSystemBoundary:
         )
         assert (status, resource_type) == (400, "OperationOutcome")
         assert "system must be a string URI" in text
+
+
+# ---------------------------------------------------------------------------
+# Advertised service address
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _endpoint_env(monkeypatch, **env: str | None):
+    """Run the FHIR facade under the given endpoint variables (None = unset)."""
+    from starlette.testclient import TestClient
+
+    from medterm4ds.apps.fhir_api import create_fhir_app
+
+    names = ("MEDTERM4DS_API_HOST", "MEDTERM4DS_API_SCHEME", "MEDTERM4DS_FHIR_API_PORT")
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    app = create_fhir_app(_settings())
+    with TestClient(app) as client:
+        yield client
+
+
+_CONF_DB: list[Path] = []
+
+
+def _settings():
+    from medterm4ds.apps.fhir_api import FhirApiSettings
+
+    db_path = _conf_db_path()
+    return FhirApiSettings(
+        db_path=db_path,
+        memory_profile="low",
+        search_index_dir=str(db_path.parent / "no_index"),
+        prepare_cache=False,
+    )
+
+
+def _conf_db_path() -> Path:
+    """One conformance database per test module (built on first use)."""
+    from .conftest import _make_conformance_db
+
+    if not _CONF_DB:
+        directory = Path(tempfile.mkdtemp(prefix="ev1528-"))
+        _make_conformance_db(directory / "umls.duckdb")
+        _CONF_DB.append(directory / "umls.duckdb")
+    return _CONF_DB[0]
+
+
+def _advertised(client, headers: dict | None = None) -> tuple[str, str]:
+    """(CapabilityStatement.implementation.url, TerminologyCapabilities.url)."""
+    statement = client.get("/fhir/metadata", headers=headers)
+    capabilities = client.get("/fhir/metadata?mode=terminology", headers=headers)
+    assert (statement.status_code, capabilities.status_code) == (200, 200), (
+        statement.text[:200],
+        capabilities.text[:200],
+    )
+    return (
+        statement.json()["implementation"]["url"],
+        capabilities.json()["url"],
+    )
+
+
+class TestAdvertisedServiceAddress:
+    """The address a client reads off the server is the FHIR base it can call."""
+
+    def test_named_host_advertises_the_fhir_service_base(self, monkeypatch) -> None:
+        with _endpoint_env(
+            monkeypatch,
+            MEDTERM4DS_API_HOST="https://fhir.example.com",
+            MEDTERM4DS_FHIR_API_PORT="443",
+        ) as client:
+            assert _advertised(client) == (
+                "https://fhir.example.com:443/fhir",
+                "https://fhir.example.com:443/fhir/metadata?mode=terminology",
+            )
+
+    def test_wildcard_bind_host_advertises_the_request_address(self, monkeypatch) -> None:
+        """A host bound to 0.0.0.0 (HF Spaces) has no address a client can call."""
+        with _endpoint_env(
+            monkeypatch, MEDTERM4DS_API_HOST="0.0.0.0", MEDTERM4DS_FHIR_API_PORT="7860"
+        ) as client:
+            root = _advertised(
+                client,
+                {"host": "terms-demo.hf.space", "x-forwarded-proto": "https"},
+            )[0]
+        assert root == "https://terms-demo.hf.space/fhir"
+
+    def test_proxy_headers_name_the_public_address(self, monkeypatch) -> None:
+        with _endpoint_env(monkeypatch) as client:
+            behind_proxy = _advertised(
+                client,
+                {"x-forwarded-proto": "https", "x-forwarded-host": "proxy.example.org"},
+            )[0]
+            direct = _advertised(client)[0]
+        assert behind_proxy == "https://proxy.example.org/fhir"
+        assert direct == "http://testserver/fhir"
+
+    def test_port_alone_keeps_the_loopback_address(self, monkeypatch) -> None:
+        with _endpoint_env(monkeypatch, MEDTERM4DS_FHIR_API_PORT="9001") as client:
+            assert _advertised(client)[0] == "http://127.0.0.1:9001/fhir"
+
+    def test_path_prefix_stays_after_the_port(self, monkeypatch) -> None:
+        with _endpoint_env(
+            monkeypatch, MEDTERM4DS_API_HOST="example.org/terminology/", MEDTERM4DS_FHIR_API_PORT="8001"
+        ) as client:
+            assert _advertised(client)[0] == "http://example.org:8001/terminology/fhir"
+
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "https://user:pw@fhir.example.org",
+            "https://",
+            "ftp://fhir.example.org",
+            "fhir.example.org?x=1",
+            "fhir.example.org#frag",
+            "fhir.example.org ",
+            "fhir.example.org:99999",
+        ],
+    )
+    def test_unusable_host_is_an_operator_error(
+        self, monkeypatch, host: str
+    ) -> None:
+        with _endpoint_env(monkeypatch, MEDTERM4DS_API_HOST=host) as client:
+            status, resource_type, text = _outcome(client.get("/fhir/metadata"))
+        assert (status, resource_type) == (500, "OperationOutcome")
+        assert "MEDTERM4DS_API_HOST" in text
+        assert "pw" not in text
+
+    @pytest.mark.parametrize("port", ["abc", "8001.0", "0", "65536", "-1"])
+    def test_unusable_port_is_one_named_error_everywhere(
+        self, monkeypatch, port: str
+    ) -> None:
+        """The same error from the port reader, startup and the bind call."""
+        from starlette.testclient import TestClient
+
+        from medterm4ds.apps import fhir_api
+
+        monkeypatch.setenv("MEDTERM4DS_FHIR_API_PORT", port)
+        with pytest.raises(ValueError, match="MEDTERM4DS_FHIR_API_PORT"):
+            fhir_api.fhir_api_port()
+        with pytest.raises(ValueError, match="MEDTERM4DS_FHIR_API_PORT"):
+            fhir_api.main()
+        app = fhir_api.create_fhir_app(_settings())
+        with pytest.raises(ValueError, match="MEDTERM4DS_FHIR_API_PORT"), TestClient(app):
+            pass
+
+    def test_port_parser_reads_the_default_and_the_value(self, monkeypatch) -> None:
+        from medterm4ds.apps.fhir_api import DEFAULT_PORT, fhir_api_port
+
+        monkeypatch.delenv("MEDTERM4DS_FHIR_API_PORT", raising=False)
+        assert fhir_api_port() == DEFAULT_PORT
+        monkeypatch.setenv("MEDTERM4DS_FHIR_API_PORT", " 8001 ")
+        assert fhir_api_port() == 8001
 

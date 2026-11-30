@@ -53,6 +53,7 @@ Carry-forwards from SKEPTIC (CF-SKEPTIC-01):
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -444,10 +445,14 @@ def test_h31_deployment_base_url_trailing_slash_no_malformed(monkeypatch, tmp_pa
         assert r.status_code == 200, f"Unexpected: {r.status_code}: {r.text[:300]}"
         body = r.json()
         impl_url = body.get("implementation", {}).get("url", "")
-        # The URL MUST NOT contain 'host/:port' (slash before port).
-        assert "/" not in impl_url.split("://", 1)[1], (
+        # The authority MUST be 'host:port' with no slash inside it. The
+        # advertised address is the FHIR service base, so the path is /fhir.
+        parts = urlsplit(impl_url)
+        assert (parts.scheme, parts.netloc, parts.path) == (
+            "http", "example.com:8000", "/fhir"
+        ), (
             f"Malformed deployment URL — slash between host and port: "
-            f"{impl_url!r}. Expected 'http://example.com:8000'."
+            f"{impl_url!r}. Expected 'http://example.com:8000/fhir'."
         )
 
 

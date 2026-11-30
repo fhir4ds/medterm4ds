@@ -61,8 +61,13 @@ The CapabilityStatement includes:
 - Per-resource `operation` blocks with canonical HL7 OperationDefinition URIs
   (`http://hl7.org/fhir/OperationDefinition/CodeSystem-lookup`, etc.) so
   clients can confirm operations are standard FHIR rather than server-local.
-- `implementation.url` reflects the deployment scheme + host + port (honors
-  `MEDTERM4DS_API_HOST`, `MEDTERM4DS_API_SCHEME`, `MEDTERM4DS_FHIR_API_PORT`).
+- `implementation.url` is the FHIR service base URL, `<scheme>://<host>:<port>/fhir`,
+  the address clients call. It is taken from the request (`X-Forwarded-Proto` and
+  `X-Forwarded-Host` are honored behind a proxy) unless `MEDTERM4DS_API_HOST` names
+  a server, such as `https://fhir.example.org`, or only
+  `MEDTERM4DS_FHIR_API_PORT` is set (`http://127.0.0.1:<port>`). A bind wildcard
+  such as `0.0.0.0` is never advertised. `TerminologyCapabilities.url` is the
+  address that returns it: `<base>/metadata?mode=terminology`.
 
 ## Supported operations
 
@@ -290,8 +295,9 @@ Set at container start. All optional unless noted.
 |---|---|---|
 | `UMLS_API_KEY` | (required) | NLM UTS API key — used to download UMLS RRF and build `lookup.duckdb`. |
 | `HF_TOKEN` | (optional) | Hugging Face token — only needed if `MEDTERM4DS_HF_DATASET` is private. |
-| `MEDTERM4DS_API_HOST` | `127.0.0.1` (local) / `0.0.0.0` (HF Spaces) | Bind host. Docker forces `0.0.0.0` — see [SECURITY.md](https://github.com/fhir4ds/medterm4ds/blob/main/SECURITY.md) for auth implications. |
-| `MEDTERM4DS_FHIR_API_PORT` | `8001` (local) / `7860` (HF Spaces) | Bind port. HF Spaces requires 7860. |
+| `MEDTERM4DS_API_HOST` | `127.0.0.1` (local) / `0.0.0.0` (HF Spaces) | Bind host. A server name or URL (not a wildcard such as `0.0.0.0`) is also the address advertised in `/fhir/metadata`. Docker forces `0.0.0.0` — see [SECURITY.md](https://github.com/fhir4ds/medterm4ds/blob/main/SECURITY.md) for auth implications. |
+| `MEDTERM4DS_API_SCHEME` | `http` | Scheme of the advertised address when `MEDTERM4DS_API_HOST` carries none (`http` or `https`). |
+| `MEDTERM4DS_FHIR_API_PORT` | `8001` (local) / `7860` (HF Spaces) | Bind port, an integer from 1 to 65535 (the server does not start on any other value). HF Spaces requires 7860. |
 | `MEDTERM4DS_SEARCH_INDEX_DIR` | (built-in default) | Directory containing `<category>_bm25.json` (6 categories). `$search` lexical/hybrid returns 503 if missing. |
 | `MEDTERM4DS_EMBEDDING_MODEL_DIR` | (built-in default) | SapBERT model dir (must contain `model.safetensors` + `config.json`). `$search` semantic/hybrid returns 503 if missing. |
 | `MEDTERM4DS_EMBEDDING_SPACE` | latest accepted | Pin the SERVING embedding space (e.g. `esp_f6c5c18d5f3ee3b5`). A set-but-unknown value FAILS LOUD at load naming the accepted values (no silent fallback — rotation-safe); unset = the default serving space. `cache-info` reports `serving_space` + `serving_space_source`. |
