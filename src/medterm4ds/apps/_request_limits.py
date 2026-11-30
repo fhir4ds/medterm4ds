@@ -45,8 +45,8 @@ class RequestBodyGuard:
     surface keeps its own error shape. A body within the limit is replayed to
     the application unchanged.
 
-    An absent ``Content-Type`` is accepted: the applications behind this guard
-    read a body without one as JSON, as they always have.
+    An absent ``Content-Type`` is passed on: the applications behind this
+    guard answer a body without one with their own 422, as they always have.
     """
 
     def __init__(
