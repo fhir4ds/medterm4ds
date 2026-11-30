@@ -1267,13 +1267,14 @@ class NlpPipeline:
         # DEFAULT_NER_MODEL_REVISION) so weight drift can't silently change
         # extraction recall; None (explicit constructor override or empty
         # env var) loads the repo head / local path unpinned.
-        from gliner import GLiNER
-
         # Opt-in pool sizing (MEDTERM4DS_NATIVE_THREADS): applied before
-        # GLiNER drags in torch.
+        # GLiNER is imported, because importing it loads torch. A no-op
+        # when the operator did not opt in.
         from medterm4ds.core.runtime import apply_thread_pinning
 
         apply_thread_pinning()
+        from gliner import GLiNER
+
         self._ner_model = GLiNER.from_pretrained(
             self._ner_model_name, revision=self._ner_model_revision,
         )
