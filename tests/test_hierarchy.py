@@ -328,3 +328,49 @@ def test_include_retired_production_superset(umls_db_path):
     assert len(bounded) == 5000
     assert len(bounded_retired) > 0
 
+
+
+@pytest.fixture
+def hierarchy_db():
+    con = duckdb.connect(database=":memory:")
+    try:
+        _make_hierarchy_db(con)
+        yield con
+    finally:
+        con.close()
+
+
+class TestEv1507HierarchyInputValidation:
+    """EV1507-1 (QC-03 SKEPTIC): the hierarchy service accepted an empty or
+    URI-form source and an empty code and answered success-shaped `[]` (with a
+    misleading "prepared tables are stale" warning), while lookup, mapping,
+    patient-friendly and resolve raise the canonical errors (QC-422/414/431).
+    The EC-19 rule: every service that takes (source, code) pairs calls the two
+    canonical validators.
+    """
+
+    @pytest.mark.parametrize(
+        "fn", [get_parents, get_children, get_ancestors, get_descendants]
+    )
+    @pytest.mark.parametrize("code", ["", "   "])
+    def test_empty_code_is_rejected(self, hierarchy_db, fn, code):
+        with pytest.raises(ValueError, match="code must be a non-empty string"):
+            fn([("ICD10CM", code)], engine=LocalDuckDBEngine(hierarchy_db))
+
+    @pytest.mark.parametrize("source", ["", "   ", "http://hl7.org/fhir/sid/icd-10-cm", "urn:oid:2.16.840.1.113883.6.90"])
+    def test_malformed_source_is_rejected(self, hierarchy_db, source):
+        engine = LocalDuckDBEngine(hierarchy_db)
+        with pytest.raises(ValueError, match="source"):
+            get_ancestors([(source, "E11.9")], engine=engine)
+        with pytest.raises(ValueError, match="source"):
+            get_code_relations([CodeRef(source=source, code="E11.9")], engine=engine, direction="parents")
+
+    def test_unknown_well_formed_source_is_still_an_honest_empty(self, hierarchy_db):
+        # The documented lookup doctrine: an unknown but well-formed SAB is a
+        # not-found, not an error.
+        assert get_ancestors([("NOSUCH", "E11.9")], engine=LocalDuckDBEngine(hierarchy_db)) == []
+
+    def test_one_bad_ref_in_a_batch_fails_the_whole_call(self, hierarchy_db):
+        # Same contract as lookup/mapping: malformed input is a caller error.
+        with pytest.raises(ValueError, match="code must be a non-empty string"):
+            get_parents([("ICD10CM", "E11.9"), ("ICD10CM", "")], engine=LocalDuckDBEngine(hierarchy_db))
