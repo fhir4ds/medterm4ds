@@ -1819,7 +1819,17 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
     async def _fhir_http_exception_handler(
         request: Request, exc: StarletteHTTPException
     ):
-        if isinstance(exc.detail, str):
+        if isinstance(exc.detail, str) and exc.status_code == 405:
+            # The router's own 405: say which methods the path serves.
+            allowed = (getattr(exc, "headers", None) or {}).get("Allow", "")
+            response = _fhir_error_response(
+                request,
+                405,
+                f"{request.method} is not allowed on {request.url.path}; "
+                f"served methods: {allowed or 'none'}.",
+                issue_code="not-supported",
+            )
+        elif isinstance(exc.detail, str):
             response = _fhir_error_response(request, exc.status_code, exc.detail)
         else:
             response = JSONResponse(
@@ -1877,7 +1887,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         )
 
     def _fhir_error_response(
-        request: Request, status: int, message: str
+        request: Request, status: int, message: str, issue_code: str = "processing"
     ) -> Response:
         """Accept-aware error response builder.
 
@@ -1902,7 +1912,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             clean = clean[:MAX_ERROR_FIELD_CHARS] + "…"
         return _fhir_response(
             request,
-            build_operation_outcome("error", "processing", clean),
+            build_operation_outcome("error", issue_code, clean),
             status=status,
         )
 

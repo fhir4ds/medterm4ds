@@ -808,3 +808,23 @@ class TestForwardedHost:
         assert body["implementation"]["url"] == advertised, value
 
 
+
+
+class TestMethodNotAllowedOutcome:
+    """A method the path does not serve is a not-supported outcome that names what it serves."""
+
+    def test_router_405(self, fhir_client) -> None:
+        response = fhir_client.delete("/fhir/CodeSystem/abc")
+        issue = response.json()["issue"][0]
+        assert (response.status_code, issue["code"]) == (405, "not-supported")
+        assert "DELETE" in issue["diagnostics"] and "GET" in issue["diagnostics"]
+        assert response.headers["allow"] == "GET"
+
+    def test_in_xml(self, fhir_client) -> None:
+        response = fhir_client.put("/fhir/metadata", headers={"accept": "application/fhir+xml"})
+        assert (response.status_code, response.headers["content-type"].startswith("application/fhir+xml")) == (405, True)
+        assert "not-supported" in response.text and "PUT" in response.text
+
+    def test_explicit_read_only_handler_is_unchanged(self, fhir_client) -> None:
+        response = fhir_client.post("/fhir/Patient", content=b"{}", headers=JSON)
+        assert (response.status_code, response.json()["issue"][0]["code"]) == (405, "not-supported")
