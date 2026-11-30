@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 
 import duckdb
+import pytest
 
 from medterm4ds.core.config import local_duckdb_config
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
@@ -128,3 +129,21 @@ class TestTempDirectoryPragma:
             assert observed == str(path)
         finally:
             con.close()
+
+
+class TestMemoryLimitValidator:
+    @pytest.mark.parametrize("value", ["0", "512", "1.5"])
+    def test_value_without_a_unit_is_rejected_here(self, value):
+        """DuckDB rejects a bare number ("Unknown unit for memory"); the
+        validator accepted it and the error surfaced when the connection
+        opened, as a DuckDB parser error instead of the named ValueError."""
+        from medterm4ds.core.config import validate_memory_limit
+
+        with pytest.raises(ValueError, match="with a unit"):
+            validate_memory_limit(value)
+
+    @pytest.mark.parametrize("value", ["512MB", "4GB", "0.5gb", " 1 GiB ", "1024B"])
+    def test_sized_values_pass(self, value):
+        from medterm4ds.core.config import validate_memory_limit
+
+        assert validate_memory_limit(value) == value

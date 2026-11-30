@@ -97,7 +97,7 @@ def _memory_limit_string(value: str) -> str:
         return validate_memory_limit(value)
     except ValueError:
         raise argparse.ArgumentTypeError(
-            f"expects a DuckDB size string like 4GB or 512MB, got {value!r}"
+            f"expects a DuckDB size string with a unit, like 4GB or 512MB, got {value!r}"
         ) from None
 
 
