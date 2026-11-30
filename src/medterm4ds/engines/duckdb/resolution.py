@@ -42,6 +42,8 @@ def _resolve_code(engine, ref: CodeRef) -> CodeResolution:
             resolved_cui=active.cui,
             input_aui=active.aui,
             resolved_aui=active.aui,
+            input_tty=active.tty,
+            resolved_tty=active.tty,
             input_suppress=active.suppress,
             resolved_suppress=active.suppress,
             matched_via=Provenance.from_steps(
@@ -88,6 +90,8 @@ def _resolve_code(engine, ref: CodeRef) -> CodeResolution:
             resolved_cui=replacement.cui,
             input_aui=historical.aui,
             resolved_aui=replacement.aui,
+            input_tty=historical.tty,
+            resolved_tty=replacement.tty,
             input_suppress=historical.suppress,
             resolved_suppress=replacement.suppress,
             replacement_relationship=replacement.relationship,
@@ -127,6 +131,7 @@ def _resolve_code(engine, ref: CodeRef) -> CodeResolution:
             input_display=historical.name,
             input_cui=historical.cui,
             input_aui=historical.aui,
+            input_tty=historical.tty,
             input_suppress=historical.suppress,
             candidates=tuple(replacement.code for replacement in replacements),
             matched_via=Provenance.from_steps(
@@ -172,6 +177,8 @@ def _resolve_code(engine, ref: CodeRef) -> CodeResolution:
         resolved_cui=historical.cui,
         input_aui=historical.aui,
         resolved_aui=historical.aui,
+        input_tty=historical.tty,
+        resolved_tty=historical.tty,
         input_suppress=historical.suppress,
         resolved_suppress=historical.suppress,
         matched_via=Provenance.from_steps(
@@ -278,6 +285,7 @@ def _resolve_ndc(engine, ref: CodeRef) -> CodeResolution:
             resolved_display=name,
             resolved_cui=cui,
             resolved_aui=aui,
+            resolved_tty=tty,
             resolved_suppress=suppress,
             normalized_code=ndc,
             candidates=(CodeRef("RXNORM", rxcui),),

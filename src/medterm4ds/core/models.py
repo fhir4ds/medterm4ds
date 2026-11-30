@@ -92,6 +92,11 @@ class CodeResolution:
     normalized_code: str | None = None
     candidates: tuple[CodeRef, ...] = ()
     matched_via: Provenance | None = None
+    # EV1502-1: TTY of the input and of the resolved atom. Internal to the
+    # resolution -> lookup hand-off (a historical lookup builds its CodeInfo
+    # from this record); deliberately not part of to_dict().
+    input_tty: str | None = None
+    resolved_tty: str | None = None
 
     @property
     def is_resolved(self) -> bool:
