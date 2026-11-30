@@ -247,6 +247,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accepted and left the mention's vocabulary unconstrained. The labels
   must now be a non-empty list of non-blank strings. `None` keeps the
   pipeline defaults and a bare string is the single-label form. [b2d1961]
+- **The athena `$translate` answer names its target system.** Through
+  `urn:medterm4ds:athena-conceptmap` each match carried `"system": "ATHENA"`
+  in `match.concept`: an internal label, not a system URI. The map translates
+  to `urn:athena:concept-id`, and the match now says so.
 - **Cache and download repairs.** The interrupted-refresh recovery parsed
   the process id in a leftover's name with `str.isdigit()`, which is true
   for characters such as a superscript two that `int()` rejects, so such a

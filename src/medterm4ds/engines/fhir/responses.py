@@ -173,8 +173,14 @@ def build_parameters_translate(
     source_system_uri: str,
     source_code: str,
     reverse: bool = False,
+    target_system_uri: str | None = None,
 ) -> dict[str, Any]:
     """Build a FHIR Parameters resource for ConceptMap $translate.
+
+    ``target_system_uri`` is for a map whose target is not a code system in
+    the registry (the athena bridge translates to ``urn:athena:concept-id``):
+    every ``match.concept.system`` then carries that URI. Without it the
+    target's system comes from the registry, as for the crosswalk.
 
     The match.equivalence value is sourced from each ``CodeMapping.relationship``
     and translated to the FHIR R4 ConceptMapEquivalence enum via
@@ -197,7 +203,10 @@ def build_parameters_translate(
     translated_count = 0
     for m in mappings:
         equivalence = _fhir_equivalence_from_relationship(m.relationship)
-        target_uri = system_to_fhir_uri(m.target.source) or m.target.source
+        if target_system_uri is not None:
+            target_uri = target_system_uri
+        else:
+            target_uri = system_to_fhir_uri(m.target.source) or m.target.source
         found_coding = {
             "system": target_uri,
             "code": m.target.code,

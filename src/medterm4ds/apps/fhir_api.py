@@ -4214,6 +4214,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             [mapping],
             source_system_uri=source_uri,
             source_code=code,
+            target_system_uri="urn:athena:concept-id",
         )
 
     def _do_translate_associations(
