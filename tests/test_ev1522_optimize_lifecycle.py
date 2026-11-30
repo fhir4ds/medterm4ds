@@ -282,6 +282,13 @@ class TestOptimizeRelationship:
         with pytest.raises(ValueError, match="bogus"):
             optimize_codes([("ICD10CM", "E11.9")], engine=engine, relationship="bogus")
 
+    def test_relationship_check_names_the_value_when_mrrel_is_missing(self, engine):
+        """Without an mrrel table the check itself used to raise DuckDB's
+        catalog error; the operator must still hear which value is wrong."""
+        engine.con.execute("DROP TABLE mrrel")
+        with pytest.raises(ValueError, match="bogus"):
+            optimize_codes([("ICD10CM", "E11.9")], engine=engine, relationship="bogus")
+
 
 # -- staging directories and parked units --------------------------------
 

@@ -247,6 +247,10 @@ class _OptimizeOps:
         back as its own rule, indistinguishable from an input without a
         hierarchy, with the unmatched value echoed as ``relationship``.
         """
+        if not self._table_exists("mrrel"):
+            # No relationship table, so no non-isa relationship can match
+            # (the walk itself would fail on the same missing table).
+            return False
         return (
             self.con.execute(
                 """
