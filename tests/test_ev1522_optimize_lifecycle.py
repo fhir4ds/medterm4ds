@@ -24,6 +24,7 @@ from medterm4ds.core.staging import dead_pid_dirs, sweep_staging
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.engines.duckdb import prepared as prepared_mod
 from medterm4ds.services import search as search_mod
+from medterm4ds.services.optimize import optimize_codes
 
 ROWS = [
     ("73211009", "PT", "Diabetes mellitus", "A73211009", "N", "SNOMEDCT_US", "C0011849"),
@@ -254,6 +255,32 @@ class TestMemoryLimitValidator:
         from medterm4ds.core.config import validate_memory_limit
 
         assert validate_memory_limit(value) == value
+
+
+# -- optimize rules: the relationship argument ---------------------------
+
+
+class TestOptimizeRelationship:
+    @pytest.fixture
+    def engine(self, tmp_path):
+        con, engine = _engine(_mkdb(tmp_path / "db.duckdb"))
+        yield engine
+        con.close()
+
+    def test_is_a_is_the_isa_relationship(self, engine):
+        codes = [("ICD10CM", "E11.9"), ("ICD10CM", "E11.65")]
+        expected = optimize_codes(codes, engine=engine).to_dict()
+        assert expected["rules"] == [
+            {"include_source": "ICD10CM", "include": "E11", "exclude": []}
+        ]
+        aliased = optimize_codes(codes, engine=engine, relationship="is-a").to_dict()
+        assert aliased["rules"] == expected["rules"]
+
+    def test_relationship_that_matches_nothing_is_rejected(self, engine):
+        """'bogus' used to be echoed into the result while silently disabling
+        the hierarchy: every code came back as its own rule."""
+        with pytest.raises(ValueError, match="bogus"):
+            optimize_codes([("ICD10CM", "E11.9")], engine=engine, relationship="bogus")
 
 
 # -- staging directories and parked units --------------------------------

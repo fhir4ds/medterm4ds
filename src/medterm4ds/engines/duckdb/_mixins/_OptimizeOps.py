@@ -70,6 +70,12 @@ class _OptimizeOps:
                 f"source {source!r} has no codes in this database "
                 f"(check the SAB spelling, e.g. ICD10CM / SNOMEDCT_US)"
             )
+        if not _is_isa_relationship(rel) and not self._relationship_exists(source, rel):
+            raise ValueError(
+                f"relationship {rel!r} matches no UMLS relationship of source "
+                f"{source!r} in this database; use 'isa' (the FHIR spelling "
+                "'is-a' is accepted)"
+            )
 
         leaves = self._normalize_optimize_input(refs, rel)
         remaining = set(leaves)
@@ -231,6 +237,30 @@ class _OptimizeOps:
             )
         return True
 
+
+
+    def _relationship_exists(self, source: str, relationship: str) -> bool:
+        """True when ``source`` carries this UMLS RELA/REL value in mrrel.
+
+        The same predicate the non-isa walk uses, so a False answer means
+        the walk can never match: without this check every input code came
+        back as its own rule, indistinguishable from an input without a
+        hierarchy, with the unmatched value echoed as ``relationship``.
+        """
+        return (
+            self.con.execute(
+                """
+                SELECT 1
+                FROM mrrel r
+                JOIN mrconso c ON c.AUI = r.AUI1
+                WHERE c.SAB = ?
+                  AND (r.RELA IN (?) OR r.REL IN (?))
+                LIMIT 1
+                """,
+                [source, relationship, relationship],
+            ).fetchone()
+            is not None
+        )
 
 
     def _leaf_descendants_for_candidates(
