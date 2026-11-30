@@ -1684,6 +1684,39 @@ def _validate_min_grade(grade: str) -> None:
         raise ValueError(f"Unknown min_grade: {grade!r}. Valid: {valid}.")
 
 
+def _validate_ner_labels(ner_labels: list[str] | str | None) -> list[str] | None:
+    """Validate a per-call NER label override (EV1519-2).
+
+    ``None`` keeps the pipeline defaults and a bare ``str`` is the
+    single-label form. Anything else must be a list of non-blank strings:
+    an empty list reached GLiNER as its own ``IndexError``, and a blank
+    label ('', ' ') was accepted and left the mention's vocabulary
+    unconstrained at resolve time.
+    """
+    if ner_labels is None:
+        return None
+    if isinstance(ner_labels, str):
+        ner_labels = [ner_labels]
+    if not isinstance(ner_labels, (list, tuple)):
+        raise TypeError(
+            "ner_labels must be a list of label strings, a single label "
+            f"string, or None; got {type(ner_labels).__name__}."
+        )
+    labels = list(ner_labels)
+    if not labels:
+        raise ValueError(
+            "ner_labels must not be empty: pass None to detect with the "
+            "default labels."
+        )
+    for index, label in enumerate(labels):
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError(
+                "ner_labels must be non-blank label strings "
+                f"(index {index} is {label!r})."
+            )
+    return labels
+
+
 def _drop_unsearchable(spans: list[FilteredSpan]) -> list[FilteredSpan]:
     """Drop spans no search mode can resolve (EV1519-1).
 
@@ -2365,6 +2398,7 @@ class ExtractionService:
             call; QC-175: each rebuild reloaded GLiNER+medspaCy, ~2.1s CPU
             and ~0.7GB transient RSS per flip).
         """
+        ner_labels = _validate_ner_labels(ner_labels)
         with self._lock:
             return self._find_terms_locked(
                 text,
@@ -3012,6 +3046,8 @@ class ExtractionService:
         # used to fall through the == "annotated"/== "terms" branches and
         # silently return codes-shaped results (CLI/FHIR reject the same
         # input; the Python surface was the lenient one).
+        # EV1519-2: validate the label override before the model sees it.
+        ner_labels = _validate_ner_labels(ner_labels)
         if format not in ("codes", "terms", "annotated"):
             raise ValueError(
                 f"Unknown format: {format!r}. "

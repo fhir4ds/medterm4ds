@@ -226,3 +226,36 @@ class TestEv1521ResultTypesElementType:
             _result_types_to_prefixes(["condition", None])
 
 
+# --------------------------------------------------------------- EV1519-2
+class TestEv1519NerLabels:
+    def test_empty_list_is_a_named_error(self, service):
+        with pytest.raises(ValueError, match="ner_labels must not be empty"):
+            service.find_terms("Has diabetes.", ner_labels=[])
+
+    def test_empty_tuple_on_extract_is_a_named_error(self, service):
+        with pytest.raises(ValueError, match="ner_labels must not be empty"):
+            service.extract(["Has diabetes."], ner_labels=())
+
+    def test_blank_label_names_its_index(self, service):
+        with pytest.raises(ValueError, match="index 1"):
+            service.find_terms("Has diabetes.", ner_labels=["medication", " "])
+
+    def test_blank_label_on_extract_batch_is_a_named_error(self, service):
+        with pytest.raises(ValueError, match="non-blank"):
+            service.extract(["Has diabetes.", "Takes metformin."], ner_labels=[""])
+
+    def test_non_string_label_is_a_named_error(self, service):
+        with pytest.raises(ValueError, match="ner_labels"):
+            service.find_terms("Has diabetes.", ner_labels=[42])
+
+    def test_bare_string_is_the_single_label_form(self, service):
+        service.find_terms("Has diabetes.", ner_labels="medication")
+        assert service._nlp.seen[-1] == ["medication"]
+
+    def test_valid_list_reaches_the_pipeline_unchanged(self, service):
+        service.find_terms("Has diabetes.", ner_labels=["Medication", "disorder"])
+        assert service._nlp.seen[-1] == ["Medication", "disorder"]
+
+    def test_none_keeps_the_pipeline_defaults(self, service):
+        service.find_terms("Has diabetes.")
+        assert service._nlp.seen[-1] is None
