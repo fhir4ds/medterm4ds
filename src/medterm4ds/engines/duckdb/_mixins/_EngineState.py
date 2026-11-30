@@ -92,16 +92,7 @@ class _EngineState:
 
     def prepare_cache(
         self,
-        sources: Sequence[str] = (
-            "ICD10CM",
-            "ICD10PCS",
-            "HCPCS",
-            "SNOMEDCT_US",
-            "RXNORM",
-            "LNC",
-            "CVX",
-            "CPT",
-        ),
+        sources: Sequence[str] | None = None,
         *,
         create_indexes: bool = True,
     ) -> None:
@@ -110,7 +101,15 @@ class _EngineState:
         The temp tables intentionally shadow `mrconso` and `mrrel` so the rest
         of the engine can keep using the same SQL. The original database tables
         remain accessible through their fully-qualified catalog name.
+
+        ``sources`` defaults to DEFAULT_INVENTORY_SOURCES, the same inventory
+        the servers and ``connect()`` use (it used to be a second, shorter
+        list here: a direct engine user lost ATC without a signal).
         """
+        if sources is None:
+            from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES
+
+            sources = DEFAULT_INVENTORY_SOURCES
         if self.cache_prepared:
             return
 

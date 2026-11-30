@@ -29,7 +29,6 @@ from medterm4ds.services.hierarchy import (
     get_descendants,
     get_parents,
 )
-from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.optimize import optimize_codes
@@ -830,6 +829,8 @@ def connect(
             including ATC) — the same scope the CLI/api/mcp/fhir servers
             use — so a prepared Python engine answers ATC lookups the same
             way every other surface does (QC-469).
+        cache_sources: Narrow the prepared scope to these sources; None
+            (the default) is ``DEFAULT_INVENTORY_SOURCES``.
         cache_indexes: Create temp indexes during prepare_cache. Defaults
             to False, matching the server surfaces; index creation adds
             ~28s and ~0.8GB to a production prepare for little gain on
@@ -886,14 +887,12 @@ def connect(
     )
     con, engine = open_duckdb_engine(db_path, read_only=read_only, config=config)
     if prepare_cache:
-        # QC-469 (HIGH): use the 9-source DEFAULT_INVENTORY_SOURCES (with
-        # ATC), not the engine's 8-source default. Pre-fix,
-        # connect(prepare_cache=True) shadowed mrconso without ATC, so
-        # t.lookup('ATC', ...) silently returned None on the ONLY surface
-        # that prepares by explicit opt-in while CLI (unprepared), MCP, api,
-        # and FHIR all answered it.
-        sources = DEFAULT_INVENTORY_SOURCES if cache_sources is None else cache_sources
-        engine.prepare_cache(sources, create_indexes=cache_indexes)
+        # QC-469 (HIGH): the cache must cover the default inventory (with
+        # ATC). Pre-fix, connect(prepare_cache=True) shadowed mrconso with
+        # the engine's shorter default, so t.lookup('ATC', ...) silently
+        # returned None on the only surface that prepares by explicit
+        # opt-in. None now resolves to the one default, in the engine.
+        engine.prepare_cache(cache_sources, create_indexes=cache_indexes)
     return Terminology(engine, connection=con)
 
 
