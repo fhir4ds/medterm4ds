@@ -166,6 +166,13 @@ class _DiscoveryOps:
             aui_col = "AUI"
             tty_col = "TTY"
             filters = ["SUPPRESS = 'N'", "CODE IS NOT NULL", "CODE != ''", "STR IS NOT NULL"]
+        # QC-296 keeps UMLS surrogate codes (MTHU*, UMLS-assigned stand-ins
+        # for unpublished LOINC codes) out of the http://loinc.org
+        # enumeration: they are not LOINC codes. A name search that still
+        # offered them put them back into $expand?filter= results, so the
+        # same exclusion applies here. Scoped to LNC: other sources
+        # legitimately carry MTHU-prefixed codes.
+        filters.append(f"NOT ({source_col} = 'LNC' AND {code_col} LIKE 'MTHU%')")
         filter_params: list[object] = []
         if sources:
             normalized_sources = _dedupe(sources)

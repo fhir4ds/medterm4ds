@@ -123,6 +123,23 @@ class TestNameSearchFoldsAccents:
 
 
 @pytest.mark.parametrize("prepared", BOTH)
+class TestLoincSurrogateCodes:
+    def test_search_does_not_offer_mthu_surrogates_as_loinc_codes(self, tmp_path, prepared):
+        """QC-296 kept UMLS surrogate codes (MTHU*) out of the implicit
+        http://loinc.org enumeration: they are not LOINC codes. The name
+        search, and with it $expand?filter=, still offered them."""
+        con, engine = _engine(tmp_path, prepared=prepared)
+        try:
+            codes = {(r.code.source, r.code.code) for r in search_names("diabetes", engine)}
+            assert ("LNC", "LP128793-9") in codes
+            assert ("LNC", "MTHU040702") not in codes
+            loinc = [r.code.code for r in search_names("diabetes", engine, sources=["LNC"])]
+            assert loinc == ["LP128793-9"]
+        finally:
+            con.close()
+
+
+@pytest.mark.parametrize("prepared", BOTH)
 class TestSourcesFilter:
     def test_sample_codes_rejects_an_empty_filter(self, tmp_path, prepared):
         """sample_codes(sources=[]) answered [] with no error while
