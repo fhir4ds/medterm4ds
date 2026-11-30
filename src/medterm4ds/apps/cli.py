@@ -569,7 +569,7 @@ def _add_patient_friendly_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--batch-size", type=_positive_int, default=5000, help="Codes per resolution batch (default: 5000).")
     parser.add_argument("--fetch-size", type=_positive_int, default=10_000, help="Rows fetched per source-code scan (default: 10000).")
-    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = exact/same-CUI matches only).")
+    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
     parser.add_argument("--limit", type=_positive_int, default=None, help="Optional total code limit (must be >= 1).")
     parser.add_argument(
         "--no-prepare-cache",
@@ -750,7 +750,7 @@ def _add_bulk_hierarchy_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_bulk_patient_friendly_args(parser: argparse.ArgumentParser) -> None:
     _add_bulk_record_args(parser)
-    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = exact/same-CUI matches only).")
+    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
 
 
 def _add_lookup_args(parser: argparse.ArgumentParser) -> None:
@@ -1105,7 +1105,7 @@ def _validate_cli_max_depth(
     # the DB, and raised the service ValueError inside
     # write_checkpointed_rows AFTER a 0-byte output artifact existed (the
     # QC-377 validate-before-filesystem family). Patient-friendly keeps 0
-    # ("exact/same-CUI only"); mapping keeps 0 ("no ancestor walk").
+    # ("no hierarchy walk"); mapping keeps 0 ("no ancestor walk").
     max_depth = getattr(args, "max_depth", None)
     if max_depth is None:
         return
@@ -1122,13 +1122,16 @@ def _validate_cli_max_depth(
         )
     if max_depth == 0 and warn_on_zero:
         # patient_friendly surface: max_depth=0 silently skips the broader
-        # walk. The service now logs a WARNING, but for the CLI bulk path
-        # the WARNING may be missed — surface it on stderr too so operators
-        # building conceptmap exports see the degraded run.
+        # walk (the hierarchy fallback). The service logs a WARNING, but for the CLI
+        # bulk path the WARNING may be missed — surface it on stderr too so
+        # operators building conceptmap exports see the degraded run. The
+        # RxNorm group/ingredient ladder does not read max_depth and still
+        # answers (QC-04 EV1511-1).
         import sys
         print(
-            "Warning: --max-depth 0 skips the broader walk; only "
-            "exact/same_cui matches will be returned.",
+            "Warning: --max-depth 0 skips the broader walk (hierarchy "
+            "fallback); only exact/same_cui matches and the RxNorm "
+            "group/ingredient ladder will be returned.",
             file=sys.stderr,
         )
 
