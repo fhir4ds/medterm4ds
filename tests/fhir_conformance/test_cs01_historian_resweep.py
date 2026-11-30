@@ -737,20 +737,14 @@ def test_h51_termcaps_content_not_present_for_all_systems(fhir_client):
         f"{with_content}. Per EC-15 QC-333 the R4 TC backbone has no "
         f"'content' child."
     )
-    # QC-339: hierarchical systems declare subsumption support so the TC no
-    # longer contradicts the CapabilityStatement's $subsumes operation.
-    from medterm4ds.engines.fhir import FHIR_URI_TO_SYSTEM
-    from medterm4ds.engines.fhir.responses import _subsumption_capable
-
-    missing = [
-        e["uri"] for e in entries
-        if _subsumption_capable(FHIR_URI_TO_SYSTEM[e["uri"]])
-        and e.get("subsumption") is not True
-    ]
-    assert not missing, (
-        f"Hierarchical systems missing subsumption=true: {missing}. Per "
-        f"EC-15 QC-339 the TC must declare subsumption for systems where "
-        f"$subsumes works."
+    # QC-339, completed: subsumption support is declared for the systems
+    # whose hierarchy rows the served database holds, and for no other
+    # (the fixture seeds one SNOMED CT isa row). Promising it for a system
+    # without hierarchy rows would contradict what $subsumes answers.
+    promised = {e["uri"] for e in entries if e.get("subsumption") is True}
+    assert promised == {"http://snomed.info/sct"}, (
+        "subsumption promised for systems without hierarchy rows here: "
+        f"{sorted(promised - {'http://snomed.info/sct'})!r}"
     )
     assert total > 0
 

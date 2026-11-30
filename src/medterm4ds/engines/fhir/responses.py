@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -676,8 +677,17 @@ def build_capability_statement(base_url: str = DEFAULT_FHIR_BASE_URL) -> dict[st
     }
 
 
-def build_terminology_capabilities(base_url: str = DEFAULT_FHIR_BASE_URL) -> dict[str, Any]:
+def build_terminology_capabilities(
+    base_url: str = DEFAULT_FHIR_BASE_URL,
+    subsumption_sources: Collection[str] | None = None,
+) -> dict[str, Any]:
     """Build a FHIR TerminologyCapabilities resource.
+
+    ``subsumption_sources`` is the set of sources whose hierarchy rows the
+    served database holds. ``codeSystem[].subsumption`` is promised for
+    those only: a source can declare a hierarchy in its strategy and carry
+    none in the release, and ``$subsumes`` then answers not-subsumed for
+    every pair. Without the set the strategy registry's answer is used.
 
     Conforms to FHIR R4 terminology-service §4.7.1.1 item 5 and the R4
     TerminologyCapabilities invariants tcp-2/tcp-3: includes the required
@@ -702,7 +712,12 @@ def build_terminology_capabilities(base_url: str = DEFAULT_FHIR_BASE_URL) -> dic
         # QC-339 (EC-15 MEDIUM): declare subsumption=true where the source
         # has a real subsumption hierarchy so the TerminologyCapabilities no
         # longer contradicts the CapabilityStatement's $subsumes operation.
-        if _subsumption_capable(source):
+        capable = (
+            source in subsumption_sources
+            if subsumption_sources is not None
+            else _subsumption_capable(source)
+        )
+        if capable:
             entry["subsumption"] = True
         code_systems.append(entry)
     return {

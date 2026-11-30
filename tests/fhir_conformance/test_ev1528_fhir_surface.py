@@ -214,9 +214,12 @@ _CONF_DB: list[Path] = []
 
 
 def _settings():
+    return _settings_for(_conf_db_path())
+
+
+def _settings_for(db_path: Path):
     from medterm4ds.apps.fhir_api import FhirApiSettings
 
-    db_path = _conf_db_path()
     return FhirApiSettings(
         db_path=db_path,
         memory_profile="low",
@@ -558,3 +561,132 @@ class TestSearchParameterDefinition:
             advertised = {p["name"]: p.get("definition") for p in resource["searchParam"]}
             assert advertised == _SEARCH_PARAMETER_DEFINITIONS, resource["type"]
 
+
+# ---------------------------------------------------------------------------
+# Subsumption advertisement
+# ---------------------------------------------------------------------------
+
+
+def _subsumption_uris(capabilities: dict) -> set[str]:
+    return {entry["uri"] for entry in capabilities["codeSystem"] if entry.get("subsumption")}
+
+
+class TestSubsumptionAdvertisement:
+    """Subsumption is promised for a code system only when the database has its hierarchy."""
+
+    def test_live_advertisement_follows_the_database(self, fhir_client) -> None:
+        capabilities = fhir_client.get("/fhir/metadata?mode=terminology").json()
+        flagged = _subsumption_uris(capabilities)
+        assert SCT in flagged
+        assert {ICD10CM, "http://loinc.org", "http://www.ama-assn.org/go/cpt"} - flagged
+
+    def test_engine_reports_whether_a_source_has_hierarchy(self, fhir_client) -> None:
+        engine = fhir_client.app.state.engine
+        assert engine.has_hierarchy("SNOMEDCT_US") is True
+        assert engine.has_hierarchy("HCPCS") is False
+        assert engine.has_hierarchy("CVX") is False
+        assert engine.has_hierarchy("NO_SUCH_SAB") is False
+
+    @pytest.mark.parametrize(
+        "source,uri",
+        [
+            ("RXNORM", "http://www.nlm.nih.gov/research/umls/rxnorm"),
+            ("ICD10CM", "http://hl7.org/fhir/sid/icd-10-cm"),
+            ("LNC", "http://loinc.org"),
+            ("HCPCS", "http://www.cms.gov/Medicare/Coding/HCPCSReleaseCodeSets"),
+        ],
+    )
+    def test_a_system_is_promised_once_its_rows_are_present(
+        self, monkeypatch, source: str, uri: str
+    ) -> None:
+        import duckdb
+        from starlette.testclient import TestClient
+
+        from medterm4ds.apps.fhir_api import create_fhir_app
+
+        monkeypatch.delenv("MEDTERM4DS_API_HOST", raising=False)
+        monkeypatch.delenv("MEDTERM4DS_FHIR_API_PORT", raising=False)
+        directory = Path(tempfile.mkdtemp(prefix="ev1528-hier-"))
+        db_path = directory / "umls.duckdb"
+        from .conftest import _make_conformance_db
+
+        _make_conformance_db(db_path)
+        con = duckdb.connect(str(db_path))
+        parent = con.execute(
+            "SELECT AUI FROM mrconso WHERE SAB = ? LIMIT 1", [source]
+        ).fetchone()
+        assert parent is not None, source
+        con.execute(
+            "INSERT INTO mrconso VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [f"{source}-CHILD", "PT", "Child concept", f"A{source}CHILD", "N", source, "C9999999"],
+        )
+        con.execute(
+            "INSERT INTO mrrel VALUES (?, ?, ?, ?)",
+            [f"A{source}CHILD", parent[0], "isa", "PAR"],
+        )
+        con.close()
+        app = create_fhir_app(_settings_for(db_path))
+        with TestClient(app) as client:
+            promised = _subsumption_uris(
+                client.get("/fhir/metadata?mode=terminology").json()
+            )
+            again = _subsumption_uris(
+                client.get("/fhir/metadata?mode=terminology").json()
+            )
+        assert uri in promised
+        assert promised == again == {
+            "http://snomed.info/sct",
+            uri,
+        }
+
+    def test_prepared_tables_answer_first(self) -> None:
+        """With mt4ds.walk_edges built, the answer reads that table."""
+        import duckdb
+
+        from medterm4ds.core.config import local_duckdb_config
+        from medterm4ds.engines.duckdb import LocalDuckDBEngine
+
+        directory = Path(tempfile.mkdtemp(prefix="ev1528-prepared-"))
+        db_path = directory / "umls.duckdb"
+        from .conftest import _make_conformance_db
+
+        _make_conformance_db(db_path)
+        con = duckdb.connect(str(db_path))
+        con.execute(
+            "INSERT INTO mrconso VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ["HCPCS-CHILD", "PT", "Child concept", "AHCPCSCHILD", "N", "HCPCS", "C9999999"],
+        )
+        # The HCPCS strategy reads PAR rows that carry no RELA.
+        con.execute(
+            "INSERT INTO mrrel VALUES (?, ?, ?, ?)",
+            ["AHCPCSCHILD", "AJ0570", None, "PAR"],
+        )
+        from medterm4ds.engines.duckdb.prepared import prepare_mt4ds_schema
+
+        prepare_mt4ds_schema(con, replace=True)
+        engine = LocalDuckDBEngine(con, config=local_duckdb_config("low"))
+        try:
+            assert con.execute(
+                "SELECT count(*) FROM mt4ds.walk_edges WHERE source IN ('HCPCS', 'SNOMEDCT_US')"
+            ).fetchone()[0] == 2
+            assert engine.has_hierarchy("HCPCS") is True
+            assert engine.has_hierarchy("CVX") is False
+        finally:
+            con.close()
+
+        con = duckdb.connect(str(db_path))
+        engine = LocalDuckDBEngine(con, config=local_duckdb_config("low"))
+        try:
+            # No prepared tables here: the raw relationship table answers.
+            assert engine.has_hierarchy("HCPCS") is True
+            assert engine.has_hierarchy("CVX") is False
+        finally:
+            con.close()
+
+    def test_builder_keeps_the_static_rule_unless_the_database_is_known(self) -> None:
+        from medterm4ds.engines.fhir.responses import build_terminology_capabilities
+
+        assert ICD10CM in _subsumption_uris(build_terminology_capabilities())
+        known = build_terminology_capabilities(subsumption_sources=frozenset({"SNOMEDCT_US"}))
+        assert _subsumption_uris(known) == {SCT}
+        assert "subsumption" not in known["codeSystem"][0] or known["codeSystem"][0]["uri"] == SCT

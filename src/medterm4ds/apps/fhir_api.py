@@ -40,6 +40,7 @@ from medterm4ds.core.models import CodeRef
 from medterm4ds.core.paths import DEFAULT_FHIR4PX_BASELINE_DIR, cache_dir, env_pin
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.engines.fhir import (
+    PSEUDO_SYSTEM_SOURCES,
     SYSTEM_TO_FHIR_URI,
     canonical_system_uri,
     fhir_uri_to_system,
@@ -782,6 +783,21 @@ _EXTRACT_KNOWN_PARAMS = frozenset(
      "annotationFields", "includeNegated", "includeUncertain",
      "includeHistorical", "includeFamily", "_format"),
 )
+
+
+def subsumption_sources_of(engine: LocalDuckDBEngine) -> frozenset[str]:
+    """Sources whose hierarchy rows the served database holds.
+
+    Decides which code systems ``/fhir/metadata?mode=terminology`` promises
+    ``$subsumes`` for. Computed at startup, while the engine has no other
+    user: under a small memory profile one probe of the raw relationship
+    table takes seconds, and no request should wait behind that.
+    """
+    return frozenset(
+        source
+        for source in SYSTEM_TO_FHIR_URI
+        if source not in PSEUDO_SYSTEM_SOURCES and engine.has_hierarchy(source)
+    )
 
 
 def _body_diagnostic(error: dict[str, Any]) -> str:
@@ -1638,6 +1654,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         app.state.engine = engine
         app.state.db_executor = db_executor
         app.state.ner_executor = ner_executor
+        app.state.subsumption_sources = subsumption_sources_of(engine)
         app.state.ready = True
         # Load optional search + patient-friendly caches and print a startup banner.
         bm25_summary = _load_bm25_indexes(app_settings.search_index_dir)
@@ -2083,6 +2100,15 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             netloc = first_host
         return f"{scheme}://{netloc}"
 
+    def _subsumption_sources(request: Request) -> frozenset[str] | None:
+        """Sources whose hierarchy rows the served database holds, or None.
+
+        The set is computed at startup (see ``subsumption_sources_of``).
+        Before the app is ready there is none, and the builder keeps the
+        strategy registry's answer.
+        """
+        return getattr(request.app.state, "subsumption_sources", None)
+
     @app.get("/fhir/metadata")
     async def metadata(request: Request, mode: str | None = Query(None)):
         """FHIR R4 §4.7.1.1 items 4 + 5: capabilities interaction.
@@ -2115,7 +2141,11 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         if mode is None or mode in ("full", "normative"):
             payload = build_capability_statement(base_url)
         elif mode == "terminology":
-            payload = build_terminology_capabilities(base_url)
+            # Promise $subsumes for a code system only when the served
+            # database holds its hierarchy.
+            payload = build_terminology_capabilities(
+                base_url, subsumption_sources=_subsumption_sources(request)
+            )
         else:
             # Input validation per FHIR conformance — only None/full/normative/
             # terminology are valid mode values per §3.1.0.10. Returning the

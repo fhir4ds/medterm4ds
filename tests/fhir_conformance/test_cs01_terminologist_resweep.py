@@ -681,20 +681,27 @@ class TestL4ContentFieldClinicalCorrectness:
         """L4 — superseded by EC-15 QC-333/QC-339: the R4 TC codeSystem child
         that carries capability information is ``subsumption`` (0..1
         boolean), not CodeSystem.content (which does not exist on this
-        backbone in R4). Every hierarchical system MUST declare
-        subsumption=true so the TC does not contradict the CS's $subsumes
-        operation.
+        backbone in R4). A system declares subsumption=true exactly when the
+        served database holds its hierarchy: a system without hierarchy rows
+        answers not-subsumed for every pair, so promising it would
+        contradict what $subsumes does. The conformance fixture seeds one
+        SNOMED CT isa row and nothing for any other system.
         """
         from medterm4ds.engines.fhir import FHIR_URI_TO_SYSTEM
-        from medterm4ds.engines.fhir.responses import _subsumption_capable
 
         r = fhir_client.get("/fhir/metadata", params={"mode": "terminology"})
         assert r.status_code == 200
         term_caps = r.json()
+        promised = {
+            cs.get("uri")
+            for cs in term_caps.get("codeSystem", [])
+            if cs.get("subsumption")
+        }
+        assert promised == {"http://snomed.info/sct"}
         for cs in term_caps.get("codeSystem", []):
             uri = cs.get("uri", "<missing uri>")
             source = FHIR_URI_TO_SYSTEM.get(uri)
-            if source is None or not _subsumption_capable(source):
+            if source != "SNOMEDCT_US":
                 continue
             assert cs.get("subsumption") is True, (
                 f"TerminologyCapabilities codeSystem entry for {uri!r} "

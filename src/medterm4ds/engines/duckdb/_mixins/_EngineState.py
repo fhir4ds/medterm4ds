@@ -382,6 +382,45 @@ class _EngineState:
             return True
         return probe is not None
 
+    def has_hierarchy(self, source: str) -> bool:
+        """Does this database hold at least one subsumption edge of ``source``?
+
+        The FHIR facade promises ``$subsumes`` for a code system only when
+        this answers yes. True when ``mt4ds.walk_edges`` has a row for the
+        source; otherwise when the raw relationship table has a parent/child
+        row between two different codes of the source. A source can declare a
+        hierarchy and carry no such row in a release (HCPCS in UMLS 2026AA),
+        and then every ``$subsumes`` answers not-subsumed. A raw table that
+        cannot be read answers yes: a probe that failed must not withdraw a
+        capability.
+        """
+        from medterm4ds.engines.duckdb.prepared import _raw_ref
+
+        source = normalize_source(source)
+        try:
+            if self._table_exists("walk_edges") and self._walk_edges_cover_source(source):
+                return True
+            mrrel = _raw_ref("mrrel", con=self.con)
+            mrconso = _raw_ref("mrconso", con=self.con)
+            probe = self.con.execute(
+                f"SELECT 1 FROM {mrrel} r "
+                f"JOIN {mrconso} child ON child.AUI = r.AUI1 "
+                f"JOIN {mrconso} parent ON parent.AUI = r.AUI2 "
+                "WHERE r.REL IN ('PAR', 'CHD', 'RB', 'RN') "
+                "AND child.SAB = ? AND parent.SAB = ? "
+                "AND child.CODE != parent.CODE LIMIT 1",
+                [source, source],
+            ).fetchone()
+        except duckdb.Error as exc:
+            logger.warning(
+                "Could not check whether source %r has hierarchy rows (%s); "
+                "treating it as subsumption-capable.",
+                source,
+                exc,
+            )
+            return True
+        return probe is not None
+
     def _invalidate_table_exists_cache(self) -> None:
         """Clear the _table_exists cache. Call after any DDL that may have
         created or dropped tables (prepare_cache, CREATE TEMP TABLE, etc.)."""
