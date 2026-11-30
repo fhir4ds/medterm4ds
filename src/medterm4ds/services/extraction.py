@@ -2436,6 +2436,12 @@ class ExtractionService:
             Filter resolved concepts by anchor type. None uses the per-label
             default (e.g., medication label searches medication + drug_class).
             When set, overrides the per-label default.
+
+            In the lexical, semantic and hybrid modes the names must be
+            ones the category indexes serve (``SEARCH_CATEGORIES``): a
+            canonical-only name (``drug_class``, ``symptom``, ``vital``)
+            raises ``ValueError`` instead of silently disabling the filter
+            (EV1521-1).
         """
         from medterm4ds.services.search import (
             _result_types_to_prefixes,
@@ -2588,20 +2594,25 @@ class ExtractionService:
             return _dedup_concepts(concepts)
 
         # --- Legacy path: per-span search (single span or non-canonical mode) ---
-        # QC-153: result_types must filter here too. Canonical mode forwards
-        # to search.canonical (prefix filter). Legacy modes use BM25 category
-        # (SEARCH_CATEGORIES vocabulary — a subset of result_type values);
-        # categories that don't exist in the BM25 index can never match, so
-        # filtering on the intersection preserves caller intent.
-        from medterm4ds.services.search import SEARCH_CATEGORIES
+        # QC-153: result_types is a hard filter here too. This path also
+        # serves a SINGLE span in canonical mode, where result_types goes to
+        # search.canonical's prefix filter and every canonical name is
+        # valid. The lexical, semantic and hybrid modes instead use BM25
+        # category (SEARCH_CATEGORIES vocabulary — a subset of result_type
+        # values), so there a name must be one the category indexes serve:
+        # an explicit filter made only of canonical-only names (drug_class,
+        # symptom, vital) used to intersect away to an empty set and be
+        # silently skipped (EV1521-1 — the same posture as SearchService
+        # since EV1516-3).
+        from medterm4ds.services.search import _validate_legacy_result_types
 
-        requested_types = (
-            {result_types.lower().strip()}
-            if isinstance(result_types, str)
-            else {t.lower().strip() for t in result_types}
-            if result_types
-            else None
-        )
+        requested_types = None
+        if result_types and search_mode != "canonical":
+            requested_types = _validate_legacy_result_types(
+                [result_types]
+                if isinstance(result_types, str)
+                else list(result_types)
+            )
         concepts = []
         # QC-172: legacy modes ran one full search PER SPAN with zero dedup —
         # a 10K-char note with 310 spans / 26 distinct texts did 11.9x
@@ -2624,9 +2635,7 @@ class ExtractionService:
             else:
                 r = search.search(text, mode=search_mode, sources=ss, count=5)
                 if requested_types is not None:
-                    cat_filter = requested_types.intersection(SEARCH_CATEGORIES)
-                    if cat_filter:
-                        r = [x for x in r if x.category in cat_filter]
+                    r = [x for x in r if x.category in requested_types]
             _search_cache[cache_key] = r
             return r
 

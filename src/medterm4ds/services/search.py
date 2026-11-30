@@ -721,7 +721,9 @@ def _result_types_to_prefixes(result_types: str | list[str] | None) -> set[str]:
     types = [result_types] if isinstance(result_types, str) else list(result_types)
     prefixes: set[str] = set()
     for t in types:
-        key = t.lower().strip()
+        # EV1521 (QC-07): a non-string entry is a value no mode knows —
+        # name it instead of failing on t.lower() with an AttributeError.
+        key = t.lower().strip() if isinstance(t, str) else None
         if key not in _RESULT_TYPE_TO_PREFIXES:
             valid = ", ".join(sorted(_RESULT_TYPE_TO_PREFIXES))
             raise ValueError(
