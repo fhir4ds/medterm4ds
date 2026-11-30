@@ -731,6 +731,46 @@ def _result_types_to_prefixes(result_types: str | list[str] | None) -> set[str]:
     return prefixes
 
 
+def _validate_legacy_result_types(result_types: list[Any]) -> set[str]:
+    """Validate ``result_types`` for the lexical, semantic and hybrid modes.
+
+    Returns the normalised (lower-cased, stripped) names, as
+    ``_result_types_to_prefixes`` does for canonical mode. Raises
+    ``ValueError`` for a name that no mode knows and for a canonical-only
+    name (``drug_class``, ``symptom``, ``vital``) that the category indexes
+    cannot serve. Those used to be intersected away, so a typo returned an
+    empty result indistinguishable from "no match" (EV1516-3 / TS-70 RQ1-RQ2).
+    """
+    wanted: set[str] = set()
+    unknown: list[Any] = []
+    canonical_only: list[Any] = []
+    for value in result_types:
+        key = value.lower().strip() if isinstance(value, str) else value
+        if isinstance(key, str) and key in SEARCH_CATEGORIES:
+            wanted.add(key)
+        elif isinstance(key, str) and key in CANONICAL_RESULT_TYPES:
+            canonical_only.append(value)
+        else:
+            unknown.append(value)
+    if not unknown and not canonical_only:
+        return wanted
+    problems = []
+    if unknown:
+        names = unknown[0] if len(unknown) == 1 else list(unknown)
+        problems.append(f"Unknown result type{'s' if len(unknown) > 1 else ''}: {names!r}.")
+    if canonical_only:
+        names = canonical_only[0] if len(canonical_only) == 1 else list(canonical_only)
+        problems.append(
+            f"Result type{'s' if len(canonical_only) > 1 else ''} {names!r} "
+            f"{'are' if len(canonical_only) > 1 else 'is'} served in canonical "
+            "mode (mode='canonical') only."
+        )
+    raise ValueError(
+        " ".join(problems)
+        + f" Lexical, semantic and hybrid search accept: {', '.join(SEARCH_CATEGORIES)}."
+    )
+
+
 # Reverse map for deriving the result_type from a canonical_id prefix.
 # Used by CanonicalSearchResult.result_type and
 # ExtractedConcept.result_type so downstream consumers can differentiate
@@ -1633,15 +1673,16 @@ class SearchService:
         client-side filter drops non-matching rows (``search
         --result-types lab --limit 1`` returned 0 results pre-fix).
 
-        Values that are not SEARCH_CATEGORIES (e.g. canonical-only types
-        like "symptom") intersect away; an empty intersection means the
-        request can match nothing, which callers turn into an empty result.
+        Every name is validated by ``_validate_legacy_result_types`` (the
+        same posture as canonical mode): a name outside SEARCH_CATEGORIES
+        raises ``ValueError`` instead of intersecting away to a silent empty
+        result (EV1516-3).
         """
         if not result_types:
             return categories
         if isinstance(result_types, str):
             result_types = [result_types]
-        wanted = set(result_types)
+        wanted = _validate_legacy_result_types(list(result_types))
         return [c for c in categories if c in wanted]
 
     @staticmethod
@@ -3084,8 +3125,8 @@ class SearchService:
         legacy modes restrict the category indexes searched
         (``_restrict_categories``). In both cases ``count`` caps the
         FILTERED result set — callers must not truncate before filtering.
-        Legacy modes accept only SEARCH_CATEGORIES values; values outside
-        that set (e.g. canonical-only "symptom") match nothing.
+        Legacy modes accept only SEARCH_CATEGORIES values; any other name,
+        including a canonical-only one such as "symptom", raises ``ValueError``.
         """
         if mode == "canonical":
             # Canonical results carry the anchor's patient_friendly_name by
@@ -3204,7 +3245,8 @@ def search(
     result_types : Filter by clinical result type, applied SERVICE-SIDE so
         ``count`` caps the filtered set (canonical mode filters by
         canonical_id prefix; legacy modes restrict the category indexes
-        searched). Legacy modes accept only SEARCH_CATEGORIES values.
+        searched). Legacy modes accept only SEARCH_CATEGORIES values and
+        raise ``ValueError`` for any other name.
 
     Returns
     -------

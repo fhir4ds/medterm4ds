@@ -71,12 +71,12 @@ def search_client(tmp_path_factory):
 
 
 class TestRQ1ValidationByMode:
-    """RQ1 — bogus values: silent-0 on legacy, 400 on canonical."""
+    """RQ1 — bogus values: 400 on every mode (legacy pins flipped by EV1516-3)."""
 
-    def test_rq10_lexical_bogus_silent_zero(self, search_client):
-        """resultTypes=bogus on lexical → 200 total=0, no diagnostic
-        (indistinguishable from a legitimate empty result). Flip when
-        legacy modes validate."""
+    def test_rq10_lexical_bogus_400(self, search_client):
+        """EV1516-3 (RQ1 fixed): resultTypes=bogus on lexical is a 400 that
+        carries the enum, the same verdict as canonical. A typo is no longer
+        indistinguishable from a legitimate empty result."""
         r = search_client.get(
             "/fhir/CodeSystem/$search",
             params={
@@ -84,8 +84,10 @@ class TestRQ1ValidationByMode:
                 "count": 1, "resultTypes": "bogus",
             },
         )
-        assert r.status_code == 200
-        assert r.json()["total"] == 0
+        assert r.status_code == 400
+        assert "Unknown result type" in (
+            r.json()["issue"][0]["diagnostics"]
+        )
 
     def test_rq11_canonical_bogus_400(self, search_client):
         """The same param on canonical → 400 with the enum. The
@@ -102,8 +104,8 @@ class TestRQ1ValidationByMode:
             r.json()["issue"][0]["diagnostics"]
         )
 
-    def test_rq12_hybrid_bogus_silent_zero(self, search_client):
-        """Hybrid matches lexical's silent-0 posture."""
+    def test_rq12_hybrid_bogus_400(self, search_client):
+        """EV1516-3 (RQ1 fixed): hybrid reaches the same validating chokepoint."""
         r = search_client.get(
             "/fhir/CodeSystem/$search",
             params={
@@ -111,8 +113,10 @@ class TestRQ1ValidationByMode:
                 "count": 1, "resultTypes": "bogus",
             },
         )
-        assert r.status_code == 200
-        assert r.json()["total"] == 0
+        assert r.status_code == 400
+        assert "Unknown result type" in (
+            r.json()["issue"][0]["diagnostics"]
+        )
 
     def test_rq13_contrast_legitimate_empty(self, search_client):
         """vaccine on the diabetes fixture is a LEGITIMATE 0 (no
@@ -130,7 +134,7 @@ class TestRQ1ValidationByMode:
 
 
 class TestRQ2EnumContentsDiverge:
-    """RQ2 — service-domain members unservable on lexical."""
+    """RQ2 — service-domain members are refused on lexical with a mode hint."""
 
     def test_rq20_enum_lists_service_members(self, search_client):
         """Canonical's 400 advertises drug_class/symptom/vital —
@@ -146,10 +150,10 @@ class TestRQ2EnumContentsDiverge:
         for member in ("drug_class", "symptom", "vital"):
             assert member in diag
 
-    def test_rq21_lexical_drug_class_silent_zero(self, search_client):
-        """drug_class on lexical → 200 total=0 (quietly unservable).
-        Flip when lexical rejects unservable members or serves
-        them."""
+    def test_rq21_lexical_drug_class_400(self, search_client):
+        """EV1516-3 (RQ2 fixed): drug_class on lexical is refused with a
+        diagnostic that names the mode which serves it, instead of a quiet
+        empty searchset."""
         r = search_client.get(
             "/fhir/CodeSystem/$search",
             params={
@@ -157,8 +161,8 @@ class TestRQ2EnumContentsDiverge:
                 "count": 3, "resultTypes": "drug_class",
             },
         )
-        assert r.status_code == 200
-        assert r.json()["total"] == 0
+        assert r.status_code == 400
+        assert "canonical mode" in r.json()["issue"][0]["diagnostics"]
 
 
 class TestTS70Controls:
@@ -210,10 +214,10 @@ class TestTS70Controls:
         assert r.status_code == 200
         assert r.json()["total"] == 1
 
-    def test_c14_case_sensitive_documented(self, search_client):
-        """CONDITION (uppercase) → 0: case-sensitive matching, pinned
-        as documentation (canonical's enum diagnostic is the
-        discovery surface)."""
+    def test_c14_case_insensitive_like_canonical(self, search_client):
+        """EV1516-3: CONDITION (uppercase) filters like ``condition`` —
+        legacy modes fold case and whitespace the way canonical mode
+        always has (was: 0 rows, a silent case-sensitivity trap)."""
         r = search_client.get(
             "/fhir/CodeSystem/$search",
             params={
@@ -222,4 +226,4 @@ class TestTS70Controls:
             },
         )
         assert r.status_code == 200
-        assert r.json()["total"] == 0
+        assert r.json()["total"] == 1
