@@ -14,7 +14,7 @@ from collections.abc import Sequence
 
 from medterm4ds.core.models import CodeMapping, CodeRef, Provenance, ProvenanceStep
 from medterm4ds.services.prepared_primitives import (
-    same_cui_crosswalk_sql as _same_cui_crosswalk_sql,
+    same_cui_edge_rows as _same_cui_edge_rows,
 )
 from medterm4ds.services.prepared_primitives import (
     source_display_lookup as _source_display_lookup,
@@ -123,34 +123,10 @@ def _exact_mappings(
             code_to_ordinal[code].append(ord_val)
 
         with _temp_codes(con, deduped_codes) as temp:
-            edge_table, match_filter = _same_cui_crosswalk_sql(con)
-            if target_sources:
-                rows = con.execute(
-                    f"""
-                    SELECT sce.code, sce.cui,
-                           sce.target_source, sce.target_code,
-                           sce.target_aui, sce.target_cui, sce.target_tty
-                    FROM {edge_table} sce
-                    WHERE sce.source = ?
-                      AND sce.code IN (SELECT code FROM {temp})
-                      AND sce.target_source IN (SELECT unnest(?))
-                      {match_filter}
-                    """,
-                    [source, list(target_sources)],
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    f"""
-                    SELECT sce.code, sce.cui,
-                           sce.target_source, sce.target_code,
-                           sce.target_aui, sce.target_cui, sce.target_tty
-                    FROM {edge_table} sce
-                    WHERE sce.source = ?
-                      AND sce.code IN (SELECT code FROM {temp})
-                      {match_filter}
-                    """,
-                    [source],
-                ).fetchall()
+            # One row per target code (EV1505-1): the edge tables are atom-level.
+            rows = _same_cui_edge_rows(
+                con, source, temp, target_sources=target_sources
+            )
 
         # Build target display lookup
         target_display: dict[tuple[str, str], tuple[str, str, str]] = {}
@@ -319,34 +295,10 @@ def _broader_mappings(
 
         # Same-CUI mappings from ancestor codes to target sources
         with _temp_codes(con, ancestor_codes) as temp:
-            edge_table, match_filter = _same_cui_crosswalk_sql(con)
-            if target_sources:
-                target_rows = con.execute(
-                    f"""
-                    SELECT sce.code, sce.cui,
-                           sce.target_source, sce.target_code,
-                           sce.target_aui, sce.target_cui, sce.target_tty
-                    FROM {edge_table} sce
-                    WHERE sce.source = ?
-                      AND sce.code IN (SELECT code FROM {temp})
-                      AND sce.target_source IN (SELECT unnest(?))
-                      {match_filter}
-                    """,
-                    [source, list(target_sources)],
-                ).fetchall()
-            else:
-                target_rows = con.execute(
-                    f"""
-                    SELECT sce.code, sce.cui,
-                           sce.target_source, sce.target_code,
-                           sce.target_aui, sce.target_cui, sce.target_tty
-                    FROM {edge_table} sce
-                    WHERE sce.source = ?
-                      AND sce.code IN (SELECT code FROM {temp})
-                      {match_filter}
-                    """,
-                    [source],
-                ).fetchall()
+            # One row per target code (EV1505-1): the edge tables are atom-level.
+            target_rows = _same_cui_edge_rows(
+                con, source, temp, target_sources=target_sources
+            )
 
         # Build ancestor -> target mapping
         ancestor_targets: dict[str, list[tuple[str, str, str, str, str, str]]] = defaultdict(list)

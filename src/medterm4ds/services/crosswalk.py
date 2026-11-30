@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from medterm4ds.core.models import CodeMapping, CodeRef
 from medterm4ds.services.crosswalk_walk import find_via_walk
 from medterm4ds.services.prepared_primitives import (
-    same_cui_crosswalk_sql,
+    same_cui_edge_rows,
     temp_codes,
 )
 
@@ -58,39 +58,18 @@ def get_same_cui_mappings(
         grouped[code.source].append(code.code)
 
     results: list[CodeMapping] = []
-    edge_table, match_filter = same_cui_crosswalk_sql(con)
 
     for source, source_codes in grouped.items():
         deduped = list(dict.fromkeys(source_codes))
 
         with temp_codes(con, deduped, prefix="_mt4ds_xw_codes") as temp:
-            if target_sources:
-                rows = con.execute(
-                    f"""
-                    SELECT sce.source, sce.code, sce.cui,
-                           sce.target_source, sce.target_code,
-                           sce.target_aui, sce.target_cui, sce.target_tty
-                    FROM {edge_table} sce
-                    WHERE sce.source = ?
-                      AND sce.code IN (SELECT code FROM {temp})
-                      AND sce.target_source IN (SELECT unnest(?))
-                      {match_filter}
-                    """,
-                    [source, list(target_sources)],
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    f"""
-                    SELECT sce.source, sce.code, sce.cui,
-                           sce.target_source, sce.target_code,
-                           sce.target_aui, sce.target_cui, sce.target_tty
-                    FROM {edge_table} sce
-                    WHERE sce.source = ?
-                      AND sce.code IN (SELECT code FROM {temp})
-                      {match_filter}
-                    """,
-                    [source],
-                ).fetchall()
+            # One row per target code (EV1505-1): the edge tables are atom-level.
+            rows = [
+                (source, *row)
+                for row in same_cui_edge_rows(
+                    con, source, temp, target_sources=target_sources
+                )
+            ]
 
         for (
             src_source, src_code, src_cui,
