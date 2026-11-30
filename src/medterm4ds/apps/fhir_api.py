@@ -1316,6 +1316,33 @@ def deployment_base_url() -> str:
     return f"{parts.scheme}://{netloc}:{port}{parts.path.rstrip('/')}"
 
 
+def _authority(value: str) -> str | None:
+    """``host`` or ``host:port`` as a URL authority, or None.
+
+    The forwarded host a proxy writes should be an authority. Anything else
+    (a scheme, a path, a userinfo, a port that is not a number) is not an
+    address and is ignored rather than advertised.
+    """
+    try:
+        parts = urlsplit(f"//{value}")
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        not hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path
+        or parts.query
+        or parts.fragment
+        or any(character.isspace() for character in value)
+    ):
+        return None
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{host}:{port}" if port is not None else host
+
+
 def _is_wildcard_host(host: str) -> bool:
     """True for a bind-all address (0.0.0.0, ::): nobody can call it."""
     try:
@@ -2100,8 +2127,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             scheme = first_proto
         netloc = request.url.netloc
         forwarded_host = request.headers.get("x-forwarded-host", "")
-        first_host = forwarded_host.split(",", 1)[0].strip()
-        if first_host:
+        first_host = _authority(forwarded_host.split(",", 1)[0].strip())
+        if first_host is not None:
             netloc = first_host
         return f"{scheme}://{netloc}"
 

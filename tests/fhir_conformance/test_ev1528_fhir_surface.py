@@ -33,6 +33,15 @@ def _post(client, path: str, body) -> object:
     return client.post(path, content=json.dumps(body).encode(), headers=JSON)
 
 
+def P(response) -> dict:
+    """Out parameters by name; a value[x] parameter maps to {x-kind: value}."""
+    out = {}
+    for parameter in response.json().get("parameter", []):
+        value = {key[5:].lower(): item for key, item in parameter.items() if key.startswith("value")}
+        out[parameter["name"]] = value or parameter
+    return out
+
+
 def _outcome(response) -> tuple[int, str, str]:
     payload = response.json()
     return (
@@ -719,3 +728,49 @@ class TestSubsumptionAdvertisement:
         known = build_terminology_capabilities(subsumption_sources=frozenset({"SNOMEDCT_US"}))
         assert _subsumption_uris(known) == {SCT}
         assert "subsumption" not in known["codeSystem"][0] or known["codeSystem"][0]["uri"] == SCT
+
+
+# ---------------------------------------------------------------------------
+# Lateral combinations
+# ---------------------------------------------------------------------------
+
+LNC = "http://loinc.org"
+
+
+class TestForwardedHost:
+    """Only an authority is taken from X-Forwarded-Host."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "https://evil.example.org/x",
+            "user:pw@evil.example.org",
+            "evil.example.org:abc",
+            "evil .example.org",
+            "evil.example.org?x=1",
+        ],
+    )
+    def test_anything_else_is_ignored(self, fhir_client, value: str) -> None:
+        advertised = fhir_client.get(
+            "/fhir/metadata", headers={"x-forwarded-host": value}
+        ).json()["implementation"]["url"]
+        assert advertised == "http://testserver/fhir", value
+
+    @pytest.mark.parametrize(
+        "value,advertised",
+        [
+            ("APP.Example.ORG:8443", "http://app.example.org:8443/fhir"),
+            ("[::1]:9001", "http://[::1]:9001/fhir"),
+            ("app.example.org, proxy.internal", "http://app.example.org/fhir"),
+            ("app.example.org:", "http://app.example.org/fhir"),
+        ],
+    )
+    def test_an_authority_is_advertised(
+        self, fhir_client, value: str, advertised: str
+    ) -> None:
+        body = fhir_client.get(
+            "/fhir/metadata", headers={"x-forwarded-host": value}
+        ).json()
+        assert body["implementation"]["url"] == advertised, value
+
+
