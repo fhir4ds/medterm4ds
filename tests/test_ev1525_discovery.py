@@ -44,15 +44,15 @@ RELS = [
 _PREPARED_DB: Path | None = None
 
 
-def _build(db: Path, *, prepared: bool) -> None:
+def _build(db: Path, *, prepared: bool, rows=ROWS, rels=RELS) -> None:
     con = duckdb.connect(str(db))
     con.execute(
         "CREATE TABLE mrconso (CODE VARCHAR, TTY VARCHAR, STR VARCHAR, AUI VARCHAR, "
         "SUPPRESS VARCHAR, SAB VARCHAR, CUI VARCHAR)"
     )
-    con.executemany("INSERT INTO mrconso VALUES (?, ?, ?, ?, ?, ?, ?)", ROWS)
+    con.executemany("INSERT INTO mrconso VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
     con.execute("CREATE TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
-    con.executemany("INSERT INTO mrrel VALUES (?, ?, ?, ?)", RELS)
+    con.executemany("INSERT INTO mrrel VALUES (?, ?, ?, ?)", rels)
     if prepared:
         prepared_mod.prepare_mt4ds_schema(con, replace=True)
     con.close()
@@ -70,14 +70,18 @@ def _one_prepared_database(tmp_path_factory):
     _PREPARED_DB = None
 
 
-def _engine(tmp_path: Path, *, prepared: bool):
-    """Open a synthetic database: raw tables, or with the prepared schema."""
+def _engine(tmp_path: Path, *, prepared: bool, rows=ROWS, rels=RELS):
+    """Open a synthetic database: raw tables, or with the prepared schema.
+
+    ``rows``/``rels`` replace the module's default raw tables (a custom
+    prepared database is built in place instead of copying the shared one).
+    """
     db = tmp_path / "db.duckdb"
-    if prepared:
+    if prepared and (rows is ROWS and rels is RELS):
         assert _PREPARED_DB is not None
         shutil.copy(_PREPARED_DB, db)
     else:
-        _build(db, prepared=False)
+        _build(db, prepared=prepared, rows=rows, rels=rels)
     con = duckdb.connect(str(db))
     return con, LocalDuckDBEngine(con)
 
@@ -265,11 +269,46 @@ class TestDiscoverAndCrossReference:
 
 
 class TestWalkEdgesGate:
+    def test_a_source_declaring_a_hierarchy_is_still_checked_when_its_rows_go(
+        self, tmp_path, caplog
+    ):
+        """QC-402 stays in force: rows the builders put in walk_edges, later
+        gone, are a stale table and are reported as one."""
+        rows = [
+            *ROWS,
+            ("J0570", "HCPCS", "Counseling, methadone", "AJ0570", "N", "HCPCS", "C0025635"),
+            ("J0571", "HCPCS", "Second row", "AJ0571", "N", "HCPCS", "C0000009"),
+        ]
+        rels = [*RELS, ("AJ0571", "AJ0570", None, "PAR")]
+        con, engine = _engine(tmp_path, prepared=True, rows=rows, rels=rels)
+        try:
+            assert engine._walk_edges_cover_source("HCPCS") is True
+            con.execute("DELETE FROM mt4ds.walk_edges WHERE source = 'HCPCS'")
+            engine._walk_edges_source_cache.clear()
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                engine._walk_edges_cover_source("HCPCS")
+            assert "stale or partial" in caplog.text
+        finally:
+            con.close()
+
+    def test_a_release_without_hierarchy_rows_is_not_called_stale(self, tmp_path, caplog):
+        """HCPCS declares a hierarchy (PAR rows without a RELA) and UMLS 2026AA
+        carries none for it. Its empty walk_edges slice is what a current
+        build produces, yet the gate told every operator to rebuild."""
+        con, engine = _engine(tmp_path, prepared=True)
+        try:
+            with caplog.at_level(logging.WARNING):
+                covered = engine._walk_edges_cover_source("HCPCS")
+            assert covered is False
+            assert "stale or partial" not in caplog.text
+        finally:
+            con.close()
+
     def test_sources_without_a_hierarchy_do_not_get_the_stale_warning(self, tmp_path, caplog):
         """The per-source walk_edges gate warned 'prepared tables are stale or
-        partial; rebuild' for CVX and HCPCS. The builders give them no edges
-        by design (their strategies declare no hierarchy), so the warning
-        told every operator of a healthy database to rebuild it."""
+        partial; rebuild' for CVX. Its strategy declares no hierarchy, so the
+        warning told every operator of a healthy database to rebuild it."""
         con, engine = _engine(tmp_path, prepared=True)
         try:
             with caplog.at_level(logging.WARNING):

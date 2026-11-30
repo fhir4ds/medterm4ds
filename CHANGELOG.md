@@ -222,11 +222,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   code came back as the root of the result as if it existed; the root is
   now the usual missing-code shape (null fields) with no descendants.
   [31e385f]
-- **Sources without a hierarchy are no longer called stale.** The
+- **Sources without hierarchy rows are no longer called stale.** The
   prepared-table gate logged "stale or partial; rebuild" on every hierarchy
-  call for CVX and HCPCS, which carry no hierarchy edges by design. The
-  warning now fires only for a source whose hierarchy the tables should
-  hold. [6d4d22d]
+  call for CVX, whose strategy declares no hierarchy, and for HCPCS, which
+  declares one but has no hierarchy rows in UMLS 2026AA. Rebuilding cannot
+  add rows to either. The warning now fires only when the raw relationship
+  table holds hierarchy rows for the source that the prepared table lacks.
+  [6d4d22d]
 - **One over-long mention no longer fails the whole `extract` call.** A
   mention longer than the search query limit (a pasted URL or blob that
   the model typed as an entity) raised the search layer's query-length

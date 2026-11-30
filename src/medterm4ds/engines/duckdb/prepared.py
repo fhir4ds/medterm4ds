@@ -394,11 +394,11 @@ def _prepare_best_atoms(con, *, replace: bool) -> dict[str, object]:
 
 
 def hierarchy_edge_sources() -> frozenset[str]:
-    """Sources whose strategy contributes hierarchy edges.
+    """Sources whose strategy declares hierarchy edges.
 
-    The others (CVX, HCPCS, ...) have no hierarchy by design, so an empty
-    ``mt4ds.walk_edges`` slice for them is the built state of a current
-    schema, not a stale one.
+    The others (CVX, ...) have no hierarchy by design. A source in this set
+    can still have no edges in a given release (HCPCS in UMLS 2026AA), so an
+    empty ``mt4ds.walk_edges`` slice is read together with the raw table.
     """
     return frozenset(
         name

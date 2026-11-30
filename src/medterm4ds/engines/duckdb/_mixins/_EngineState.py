@@ -323,7 +323,7 @@ class _EngineState:
         if not covered:
             from medterm4ds.engines.duckdb.prepared import hierarchy_edge_sources
 
-            if source in hierarchy_edge_sources():
+            if source in hierarchy_edge_sources() and self._raw_hierarchy_rows_exist(source):
                 logger.warning(
                     "mt4ds.walk_edges has 0 rows for source %r — hierarchy ops for "
                     "this source fall back to the raw mrrel path (prepared tables "
@@ -332,16 +332,55 @@ class _EngineState:
                     source,
                 )
             else:
-                # No strategy gives this source hierarchy edges (CVX, HCPCS):
-                # the fallback is the designed path, not a stale schema.
+                # Either no strategy gives this source hierarchy edges (CVX),
+                # or the release carries no hierarchy rows for it (HCPCS in
+                # UMLS 2026AA): the fallback is the built state of a current
+                # schema, not a stale one.
                 logger.debug(
                     "mt4ds.walk_edges has no rows for source %r (its source "
-                    "strategy declares no hierarchy); hierarchy ops use the "
-                    "raw mrrel path.",
+                    "strategy declares no hierarchy, or the release has no "
+                    "hierarchy rows for it); hierarchy ops use the raw mrrel "
+                    "path.",
                     source,
                 )
         self._walk_edges_source_cache[source] = covered
         return covered
+
+    def _raw_hierarchy_rows_exist(self, source: str) -> bool:
+        """Does the raw relationship table hold hierarchy rows inside ``source``?
+
+        The walk_edges builders read the parent/child rows of mrrel (REL in
+        PAR/CHD/RB/RN) with both ends in the source. A source can declare a
+        hierarchy and still have no such rows in a release (HCPCS in UMLS
+        2026AA), so an empty ``mt4ds.walk_edges`` slice is stale only when
+        this answers yes. Runs once per source, and only for a source whose
+        slice is empty. When the raw table cannot be read the answer is yes:
+        the caller then keeps its warning instead of dropping it.
+        """
+        from medterm4ds.engines.duckdb.prepared import _raw_ref
+
+        if not self._table_exists("atoms"):
+            return True
+        try:
+            probe = self.con.execute(
+                f"SELECT 1 FROM {_raw_ref('mrrel', con=self.con)} r "
+                "JOIN mt4ds.atoms child ON child.aui = r.AUI1 "
+                "JOIN mt4ds.atoms parent ON parent.aui = r.AUI2 "
+                "WHERE r.REL IN ('PAR', 'CHD', 'RB', 'RN') "
+                "AND child.source = ? AND parent.source = ? "
+                "AND child.code != parent.code LIMIT 1",
+                [source, source],
+            ).fetchone()
+        except duckdb.Error:
+            logger.warning(
+                "mt4ds.walk_edges has 0 rows for source %r and the raw mrrel "
+                "table could not be checked for its hierarchy rows; treating "
+                "the prepared tables as stale.",
+                source,
+                exc_info=True,
+            )
+            return True
+        return probe is not None
 
     def _invalidate_table_exists_cache(self) -> None:
         """Clear the _table_exists cache. Call after any DDL that may have
