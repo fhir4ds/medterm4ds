@@ -5,9 +5,16 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from medterm4ds.core.models import CodeRef
+from medterm4ds.core.models import CodeInfo, CodeRef
 from medterm4ds.core.normalize import normalize_source, validate_source_sab
-from medterm4ds.services.discovery import MAX_DISCOVERY_LIMIT, sample_source_codes, search_names
+from medterm4ds.services.discovery import (
+    MAX_DISCOVERY_LIMIT,
+    _require_int,
+    _require_str,
+    get_source_stats,
+    sample_source_codes,
+    search_names,
+)
 from medterm4ds.services.hierarchy import get_code_relations
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
@@ -329,6 +336,8 @@ def discover(
     # message instead of the QC-322 SAB diagnostic every other
     # source-bearing tool emits. Reuse the canonical boundary guard.
     validate_source_sab(source)
+    depth = _require_int("depth", depth)
+    limit = _require_int("limit", limit)
     # EV08-QA-06 (LOW): depth previously clamped silently to [1, 5] while
     # the sibling limit parameter (next lines) rejects loudly — silent-
     # clamp vs loud-error asymmetry inside one tool's own parameter set.
@@ -360,6 +369,11 @@ def discover(
 
     ref = CodeRef(source, code)
     root = get_code_infos([ref], engine=engine)[0]
+    if root is None:
+        # An unknown code is an honest not-found in the canonical missing-code
+        # shape (QC-323): it used to be echoed as a root holding only the
+        # source and code, which reads like a resolved record.
+        root = CodeInfo(code=ref)
     # QC-216 (HIGH): limit was never passed to get_code_relations on the code
     # branch — limit=5 on SNOMED 404684003 (depth=3) returned all 49,696
     # descendants (~18MB) and depth=5 crashed with a temp-storage IOException.
@@ -385,7 +399,7 @@ def discover(
         "code": ref.code,
         "depth": depth,
         "include_ancestors": include_ancestors,
-        "root": root.to_dict() if root else {"source": ref.source, "code": ref.code},
+        "root": root.to_dict(),
         "descendants": [row.to_dict() for row in descendants],
         "ancestors": [row.to_dict() for row in ancestors],
     }
@@ -403,6 +417,17 @@ def cross_reference(
 ) -> dict[str, Any]:
     """Map one code to one or more target sources."""
     source = normalize_source(from_source)
+    validate_source_sab(source)
+    mode = _require_str("mode", mode)
+    if to_sources is not None and not tuple(to_sources):
+        # An explicitly-empty target list fell through to the defaults: the
+        # caller asked for no target and got the smart ones.
+        raise ValueError(
+            "to_sources must name at least one vocabulary when provided "
+            "(None selects the defaults)."
+        )
+    # An unknown source returned an empty success (the QC-221 shape).
+    get_source_stats(engine=engine, sources=[source])
     target_sources = tuple(to_sources or _SMART_CROSS_REFERENCE_TARGETS.get(source, ("SNOMEDCT_US", "MSH")))
     normalized_mode = mode.lower().strip()
     # QC-415 (MEDIUM): a typo'd mode previously fell through the membership

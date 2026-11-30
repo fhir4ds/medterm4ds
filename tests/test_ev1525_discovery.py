@@ -13,6 +13,8 @@ from pathlib import Path
 import duckdb
 import pytest
 
+from medterm4ds.core.models import CodeInfo, CodeRef
+from medterm4ds.domains import terminology as dom
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.engines.duckdb import prepared as prepared_mod
 from medterm4ds.services.discovery import get_source_stats, sample_source_codes, search_names
@@ -225,3 +227,39 @@ class TestArgumentTypes:
             assert len(sample_source_codes(engine, sources=["LNC"], per_source=1)) == 1
         finally:
             con.close()
+
+
+class TestDiscoverAndCrossReference:
+    @pytest.fixture
+    def engine(self, tmp_path):
+        con, engine = _engine(tmp_path, prepared=True)
+        yield engine
+        con.close()
+
+    def test_depth_must_be_an_integer(self, engine):
+        with pytest.raises(TypeError, match="depth must be an integer"):
+            dom.discover("ICD10CM", engine=engine, code="E11", depth=1.5)
+        assert dom.discover("ICD10CM", engine=engine, code="E11", depth=2)["depth"] == 2
+
+    def test_unknown_code_is_reported_as_the_missing_code_shape(self, engine):
+        """discover of a code that does not exist echoed it as `root` with
+        only source and code, which reads like a resolved record. The root is
+        now the canonical missing-code record (QC-323), with every other
+        field present and None."""
+        out = dom.discover("ICD10CM", engine=engine, code="ZZZ999")
+        assert out["root"] == CodeInfo(code=CodeRef("ICD10CM", "ZZZ999")).to_dict()
+        assert out["root"]["name"] is None
+        known = dom.discover("ICD10CM", engine=engine, code="E11")
+        assert known["root"]["name"] == "Type 2 diabetes mellitus"
+
+    def test_cross_reference_validates_its_arguments(self, engine):
+        with pytest.raises(ValueError, match="at least one"):
+            dom.cross_reference("44054006", "SNOMEDCT_US", engine=engine, to_sources=[])
+        with pytest.raises(ValueError, match="not found in this database: 'NOPE'"):
+            dom.cross_reference("44054006", "NOPE", engine=engine)
+        with pytest.raises(ValueError, match="looks like a URI/OID"):
+            dom.cross_reference("44054006", "http://snomed.info/sct", engine=engine)
+        with pytest.raises(TypeError, match="mode must be a string"):
+            dom.cross_reference("44054006", "SNOMEDCT_US", engine=engine, mode=None)
+        out = dom.cross_reference("44054006", "SNOMEDCT_US", engine=engine, to_sources=["ICD10CM"])
+        assert out["result_count"] == 2  # E11 and E11.9 share the concept
