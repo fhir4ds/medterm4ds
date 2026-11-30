@@ -80,7 +80,7 @@ class TerminologyPaths:
 
 
 def repo_id() -> str:
-    return os.getenv("MEDTERM4DS_TERMINOLOGY_REPO_ID", DEFAULT_TERMINOLOGY_REPO_ID)
+    return env_str("MEDTERM4DS_TERMINOLOGY_REPO_ID", DEFAULT_TERMINOLOGY_REPO_ID)
 
 
 def release() -> str:
@@ -107,7 +107,7 @@ def release_explicitly_pinned() -> bool:
 
 
 def render_policy_version() -> str:
-    return os.getenv(
+    return env_str(
         "MEDTERM4DS_RENDER_POLICY_VERSION", DEFAULT_RENDER_POLICY_VERSION
     )
 
@@ -116,11 +116,17 @@ def base_dir(
     cache_root: Path, rel: str | None = None
 ) -> Path:
     """Local directory holding release dirs for a cache root."""
-    # EV03-QA-02: whitespace-only override is unset (strip before check).
-    override = (os.getenv("MEDTERM4DS_TERMINOLOGY_DIR") or "").strip() or None
-    if override:
-        return Path(override)
+    override = dir_override()
+    if override is not None:
+        return override
     return Path(cache_root) / TERMINOLOGY_DIRNAME / (rel or release())
+
+
+def dir_override() -> Path | None:
+    """Operator pin of the release directory; unset or blank is no pin."""
+    # EV03-QA-02: whitespace-only override is unset (strip before check).
+    override = (os.getenv("MEDTERM4DS_TERMINOLOGY_DIR") or "").strip()
+    return Path(override) if override else None
 
 
 def family_dir(base: Path, family: str, rel: str) -> Path:
@@ -247,7 +253,7 @@ def resolve(
     if not is_present(base):
         return None
     manifest = _read_manifest(base)
-    if os.getenv("MEDTERM4DS_TERMINOLOGY_DIR") and manifest.get("release"):
+    if dir_override() is not None and manifest.get("release"):
         # The operator pinned the release DIRECTORY — its manifest is the
         # release identity. Demanding release() to agree made the binding
         # brittle across default-release bumps (ts110 binding contract,

@@ -61,7 +61,7 @@ class ApiSettings:
         return cls(
             db_path=Path(db_path),
             sources=sources_from_env(os.getenv("MEDTERM4DS_SOURCES")),
-            memory_profile=os.getenv("MEDTERM4DS_MEMORY_PROFILE", "fast"),  # type: ignore[arg-type]
+            memory_profile=env_str("MEDTERM4DS_MEMORY_PROFILE", "fast"),  # type: ignore[arg-type]
             # CR-044 (review-5 finding 6): env_str treats whitespace-only as
             # unset like the facade/CLI; the old ``or None`` idiom passed
             # " " through to validate_memory_limit and crashed at startup.
@@ -537,7 +537,7 @@ def main() -> int:
 
     import uvicorn
 
-    host = os.getenv("MEDTERM4DS_API_HOST", "127.0.0.1")
+    host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
     # QC-344 (EC-15 LOW): MEDTERM4DS_API_HOST may carry a scheme/port for
     # advertisement purposes (see fhir_api._deployment_base_url); uvicorn's
     # bind address must be a bare host. Strip both before binding.
@@ -547,7 +547,7 @@ def main() -> int:
         host = host.split("]", 1)[0] + "]"
     elif ":" in host:
         host = host.split(":", 1)[0]
-    port = int(os.getenv("MEDTERM4DS_API_PORT", "8000"))
+    port = int(env_str("MEDTERM4DS_API_PORT", "8000"))
     if host not in {"127.0.0.1", "::1", "localhost"}:
         logging.getLogger("medterm4ds.apps.api").warning(
             "Binding to %s -- this exposes the API to external networks. "

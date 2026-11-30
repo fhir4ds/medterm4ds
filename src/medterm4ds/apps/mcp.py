@@ -71,7 +71,7 @@ class McpSettings:
         return cls(
             db_path=Path(db_path),
             sources=sources_from_env(os.getenv("MEDTERM4DS_SOURCES")),
-            memory_profile=os.getenv("MEDTERM4DS_MEMORY_PROFILE", "fast"),  # type: ignore[arg-type]
+            memory_profile=env_str("MEDTERM4DS_MEMORY_PROFILE", "fast"),  # type: ignore[arg-type]
             # CR-044 (review-5 finding 6): env_str treats whitespace-only as
             # unset like the facade/CLI; the old ``or None`` idiom passed
             # " " through to validate_memory_limit and crashed at startup.
@@ -183,7 +183,7 @@ class McpRuntime:
                 else f"default ({DEFAULT_TERMINOLOGY_RELEASE})"
             ),
             "embedding_model_dir_pinned": bool(
-                os.getenv("MEDTERM4DS_EMBEDDING_MODEL_DIR")
+                env_str("MEDTERM4DS_EMBEDDING_MODEL_DIR")
             ),
         }
         # EV08-QA-04 (MEDIUM, run-2): the athena block (design §2 + HH1

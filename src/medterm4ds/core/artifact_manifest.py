@@ -38,11 +38,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from medterm4ds.core.env import env_str
 
 logger = logging.getLogger(__name__)
 
@@ -225,7 +226,7 @@ def serving_embedding_space() -> str:
     Read per-call (not at import) so tests and operators can rotate
     via MEDTERM4DS_EMBEDDING_SPACE without module reloads.
     """
-    return os.getenv(
+    return env_str(
         "MEDTERM4DS_EMBEDDING_SPACE",
         DEFAULT_SERVING_EMBEDDING_SPACE,
     )
@@ -244,7 +245,7 @@ def effective_embedding_space() -> str:
     last-resort lexicographic scan only when the EFFECTIVE space's
     unit is absent locally (k33), never to swallow a bad pin.
     """
-    explicit = os.getenv("MEDTERM4DS_EMBEDDING_SPACE")
+    explicit = env_str("MEDTERM4DS_EMBEDDING_SPACE")
     effective = (
         explicit if explicit is not None
         else DEFAULT_SERVING_EMBEDDING_SPACE

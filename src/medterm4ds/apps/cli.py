@@ -513,7 +513,7 @@ def _add_common_engine_args(parser: argparse.ArgumentParser, *, db_required: boo
     parser.add_argument(
         "--db",
         required=db_required,
-        default=None if db_required else os.getenv("MEDTERM4DS_DB"),
+        default=None if db_required else env_str("MEDTERM4DS_DB"),
         help=(
             "Path to the UMLS DuckDB database."
             if db_required

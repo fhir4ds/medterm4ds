@@ -29,7 +29,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from medterm4ds.core.env import env_int
+from medterm4ds.core.env import env_int, env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.core.normalize import expand_source_aliases, source_label
 from medterm4ds.services.extraction_cues import (
@@ -75,7 +75,7 @@ from medterm4ds.services.extraction_cues import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_NER_MODEL = os.getenv("MEDTERM4DS_NER_MODEL", "knowledgator/gliner-bi-small-v2.0")
+DEFAULT_NER_MODEL = env_str("MEDTERM4DS_NER_MODEL", "knowledgator/gliner-bi-small-v2.0")
 # Pinned revision (commit SHA) of DEFAULT_NER_MODEL so Hugging Face weight
 # drift can't silently change extraction recall — drift observed 2026-08-14.
 # Override (or disable with an empty value) via MEDTERM4DS_NER_MODEL_REVISION.
@@ -109,8 +109,8 @@ DEFAULT_NER_CALIBRATION_ID: str = ""
 # Canonical mode is the default — it searches canonical anchor names directly
 # via the FAISS concept index, with a 0.70 confidence floor that filters weak
 # matches. Hybrid/lexical modes still available for callers who want raw UMLS.
-DEFAULT_SEARCH_MODE = os.getenv("MEDTERM4DS_EXTRACTION_MODE", "canonical")
-DEFAULT_MIN_GRADE = os.getenv("MEDTERM4DS_EXTRACTION_MIN_GRADE", "certain")
+DEFAULT_SEARCH_MODE = env_str("MEDTERM4DS_EXTRACTION_MODE", "canonical")
+DEFAULT_MIN_GRADE = env_str("MEDTERM4DS_EXTRACTION_MIN_GRADE", "certain")
 
 
 def _env_min_grade_override() -> str | None:
@@ -120,7 +120,7 @@ def _env_min_grade_override() -> str | None:
     default-floor resolution below honors operator overrides without a
     module reload, and stays testable.
     """
-    return os.getenv("MEDTERM4DS_EXTRACTION_MIN_GRADE")
+    return env_str("MEDTERM4DS_EXTRACTION_MIN_GRADE")
 
 DEFAULT_SECTIONS = tuple(
     s.strip()
@@ -145,7 +145,7 @@ DEFAULT_LABELS = [
 
 # NER confidence threshold. Lower = more recall, more false positives.
 # 0.15 calibrated by the model team for the knowledgator model + 9-label set.
-DEFAULT_THRESHOLD = float(os.getenv("MEDTERM4DS_NER_THRESHOLD", "0.15"))
+DEFAULT_THRESHOLD = float(env_str("MEDTERM4DS_NER_THRESHOLD", "0.15"))
 
 # Bind the default calibration id now that the calibrated pair is defined.
 DEFAULT_NER_CALIBRATION_ID = _calibration_id(DEFAULT_LABELS, DEFAULT_THRESHOLD)

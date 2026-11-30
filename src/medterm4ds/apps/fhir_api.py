@@ -93,7 +93,7 @@ DEFAULT_PORT = 8001
 # crash zone while staying far above real clinical-note sizes. Root cause is
 # upstream (PyFastNER C code); this cap is the mitigation. Operators can still
 # override via MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS but should stay below 70K.
-MAX_EXTRACT_TEXT_CHARS = int(os.getenv("MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS", "50000"))
+MAX_EXTRACT_TEXT_CHARS = int(env_str("MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS", "50000"))
 # Cap on rendered length of user-supplied strings in error messages. Defends
 # against reflected XSS in EHR clients that render OperationOutcome.diagnostics
 # as HTML, and against log-injection via control chars.
@@ -615,7 +615,7 @@ class FhirApiSettings:
             raise RuntimeError("MEDTERM4DS_DB is required for the FHIR API.")
         return cls(
             db_path=Path(db_path),
-            memory_profile=os.getenv("MEDTERM4DS_MEMORY_PROFILE", "fast"),
+            memory_profile=env_str("MEDTERM4DS_MEMORY_PROFILE", "fast"),
             search_index_dir=env_pin("MEDTERM4DS_SEARCH_INDEX_DIR"),
             # QC-390: same env contract as the MCP server (apps/mcp.py
             # McpSettings.from_env) so operators tune both surfaces once.
@@ -1136,8 +1136,8 @@ def _log_startup_banner(
             len(pf_missing), tuple(pf_missing), pf_summary.get("dir"),
         )
 
-    _ready_host = os.getenv("MEDTERM4DS_API_HOST", "127.0.0.1")
-    _ready_port = int(os.getenv("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT)))
+    _ready_host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
+    _ready_port = int(env_str("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT)))
     logger.info("FHIR API ready on %s:%d", _ready_host, _ready_port)
     logger.info("  Tunable env vars (set before startup):")
     logger.info("    FHIR_VS_MAX_DEPTH=%s   (cap on $expand?fhir_vs=isa descendant depth)", os.getenv("FHIR_VS_MAX_DEPTH", "5"))
@@ -1906,13 +1906,13 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
            an HTTP reverse proxy). Operators wanting HTTPS MUST set the
            host env var with a scheme OR set MEDTERM4DS_API_SCHEME=https.
         """
-        host = os.getenv("MEDTERM4DS_API_HOST", "127.0.0.1")
+        host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
         # QC-336 (EC-15 LOW): an invalid MEDTERM4DS_FHIR_API_PORT ('' / 'abc')
         # raised an unhandled ValueError -> bare 500 text/plain. Validate on
         # both axes (parse + range 1-65535) and raise a ValueError with an
         # operator-actionable message; the metadata handler converts it into
         # a FHIR OperationOutcome per §3.1.0.1.9.
-        port_raw = os.getenv("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT))
+        port_raw = env_str("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT))
         try:
             port = int(port_raw)
         except ValueError:
@@ -1979,7 +1979,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             (host.startswith("[") and "]:" in host)
             or (not host.startswith("[") and ":" in host)
         )
-        scheme = os.getenv("MEDTERM4DS_API_SCHEME", "http")
+        scheme = env_str("MEDTERM4DS_API_SCHEME", "http")
         if already_ported:
             # Still a URL: prefix the (lowercased) scheme so implementation.url
             # is never scheme-less ('[::1]:9001' -> 'http://[::1]:9001').
@@ -2008,8 +2008,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # the DEFAULT_PORT endpoint. Explicit env configuration still wins
         # (GLOBAL_RULES.md "FHIR API Specifics").
         if (
-            os.getenv("MEDTERM4DS_API_HOST") is None
-            and os.getenv("MEDTERM4DS_FHIR_API_PORT") is None
+            env_str("MEDTERM4DS_API_HOST") is None
+            and env_str("MEDTERM4DS_FHIR_API_PORT") is None
         ):
             base_url = f"{request.url.scheme}://{request.url.netloc}"
         else:
@@ -6891,7 +6891,7 @@ def main() -> int:
     """Run the FHIR API server, bound to localhost."""
     import uvicorn
 
-    host = os.getenv("MEDTERM4DS_API_HOST", "127.0.0.1")
+    host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
     # QC-344 (EC-15 LOW): MEDTERM4DS_API_HOST is documented as optionally
     # scheme-carrying ('https://fhir.example.com') for the advertised base
     # URL, but uvicorn's bind address must be a bare host — feeding the
@@ -6905,7 +6905,7 @@ def main() -> int:
         host = host.split("]", 1)[0] + "]"
     elif ":" in host:
         host = host.split(":", 1)[0]
-    port = int(os.getenv("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT)))
+    port = int(env_str("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT)))
     if host not in {"127.0.0.1", "::1", "localhost"}:
         logger.warning(
             "Binding to %s — this exposes the FHIR API to external networks.", host

@@ -99,7 +99,7 @@ def _split_layout_summary() -> dict[str, Any]:
     summary["serving_space"] = effective_space
     summary["serving_space_source"] = (
         "pinned (MEDTERM4DS_EMBEDDING_SPACE)"
-        if os.getenv("MEDTERM4DS_EMBEDDING_SPACE") is not None
+        if env_str("MEDTERM4DS_EMBEDDING_SPACE") is not None
         else f"default ({DEFAULT_SERVING_EMBEDDING_SPACE})"
     )
     models_dir = _search._SPLIT_ROOT / _search.MODELS_DIRNAME
@@ -184,7 +184,7 @@ def _terminology_summary() -> dict[str, Any]:
         else f"default ({_term.DEFAULT_TERMINOLOGY_RELEASE})"
     )
     summary["embedding_model_dir_pinned"] = bool(
-        os.getenv("MEDTERM4DS_EMBEDDING_MODEL_DIR")
+        env_str("MEDTERM4DS_EMBEDDING_MODEL_DIR")
     )
     if summary["present"]:
         summary["manifest"] = read_manifest_summary(expected)

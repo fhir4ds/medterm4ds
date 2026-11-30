@@ -23,6 +23,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from medterm4ds.core.env import env_str
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_UMLS_RELEASE = os.getenv("UMLS_RELEASE") or "2026AA"
@@ -46,7 +48,7 @@ def resolve_cache_home() -> Path:
     Default: ``~/.medterm4ds/``.
     Override: ``MEDTERM4DS_HOME`` env var.
     """
-    home = os.getenv("MEDTERM4DS_HOME", str(Path.home() / ".medterm4ds"))
+    home = env_str("MEDTERM4DS_HOME", str(Path.home() / ".medterm4ds"))
     path = Path(home)
     path.mkdir(parents=True, exist_ok=True)
     return path

@@ -107,7 +107,7 @@ GRADE_PROBABLE_COSINE = 0.75
 # selects the resolution mode: 'auto' (default) prefers split artifacts
 # when present and falls back to the legacy revision-keyed layout;
 # 'legacy' forces the legacy layout (instant rollback kill-switch).
-_LAYOUT_ENV = os.getenv("MEDTERM4DS_LAYOUT", "auto").strip().lower()
+_LAYOUT_ENV = env_str("MEDTERM4DS_LAYOUT", "auto").strip().lower()
 # 'auto' (default): terminology release → split → legacy.
 # 'terminology' / 'split' / 'legacy' pin one layout (explicit operator
 # contracts never silently fall through).
@@ -3191,9 +3191,9 @@ def get_search_service() -> SearchService:
         _service = SearchService(
             search_index_dir=env_pin("MEDTERM4DS_SEARCH_INDEX_DIR"),
             embedding_model_dir=env_pin("MEDTERM4DS_EMBEDDING_MODEL_DIR"),
-            canonical_path=os.getenv("MEDTERM4DS_CANONICAL_PATH", DEFAULT_CANONICAL_VALUE_SETS_PATH),
-            canonical_concepts_index=os.getenv("MEDTERM4DS_CANONICAL_INDEX", DEFAULT_CANONICAL_CONCEPTS_INDEX),
-            canonical_concepts_meta=os.getenv("MEDTERM4DS_CANONICAL_META", DEFAULT_CANONICAL_CONCEPTS_META),
+            canonical_path=env_str("MEDTERM4DS_CANONICAL_PATH", DEFAULT_CANONICAL_VALUE_SETS_PATH),
+            canonical_concepts_index=env_str("MEDTERM4DS_CANONICAL_INDEX", DEFAULT_CANONICAL_CONCEPTS_INDEX),
+            canonical_concepts_meta=env_str("MEDTERM4DS_CANONICAL_META", DEFAULT_CANONICAL_CONCEPTS_META),
         )
     return _service
 
@@ -3219,9 +3219,9 @@ def configure_search_service(
         # index (consumed by the associations source-resolution accessor)
         # served the default path in a server that honors the pin
         # everywhere else (get_search_service parity).
-        canonical_path=os.getenv("MEDTERM4DS_CANONICAL_PATH", DEFAULT_CANONICAL_VALUE_SETS_PATH),
-        canonical_concepts_index=os.getenv("MEDTERM4DS_CANONICAL_INDEX", DEFAULT_CANONICAL_CONCEPTS_INDEX),
-        canonical_concepts_meta=os.getenv("MEDTERM4DS_CANONICAL_META", DEFAULT_CANONICAL_CONCEPTS_META),
+        canonical_path=env_str("MEDTERM4DS_CANONICAL_PATH", DEFAULT_CANONICAL_VALUE_SETS_PATH),
+        canonical_concepts_index=env_str("MEDTERM4DS_CANONICAL_INDEX", DEFAULT_CANONICAL_CONCEPTS_INDEX),
+        canonical_concepts_meta=env_str("MEDTERM4DS_CANONICAL_META", DEFAULT_CANONICAL_CONCEPTS_META),
     )
     return _service
 
