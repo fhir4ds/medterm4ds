@@ -318,6 +318,32 @@ class TestOptimizeUnknownCodes:
             con.close()
 
 
+    def test_a_database_with_only_walk_tables_is_not_an_error(self):
+        """The report reads an atom table. A database that carries only the
+        prepared walk edges (no mrconso, no mt4ds.atoms) made the report
+        raise DuckDB's catalog error; there is nothing to check against."""
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("CREATE SCHEMA mt4ds")
+            con.execute(
+                "CREATE TABLE mt4ds.walk_edges (source VARCHAR, from_code VARCHAR, from_aui VARCHAR, "
+                "from_cui VARCHAR, from_tty VARCHAR, to_code VARCHAR, to_aui VARCHAR, to_cui VARCHAR, "
+                "to_tty VARCHAR, relationship VARCHAR, direction VARCHAR, edge_source VARCHAR)"
+            )
+            con.execute(
+                "INSERT INTO mt4ds.walk_edges VALUES "
+                "('ICD10CM', 'E11.9', 'a1', 'c1', 'PT', 'E11', 'a0', 'c0', 'PT', 'isa', 'parent', 'x'), "
+                "('ICD10CM', 'E11.65', 'a2', 'c2', 'PT', 'E11', 'a0', 'c0', 'PT', 'isa', 'parent', 'x')"
+            )
+            engine = LocalDuckDBEngine(con)
+            result = optimize_codes(
+                [CodeRef("ICD10CM", "E11.9"), CodeRef("ICD10CM", "E11.65")], engine=engine
+            )
+            assert [rule.include.code for rule in result.rules] == ["E11"]
+        finally:
+            con.close()
+
+
 # -- staging directories and parked units --------------------------------
 
 

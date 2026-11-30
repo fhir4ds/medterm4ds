@@ -257,9 +257,24 @@ class _OptimizeOps:
         """
         if not codes:
             return []
-        from medterm4ds.engines.duckdb.resolution import _active_source_code_set
+        if self._table_exists("mrconso"):
+            from medterm4ds.engines.duckdb.resolution import _active_source_code_set
 
-        return sorted(codes - _active_source_code_set(self, source))
+            known = _active_source_code_set(self, source)
+        elif self._table_exists("atoms"):
+            known = {
+                str(row[0])
+                for row in self.con.execute(
+                    "SELECT DISTINCT code FROM mt4ds.atoms "
+                    "WHERE source = ? AND is_active AND code IS NOT NULL AND code != ''",
+                    [source],
+                ).fetchall()
+            }
+        else:
+            # A database that carries only the prepared walk tables has no
+            # atom table to check against; the report is skipped, not an error.
+            return []
+        return sorted(codes - known)
 
     def _relationship_exists(self, source: str, relationship: str) -> bool:
         """True when ``source`` carries this UMLS RELA/REL value in mrrel.
