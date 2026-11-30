@@ -126,6 +126,16 @@ def test_athena_download_keeps_an_explicit_token(monkeypatch, tmp_path):
     assert seen == ["hf_explicit"]
 
 
+def test_athena_download_treats_an_explicit_blank_token_as_no_token(monkeypatch, tmp_path):
+    """The explicit ``token`` argument follows the same rule as the env
+    variable: blank means "no token", never a malformed bearer header."""
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    seen = _capture_snapshot_token(monkeypatch)
+    with pytest.raises(_HubReached):
+        athena_snapshot.download(tmp_path, token="   ")
+    assert seen == [None]
+
+
 class _SpyApi:
     """Stands in for ``huggingface_hub.HfApi`` and records its token."""
 

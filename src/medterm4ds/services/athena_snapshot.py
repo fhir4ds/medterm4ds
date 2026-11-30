@@ -236,7 +236,10 @@ def download(
             repo_type="model",
             local_dir=str(tmp),
             allow_patterns=patterns,
-            token=token if token is not None else env_str("HF_TOKEN"),
+            # An explicitly passed token follows the same rule as the env
+            # variable: blank means "no token" (an empty bearer header is
+            # rejected by huggingface_hub 1.x).
+            token=token if token is not None and token.strip() else env_str("HF_TOKEN"),
         )
         validate_manifest(_read_manifest(tmp), tmp, rel)
         _check_files(tmp)
