@@ -484,13 +484,28 @@ class Terminology:
     ):
         """Search active terminology names.
 
-        If ``mode`` is specified ('lexical', 'semantic', or 'hybrid'), uses
-        the intelligent text-to-code search service (BM25 + SapBERT).
-        If ``mode`` is None (default), uses the legacy LIKE-based search.
+        If ``mode`` is specified ('lexical', 'semantic', 'hybrid', or
+        'canonical'), uses the intelligent text-to-code search service
+        (BM25 + SapBERT, or the canonical artifacts). If ``mode`` is None
+        (default), uses the legacy LIKE-based search.
+
+        ``tty_filters`` applies to that legacy search only: it matches atoms,
+        while the intelligent modes match codes, so passing it with a
+        ``mode`` raises ``ValueError`` instead of silently ignoring it.
+        ``sources`` is forwarded as given (a bare string is wrapped into a
+        one-element list); the search service rejects an explicitly empty
+        value rather than widening it to every vocabulary.
         """
         if mode:
             from medterm4ds.services.search import search as search_service
-            src_list = [sources] if isinstance(sources, str) else list(sources) if sources else None
+
+            if tty_filters:
+                raise ValueError(
+                    "tty_filters applies only to the default name search (mode=None); "
+                    "the lexical, semantic, hybrid and canonical modes match codes, "
+                    "not atoms."
+                )
+            src_list = [sources] if isinstance(sources, str) else sources
             # QC-400: pass the engine so result displays are canonicalized to
             # the engine preferred term — same convention FHIR $search emits.
             return search_service(query, mode=mode, sources=src_list, count=limit, engine=self.engine)
