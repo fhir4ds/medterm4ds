@@ -144,9 +144,12 @@ def stale_release_dir(base: Path) -> Path:
 
 def _leftover_pid(leftover: Path, base: Path) -> int | None:
     """pid encoded in ``<prefix><release>-<pid>``, or None when there is none."""
+    # isdecimal, not isdigit: "²".isdigit() is True but int() rejects it, and
+    # a leftover nobody wrote must not turn every later resolve() into a
+    # ValueError.
     for prefix in (STALE_PREFIX, TMP_PREFIX):
         head = f"{prefix}{base.name}-"
-        if leftover.name.startswith(head) and leftover.name[len(head):].isdigit():
+        if leftover.name.startswith(head) and leftover.name[len(head):].isdecimal():
             return int(leftover.name[len(head):])
     return None
 

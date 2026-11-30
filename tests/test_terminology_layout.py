@@ -314,6 +314,18 @@ class TestInterruptedRefreshRecovery:
             if p.name.startswith((".stale-", ".tmp-"))
         ]
 
+    def test_a_leftover_name_that_only_looks_numeric_does_not_break_resolve(self, tmp_path, monkeypatch):
+        """A leftover whose "pid" passes ``str.isdigit()`` but is not a
+        decimal digit must be ignored, not crash every later ``resolve()``."""
+        monkeypatch.delenv("MEDTERM4DS_TERMINOLOGY_DIR", raising=False)
+        root, built = self._release_at_default_root(tmp_path)
+        base = built["base"]
+        odd = base.parent / f".stale-{base.name}-\u00b2"
+        base.rename(odd)
+
+        assert term.resolve(root, space_id=built["space"]) is None
+        assert odd.is_dir()
+
     def test_download_reuses_it_instead_of_fetching(self, tmp_path, monkeypatch):
         monkeypatch.delenv("MEDTERM4DS_TERMINOLOGY_DIR", raising=False)
         root, built = self._release_at_default_root(tmp_path)
