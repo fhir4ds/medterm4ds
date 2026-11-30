@@ -317,6 +317,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unsupported (`/fhir/metadata/` said `metadata` was not supported). The
   echoed type is bounded to 64 characters and a supported type name, or
   `metadata`, gets the path where it is served. [a7f580b]
+- **Media-type parameters on `_format` are ignored.**
+  `_format=application/fhir+xml; fhirVersion=4.0` asked for XML and was
+  answered JSON: the value was compared whole, so a `fhirVersion` or
+  `charset` parameter made the requested format unrecognised. The same
+  string in `Accept` was honoured. Parameters are now ignored on `_format`
+  as they are on `Accept`. [6027c63]
 - **Advertised search parameters name their definitions.**
   `CapabilityStatement.rest.resource.searchParam` listed `url`, `version`,
   `name`, `title` and `status` without `definition`, which FHIR R4 requires
