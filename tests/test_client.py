@@ -548,6 +548,18 @@ def test_lookup_rejects_non_string_code_with_helpful_message():
         terms.lookup("SNOMEDCT_US", 44054006)
 
 
+def test_lookup_rejects_bytes_code_instead_of_iterating_per_byte():
+    """EV1501-2 (QC-01 SKEPTIC, LOW): a bytes code was accepted as "a
+    sequence of strings" and iterated per byte, so ``lookup("SNOMEDCT_US",
+    b"44054006")`` answered with eight not-found rows instead of an error."""
+    terms = mt.Terminology(StaticTerminologyEngine())
+
+    with pytest.raises(TypeError, match="code must be a string or a sequence of strings, got bytes"):
+        terms.lookup("SNOMEDCT_US", b"44054006")
+    with pytest.raises(TypeError, match="code must be a string or a sequence of strings, got bytearray"):
+        terms.lookup("SNOMEDCT_US", bytearray(b"44054006"))
+
+
 def test_parents_rejects_int_code_in_tuple():
     """Regression for QC-054 (EDGE_CASE LOW): int code silently coerced.
 

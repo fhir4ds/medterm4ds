@@ -942,11 +942,18 @@ def _code_refs_from_args(
         # iterables the facade accepted pre-QC-005. Guard on "iterable, not
         # a string" instead; the int/float case still fails the per-item
         # string check below.
-        if isinstance(code, Iterable) and not isinstance(code, str):
+        # EV1501-2:: bytes/bytearray are Iterables of
+        # ints, so they passed as "a sequence of codes" and were answered
+        # with one not-found row per byte.
+        if isinstance(code, Iterable) and not isinstance(code, (str, bytes, bytearray)):
             return [CodeRef(source=source_or_codes, code=value) for value in code], False
+        if isinstance(code, (bytes, bytearray)):
+            hint = "; decode bytes to str before passing them"
+        else:
+            hint = f'; pass code="{code}" instead'
         raise TypeError(
             f"code must be a string or a sequence of strings, got "
-            f"{type(code).__name__} ({code!r}); pass code=\"{code}\" instead"
+            f"{type(code).__name__} ({code!r}){hint}"
         )
 
     if isinstance(source_or_codes, str):
