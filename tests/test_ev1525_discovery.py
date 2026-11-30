@@ -7,6 +7,7 @@ database or cache.
 
 from __future__ import annotations
 
+import logging
 import shutil
 from pathlib import Path
 
@@ -263,3 +264,25 @@ class TestDiscoverAndCrossReference:
             dom.cross_reference("44054006", "SNOMEDCT_US", engine=engine, mode=None)
         out = dom.cross_reference("44054006", "SNOMEDCT_US", engine=engine, to_sources=["ICD10CM"])
         assert out["result_count"] == 2  # E11 and E11.9 share the concept
+
+
+class TestWalkEdgesGate:
+    def test_sources_without_a_hierarchy_do_not_get_the_stale_warning(self, tmp_path, caplog):
+        """The per-source walk_edges gate warned 'prepared tables are stale or
+        partial; rebuild' for CVX and HCPCS. The builders give them no edges
+        by design (their strategies declare no hierarchy), so the warning
+        told every operator of a healthy database to rebuild it."""
+        con, engine = _engine(tmp_path, prepared=True)
+        try:
+            with caplog.at_level(logging.WARNING):
+                covered = engine._walk_edges_cover_source("CVX")
+            assert covered is False
+            assert "stale or partial" not in caplog.text
+            # A source the builders DO cover, with its rows gone, is stale.
+            con.execute("DELETE FROM mt4ds.walk_edges WHERE source = 'ICD10CM'")
+            engine._walk_edges_source_cache.clear()
+            with caplog.at_level(logging.WARNING):
+                engine._walk_edges_cover_source("ICD10CM")
+            assert "stale or partial" in caplog.text
+        finally:
+            con.close()

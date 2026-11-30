@@ -321,13 +321,25 @@ class _EngineState:
         ).fetchone()
         covered = probe is not None
         if not covered:
-            logger.warning(
-                "mt4ds.walk_edges has 0 rows for source %r — hierarchy ops for "
-                "this source fall back to the raw mrrel path (prepared tables "
-                "are stale or partial; rebuild with `medterm4ds data "
-                "prepare-derived --db <db>`).",
-                source,
-            )
+            from medterm4ds.engines.duckdb.prepared import hierarchy_edge_sources
+
+            if source in hierarchy_edge_sources():
+                logger.warning(
+                    "mt4ds.walk_edges has 0 rows for source %r — hierarchy ops for "
+                    "this source fall back to the raw mrrel path (prepared tables "
+                    "are stale or partial; rebuild with `medterm4ds data "
+                    "prepare-derived --db <db>`).",
+                    source,
+                )
+            else:
+                # No strategy gives this source hierarchy edges (CVX, HCPCS):
+                # the fallback is the designed path, not a stale schema.
+                logger.debug(
+                    "mt4ds.walk_edges has no rows for source %r (its source "
+                    "strategy declares no hierarchy); hierarchy ops use the "
+                    "raw mrrel path.",
+                    source,
+                )
         self._walk_edges_source_cache[source] = covered
         return covered
 

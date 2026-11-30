@@ -393,6 +393,20 @@ def _prepare_best_atoms(con, *, replace: bool) -> dict[str, object]:
     return {table: {"status": "created", "rows": rows}}
 
 
+def hierarchy_edge_sources() -> frozenset[str]:
+    """Sources whose strategy contributes hierarchy edges.
+
+    The others (CVX, HCPCS, ...) have no hierarchy by design, so an empty
+    ``mt4ds.walk_edges`` slice for them is the built state of a current
+    schema, not a stale one.
+    """
+    return frozenset(
+        name
+        for name, strategy in SOURCE_STRATEGIES.items()
+        if strategy.hierarchy_edge_sql() is not None
+    )
+
+
 def _prepare_hierarchy_edges(con, *, replace: bool) -> dict[str, object]:
     """Build mt4ds.hierarchy_edges -- normalized child-to-parent edges from mrrel."""
     table = "hierarchy_edges"
