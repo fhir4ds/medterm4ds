@@ -50,8 +50,10 @@ SOURCE_MAP = {
     "LNC": "LNC",
     "ICD10CM": "ICD10CM",
     "ICD10-CM": "ICD10CM",
+    "ICD-10-CM": "ICD10CM",  # official spelling of the code system name (EV1503-1)
     "ICD10PCS": "ICD10PCS",
     "ICD10-PCS": "ICD10PCS",
+    "ICD-10-PCS": "ICD10PCS",
     "SNOMED": "SNOMEDCT_US",
     "SNOMEDCT": "SNOMEDCT_US",
     "SNOMEDCT_US": "SNOMEDCT_US",

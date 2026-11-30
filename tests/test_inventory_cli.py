@@ -1419,3 +1419,15 @@ def test_cli_search_runtimeerror_surfaces_as_error_not_traceback(monkeypatch):
         main(["search", "HLD", "--mode", "canonical"])
     assert str(exc_info.value.code).startswith("Error: ")
     assert "manifest missing (synthetic)" in str(exc_info.value.code)
+
+
+def test_normalize_sources_accepts_hyphenated_official_spellings_ev1503():
+    """EV1503-1 (QC-01 EXPLORER, LOW): SOURCE_MAP knew ``ICD10-CM`` and
+    ``ICD10-PCS`` but not the hyphenated official spellings, so the label a
+    user reads off the code system (``ICD-10-CM``) was a silent not-found on
+    the Python surface while the FHIR surface accepted the canonical URI."""
+    from medterm4ds.core.normalize import normalize_source
+
+    assert normalize_source("ICD-10-CM") == "ICD10CM"
+    assert normalize_source("icd-10-pcs") == "ICD10PCS"
+    assert normalize_sources("ICD-10-CM, ICD10-PCS, snomed") == ("ICD10CM", "ICD10PCS", "SNOMEDCT_US")
