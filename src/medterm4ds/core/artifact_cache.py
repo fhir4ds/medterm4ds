@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from medterm4ds.core.env import env_str
+from medterm4ds.core.staging import sweep_staging
 
 ARTIFACT_FAMILIES = ("canonical", "semantic", "lexical")
 
@@ -403,6 +404,8 @@ def cache_refresh(
     # remain untouched.
     staging = cache_root.parent / f".refresh-{cache_root.name}-{os.getpid()}"
     cache_root.mkdir(parents=True, exist_ok=True)  # rename(2) needs the dst parent
+    # A killed refresh cannot clean its staging dir up: sweep the dead ones.
+    sweep_staging(cache_root.parent, f".refresh-{cache_root.name}-")
     staging.mkdir(parents=True, exist_ok=True)
     try:
         snapshot_download(

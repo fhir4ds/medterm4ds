@@ -421,29 +421,38 @@ def _hf_download_atomic(
             f"Or manually download from https://huggingface.co/{_HF_REPO_ID}"
         ) from None
     from medterm4ds.core.artifact_manifest import atomic_rename_dir
+    from medterm4ds.core.staging import sweep_staging
 
     os_pid = os.getpid()
     tmp_root = target_root.parent / f".tmp-{family}-{os_pid}"
+    # A killed download cannot clean its staging dir up: sweep the dead ones.
+    sweep_staging(target_root.parent, f".tmp-{family}-")
     if tmp_root.exists():
         shutil.rmtree(tmp_root)
     tmp_root.mkdir(parents=True, exist_ok=True)
-    logger.info(
-        "Downloading artifacts from Hugging Face (%s, revision=%s) → %s/%s ...",
-        _HF_REPO_ID, revision, target_root, family,
-    )
-    snapshot_download(
-        repo_id=_HF_REPO_ID,
-        revision=revision,
-        repo_type="model",
-        local_dir=str(tmp_root),
-        allow_patterns=allow_patterns,
-        token=env_str("HF_TOKEN"),
-    )
-    if unit_subpath is None:
-        atomic_rename_dir(tmp_root / family, target_root / family)
-    else:
-        atomic_rename_dir(tmp_root / family / unit_subpath,
-                          target_root / family / unit_subpath)
+    try:
+        logger.info(
+            "Downloading artifacts from Hugging Face (%s, revision=%s) → %s/%s ...",
+            _HF_REPO_ID, revision, target_root, family,
+        )
+        snapshot_download(
+            repo_id=_HF_REPO_ID,
+            revision=revision,
+            repo_type="model",
+            local_dir=str(tmp_root),
+            allow_patterns=allow_patterns,
+            token=env_str("HF_TOKEN"),
+        )
+        if unit_subpath is None:
+            atomic_rename_dir(tmp_root / family, target_root / family)
+        else:
+            atomic_rename_dir(tmp_root / family / unit_subpath,
+                              target_root / family / unit_subpath)
+    except BaseException:
+        # A failed or interrupted fetch must not leave its partial download
+        # behind (the other downloaders clean up the same way).
+        shutil.rmtree(tmp_root, ignore_errors=True)
+        raise
     shutil.rmtree(tmp_root, ignore_errors=True)
 
 

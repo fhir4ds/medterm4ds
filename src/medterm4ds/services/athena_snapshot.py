@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from medterm4ds.core.env import env_str
+from medterm4ds.core.staging import recover_parked_dir, sweep_staging
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +159,9 @@ def resolve(cache_root: Path, *, rel: str | None = None) -> tuple[Path, dict]:
     rel = rel or release()
     base = base_dir(cache_root, rel)
     if not is_present(base):
+        # A refresh killed at the swap parks the snapshot in .stale-*.
+        recover_parked_dir(base)
+    if not is_present(base):
         raise AthenaSnapshotAbsentError(
             f"athena snapshot release {rel} is not present at {base}"
         )
@@ -221,6 +225,10 @@ def download(
         "concept/**",
         "*.parquet",
     ]
+    # A refresh killed at the swap parks the previous snapshot in .stale-*:
+    # put it back (or drop it once superseded), then sweep dead staging dirs.
+    recover_parked_dir(base)
+    sweep_staging(base.parent, f".tmp-{base.name}-")
     tmp = base.parent / f".tmp-{base.name}-{os.getpid()}"
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -250,7 +258,9 @@ def download(
             base.rename(stale)
         try:
             tmp.rename(base)
-        except Exception:
+        except BaseException:
+            # BaseException, not Exception: a Ctrl-C between the two renames
+            # must put the snapshot back too.
             if stale is not None:
                 stale.rename(base)
             raise

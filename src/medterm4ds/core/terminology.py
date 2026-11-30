@@ -29,6 +29,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from medterm4ds.core import staging
 from medterm4ds.core.env import env_str
 
 logger = logging.getLogger(__name__)
@@ -133,8 +134,8 @@ def is_present(base: Path) -> bool:
 # Leftovers of ``data cache-refresh --terminology`` (artifact_cache): the
 # refresh parks the active release in .stale-<release>-<pid> while it
 # re-downloads, and download() stages into .tmp-<release>-<pid>.
-STALE_PREFIX = ".stale-"
-TMP_PREFIX = ".tmp-"
+STALE_PREFIX = staging.STALE_PREFIX
+TMP_PREFIX = staging.TMP_PREFIX
 
 
 def stale_release_dir(base: Path) -> Path:
@@ -142,55 +143,14 @@ def stale_release_dir(base: Path) -> Path:
     return base.parent / f"{STALE_PREFIX}{base.name}-{os.getpid()}"
 
 
-def _leftover_pid(leftover: Path, base: Path) -> int | None:
-    """pid encoded in ``<prefix><release>-<pid>``, or None when there is none."""
-    # isdecimal, not isdigit: "²".isdigit() is True but int() rejects it, and
-    # a leftover nobody wrote must not turn every later resolve() into a
-    # ValueError.
-    for prefix in (STALE_PREFIX, TMP_PREFIX):
-        head = f"{prefix}{base.name}-"
-        if leftover.name.startswith(head) and leftover.name[len(head):].isdecimal():
-            return int(leftover.name[len(head):])
-    return None
-
-
-def _pid_is_running(pid: int) -> bool:
-    """False only when the kernel says no such process exists.
-
-    ``os.kill(pid, 0)`` is POSIX-only (on Windows it terminates the
-    process), so there the answer stays True and a leftover is left alone.
-    """
-    if os.name != "posix":
-        return True
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def recover_interrupted_refresh(base: Path) -> bool:
     """Put back a release that a dead cache-refresh left in ``.stale-*``.
 
     Returns True when a release was put back. A leftover whose refresh is
-    still running is not a leftover and is left alone.
+    still running is not a leftover and is left alone; once a release is
+    present, dead leftovers are superseded copies and are removed.
     """
-    if is_present(base):
-        return False
-    for leftover in sorted(base.parent.glob(f"{STALE_PREFIX}{base.name}-*")):
-        pid = _leftover_pid(leftover, base)
-        if pid is None or _pid_is_running(pid) or not is_present(leftover):
-            continue
-        try:
-            leftover.rename(base)
-        except OSError:
-            # Another reader put it back first: nothing left to do.
-            continue
-        shutil.rmtree(base.parent / f"{TMP_PREFIX}{base.name}-{pid}", ignore_errors=True)
-        return True
-    return False
+    return staging.recover_parked_dir(base)
 
 
 def _read_manifest(base: Path) -> dict:
@@ -373,6 +333,8 @@ def download(
         else:
             patterns.append(f"{fam}/{rel}/*")
 
+    # A killed download cannot clean its staging dir up: sweep the dead ones.
+    staging.sweep_staging(base.parent, f"{TMP_PREFIX}{base.name}-")
     tmp = base.parent / f"{TMP_PREFIX}{base.name}-{os.getpid()}"
     if tmp.exists():
         shutil.rmtree(tmp)

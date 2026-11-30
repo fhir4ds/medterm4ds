@@ -7,15 +7,23 @@ touches the operator's cache or database.
 from __future__ import annotations
 
 import logging
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import duckdb
+import huggingface_hub
 import pytest
 
+import medterm4ds.core.terminology as term
 from medterm4ds.core.config import local_duckdb_config
 from medterm4ds.core.models import CodeRef
+from medterm4ds.core.staging import dead_pid_dirs, sweep_staging
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.engines.duckdb import prepared as prepared_mod
+from medterm4ds.services import search as search_mod
 
 ROWS = [
     ("73211009", "PT", "Diabetes mellitus", "A73211009", "N", "SNOMEDCT_US", "C0011849"),
@@ -58,6 +66,12 @@ def _temp_tables(con) -> list[str]:
         "AND schema_name = 'main'"
     ).fetchall()
     return sorted(row[0] for row in rows)
+
+
+def _dead_pid() -> int:
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
 
 
 # -- prepare_mt4ds_schema: the version stamp is a completion marker --------
@@ -240,3 +254,111 @@ class TestMemoryLimitValidator:
         from medterm4ds.core.config import validate_memory_limit
 
         assert validate_memory_limit(value) == value
+
+
+# -- staging directories and parked units --------------------------------
+
+
+class TestStaging:
+    def test_dead_pid_dirs_match_by_prefix_and_decimal_pid_only(self, tmp_path):
+        live = os.getpid()
+        dead = _dead_pid()
+        for name in (f".tmp-x-{dead}", f".tmp-x-{live}", ".tmp-x-abc", ".tmp-x-0",
+                     f".tmp-x-{dead}a", ".tmp-y-1", f".tmp-x-{dead}.bak"):
+            (tmp_path / name).mkdir()
+        (tmp_path / f".tmp-x-{dead + 1}").write_text("a file, not a directory")
+        assert sorted(p.name for p in dead_pid_dirs(tmp_path, ".tmp-x-")) == [f".tmp-x-{dead}"]
+        swept = sweep_staging(tmp_path, ".tmp-x-")
+        assert [p.name for p in swept] == [f".tmp-x-{dead}"]
+        assert not (tmp_path / f".tmp-x-{dead}").exists()
+        assert (tmp_path / f".tmp-x-{live}").exists()
+
+    def test_dead_pid_dirs_do_not_glob_the_unit_name(self, tmp_path):
+        dead = _dead_pid()
+        (tmp_path / "unit[1]").mkdir()
+        (tmp_path / f".tmp-unit[1]-{dead}").mkdir()
+        assert [p.name for p in dead_pid_dirs(tmp_path, ".tmp-unit[1]-")] == [
+            f".tmp-unit[1]-{dead}"
+        ]
+
+    def _parked(self, parent: Path, release: str, pid: int, *, complete: bool = True) -> Path:
+        path = parent / f".stale-{release}-{pid}"
+        path.mkdir(parents=True)
+        if complete:
+            (path / "manifest.json").write_text("{}")
+        return path
+
+    def test_recovery_does_not_glob_the_release_name(self, tmp_path):
+        dead = _dead_pid()
+        self._parked(tmp_path, "rel[1]", dead)
+        assert term.recover_interrupted_refresh(tmp_path / "rel[1]") is True
+        assert (tmp_path / "rel[1]" / "manifest.json").is_file()
+
+    def test_superseded_leftovers_are_removed_once_a_release_is_present(self, tmp_path):
+        dead = _dead_pid()
+        base = tmp_path / "2026.11.14.2"
+        base.mkdir()
+        (base / "manifest.json").write_text("{}")
+        self._parked(tmp_path, base.name, dead)
+        live = self._parked(tmp_path, base.name, os.getpid())
+        incomplete = self._parked(tmp_path, base.name, _dead_pid(), complete=False)
+        assert term.recover_interrupted_refresh(base) is False
+        assert base.exists() and live.exists()
+        assert not (tmp_path / f".stale-{base.name}-{dead}").exists()
+        assert not incomplete.exists()
+
+    def test_recovery_puts_back_the_newest_complete_leftover(self, tmp_path):
+        release = "2026.11.14.2"
+        base = tmp_path / release
+        older = self._parked(tmp_path, release, 900_001)      # lower pid, older unit
+        newest = self._parked(tmp_path, release, 900_009)
+        now = time.time()
+        os.utime(older, (now - 5000, now - 5000))
+        os.utime(newest, (now - 50, now - 50))
+        (tmp_path / f".tmp-{release}-900009").mkdir()
+        assert term.recover_interrupted_refresh(base) is True
+        # The unit that came back is the newer one and the rest is gone.
+        assert abs(base.stat().st_mtime - (now - 50)) < 1
+        assert not older.exists()
+        assert sorted(p.name for p in tmp_path.iterdir()) == [release]
+
+    def test_a_running_refresh_is_left_alone(self, tmp_path):
+        release = "2026.11.14.2"
+        base = tmp_path / release
+        live = self._parked(tmp_path, release, os.getpid())
+        assert term.recover_interrupted_refresh(base) is False
+        assert live.exists() and not base.exists()
+
+    def test_split_download_failure_removes_its_staging_dir(self, tmp_path, monkeypatch):
+        def failing_download(**kwargs):
+            assert Path(kwargs["local_dir"]).is_dir()  # the staging dir exists by now
+            raise RuntimeError("network down")
+
+        monkeypatch.setattr(huggingface_hub, "snapshot_download", failing_download)
+        split_root = tmp_path / "split"
+        split_root.mkdir()
+        dead = _dead_pid()
+        stale_staging = tmp_path / f".tmp-models-{dead}"
+        stale_staging.mkdir()
+        with pytest.raises(RuntimeError, match="network down"):
+            search_mod._hf_download_atomic(
+                ["models/esp_x/*"], target_root=split_root, family="models",
+                revision="main", unit_subpath="esp_x",
+            )
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["split"]
+
+    def test_terminology_download_sweeps_dead_pid_staging_dirs(self, tmp_path, monkeypatch):
+        def failing_download(**kwargs):
+            raise RuntimeError("network down")
+
+        monkeypatch.setattr(huggingface_hub, "snapshot_download", failing_download)
+        monkeypatch.delenv("MEDTERM4DS_TERMINOLOGY_DIR", raising=False)
+        monkeypatch.setenv("MEDTERM4DS_TERMINOLOGY_RELEASE", "2099.01.01.9")
+        root = tmp_path / "cache"
+        parent = root / "terminology" / "2099.01.01.9"
+        parent.parent.mkdir(parents=True)
+        dead = _dead_pid()
+        (parent.parent / f".tmp-2099.01.01.9-{dead}").mkdir()
+        with pytest.raises(RuntimeError, match="network down"):
+            term.download(root)
+        assert sorted(p.name for p in parent.parent.iterdir()) == []
