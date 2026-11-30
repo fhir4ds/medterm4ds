@@ -67,6 +67,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.26.4 and thinc 8.2.5. Extraction tests (313) pass on Python 3.10 with
   transformers 5.15.0 / torch 2.7.1 / faiss-cpu 1.14.3 / gliner 0.2.30.
   uv.lock changes only NumPy below 3.12 (1.26.4); 3.12 and up keep 2.4.6.
+- **A failed `data prepare-derived` is no longer reported as current.** The
+  command recorded the prepared-schema version in the manifest before it
+  built the tables, and `--replace` drops the previous schema first. A
+  builder that failed, or a run that was killed, left a half-built schema
+  whose manifest said it was up to date, so the runtime enabled the
+  prepared paths on it. The version is now written only after every table
+  was built. Until then the manifest carries a `building:` marker, which
+  the runtime reads as stale: prepared paths stay off and one warning says
+  to rebuild. [28a4977]
+- **A blank `MEDTERM4DS_SOURCES` no longer starts a server with no
+  sources.** `MEDTERM4DS_SOURCES=""` (a CI pipeline that injects an unset
+  variable as an empty string) or `","` gave the MCP, API and FHIR servers
+  an empty source list: the cache was built with nothing in it and every
+  lookup answered not-found, with no error. A blank value now means the
+  default inventory. [84cb35b]
+- **A failed `prepare_cache` no longer leaves a half-built cache.** When a
+  statement failed midway (for example out of memory while building the
+  relationship table), the new code table and an empty relationship table
+  stayed in place: lookups kept answering, every hierarchy answer was
+  silently empty, and a retry failed with "mrconso already exists" instead
+  of the real cause. The temporary tables are now removed on any exit and
+  the cause is raised again. `prepare_cache` also normalizes source names
+  (`snomed` is `SNOMEDCT_US`), refuses an empty list, warns about a
+  requested source that has no codes in the database, and defaults to the
+  same inventory as the servers, so ATC is served through it. [15ec179,
+  680a401]
+- **A blank `MEDTERM4DS_*` pin means unset.** An exported-but-empty
+  variable was read as an empty value by the pins that did not go through
+  the shared helpers. `MEDTERM4DS_HF_REVISION=""` made the cache directory
+  the cache root, so an artifact cache from before revisions had
+  directories was used as if it were a revision, without the warning that
+  exists for it, and the terminology release was never fetched.
+  `MEDTERM4DS_HOME=""` moved the database cache to the working directory,
+  `MEDTERM4DS_LAYOUT=""` turned the terminology layout off, a blank memory
+  profile failed the servers at startup, and a blank
+  `MEDTERM4DS_FHIR_API_PORT`, `MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS` or
+  `MEDTERM4DS_NER_THRESHOLD` crashed the import. All of these now read as
+  unset. `MEDTERM4DS_NER_MODEL_REVISION` keeps its meaning: empty disables
+  the pin. [7586cd0]
+- **Staging directories left by killed downloads are removed.** Every
+  download stages into a directory named with its process id. A killed
+  process cannot remove its own, and nothing else did, so each one stayed
+  on disk (a partial model download is gigabytes). The split-layout
+  download also left its staging directory behind on an ordinary failure.
+  Each download now removes the staging directories of processes that no
+  longer exist before creating its own, and cleans up its own on failure.
+  The associations and athena snapshots get the recovery the terminology
+  release already had: a release parked by a refresh that was killed is
+  put back by the next reader. A parked terminology release that is
+  superseded is removed instead of staying behind as an orphan, and a unit
+  name containing glob characters is now found. [56f7902]
+- **`optimize` checks its `relationship` argument.** Any string was
+  accepted and echoed in the result. Only `isa` selects a hierarchy, so
+  `is-a` (the FHIR spelling) and any typo returned every input code as its
+  own rule with reduction 0.0, which looks like an input without a
+  hierarchy. `is-a` is now accepted for `isa`; any other value must exist
+  as a relationship of the source in the database, otherwise it is a
+  `ValueError` that names the value. The CLI help and the MCP and REST
+  descriptions say so. [2e9d4a5, 8a45dda, bf424b0]
+- **`optimize` reports input codes that are not in the source.** Such a
+  code (a typo, or a code with a space around it) is kept as its own
+  include rule, because an optimizer must not drop a code; it now also
+  logs one warning that names the codes. The result is unchanged.
+  [b1cc31d]
+- **Engine settings.** `memory_limit` without a unit (`512`) was accepted
+  and failed when the connection opened, with a DuckDB parser error; it is
+  now a `ValueError` at the boundary. A `temp_directory` that contains an
+  apostrophe opened the connection instead of failing on the malformed
+  statement. [9bb9b20, bcaa9cc]
 
 ### Notes
 
