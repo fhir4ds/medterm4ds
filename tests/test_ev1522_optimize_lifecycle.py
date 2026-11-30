@@ -290,6 +290,34 @@ class TestOptimizeRelationship:
             optimize_codes([("ICD10CM", "E11.9")], engine=engine, relationship="bogus")
 
 
+class TestOptimizeUnknownCodes:
+    def test_unknown_codes_are_kept_and_reported(self, tmp_path, caplog):
+        """An input code that is not in the source stays in the result as its
+        own rule (the value set must not shrink), but nothing said so: a typo
+        or a code with a space around it entered the value set silently."""
+        con, engine = _engine(_mkdb(tmp_path / "db.duckdb"))
+        try:
+            codes = ["E11.9", "ZZZ999", " E11.9 "]
+            with caplog.at_level(logging.WARNING):
+                result = optimize_codes([("ICD10CM", c) for c in codes], engine=engine)
+            assert sorted(rule.include.code for rule in result.rules) == sorted(codes)
+            messages = [rec.message for rec in caplog.records if "are not in source" in rec.message]
+            assert len(messages) == 1
+            assert "2 input code(s)" in messages[0]
+            assert "'ZZZ999'" in messages[0] and "' E11.9 '" in messages[0]
+        finally:
+            con.close()
+
+    def test_known_codes_raise_no_warning(self, tmp_path, caplog):
+        con, engine = _engine(_mkdb(tmp_path / "db.duckdb"))
+        try:
+            with caplog.at_level(logging.WARNING):
+                optimize_codes([("ICD10CM", "E11.9"), ("ICD10CM", "E11.65")], engine=engine)
+            assert [rec.message for rec in caplog.records if "are not in source" in rec.message] == []
+        finally:
+            con.close()
+
+
 # -- staging directories and parked units --------------------------------
 
 

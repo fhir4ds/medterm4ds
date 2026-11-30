@@ -76,6 +76,15 @@ class _OptimizeOps:
                 f"{source!r} in this database; use 'isa' (the FHIR spelling "
                 "'is-a' is accepted)"
             )
+        unknown = self._optimize_unknown_codes(source, {ref.code for ref in refs})
+        if unknown:
+            logger.warning(
+                "optimize: %d input code(s) are not in source %s in this database "
+                "and are emitted as their own include rules: %s%s",
+                len(unknown), source,
+                ", ".join(repr(code) for code in unknown[:10]),
+                " …" if len(unknown) > 10 else "",
+            )
 
         leaves = self._normalize_optimize_input(refs, rel)
         remaining = set(leaves)
@@ -238,6 +247,19 @@ class _OptimizeOps:
         return True
 
 
+
+    def _optimize_unknown_codes(self, source: str, codes: set[str]) -> list[str]:
+        """Input codes that have no active atom in ``source`` here.
+
+        They are kept as their own include rules (an optimizer must not drop
+        a code), so without this report a typo or a padded code enters the
+        value set with no signal.
+        """
+        if not codes:
+            return []
+        from medterm4ds.engines.duckdb.resolution import _active_source_code_set
+
+        return sorted(codes - _active_source_code_set(self, source))
 
     def _relationship_exists(self, source: str, relationship: str) -> bool:
         """True when ``source`` carries this UMLS RELA/REL value in mrrel.
