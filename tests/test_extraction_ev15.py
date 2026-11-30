@@ -1,0 +1,151 @@
+"""EV1519 / EV1521 regression pins for the extraction resolve boundary.
+
+v0.0.15 QC-07 (extract): an over-long NER mention failed its whole
+document with the search layer's query-length error, an explicit
+``result_types`` made only of categories the lexical/semantic/hybrid
+indexes cannot serve was silently dropped, non-string ``result_types``
+entries and empty or blank ``ner_labels`` reached the model as internal
+errors (``AttributeError`` / ``IndexError``) or as unconstrained labels.
+
+No model is loaded here: the NLP pipeline and the search service are
+replaced by small stubs built on the real objects.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+import medterm4ds.services.search as search_module
+from medterm4ds.services.extraction import ExtractionService, FilteredSpan
+from medterm4ds.services.search import (
+    MAX_QUERY_CHARS,
+    SearchResult,
+    _validate_query,
+)
+
+
+class _StubSearch:
+    """Answers from a table and enforces the real query-length contract."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls: list[tuple[str, str]] = []
+
+    def canonical(self, query, **kw):
+        self.calls.append(("canonical", query))
+        _validate_query(query)
+        return list(self.answers.get(query, []))
+
+    def canonical_batch(self, queries, **kw):
+        self.calls.append(("batch", tuple(queries)))
+        for q in queries:
+            _validate_query(q)
+        return [list(self.answers.get(q, [])) for q in queries]
+
+    def search(self, query, **kw):
+        self.calls.append(("search", query))
+        _validate_query(query)
+        return list(self.answers.get(query, []))
+
+
+class _StubNlp:
+    """Returns prebuilt spans; mirrors GLiNER's empty-label crash."""
+
+    def __init__(self, spans_by_text, seen):
+        self.spans_by_text = spans_by_text
+        self.seen = seen
+
+    def process(self, text, labels=None):
+        self.seen.append(labels)
+        if labels is not None and not labels:
+            raise IndexError("list index out of range")
+        return list(self.spans_by_text.get(text, []))
+
+    def process_batch(self, texts, labels=None):
+        self.seen.append(labels)
+        if labels is not None and not labels:
+            raise IndexError("list index out of range")
+        return [list(self.spans_by_text.get(t, [])) for t in texts]
+
+
+def _row(code, source, display, category):
+    return SearchResult(code=code, source=source, display=display, score=0.9,
+                        match_grade="certain", category=category)
+
+
+DIABETES = _row("73211009", "SNOMEDCT_US", "Diabetes", "condition")
+METFORMIN = _row("372567009", "SNOMEDCT_US", "Metformin", "medication")
+
+
+@pytest.fixture
+def service(monkeypatch):
+    answers = {"diabetes": [DIABETES], "metformin": [METFORMIN]}
+    stub = _StubSearch(answers)
+    monkeypatch.setattr(search_module, "get_search_service", lambda: stub)
+    svc = ExtractionService()
+    svc._nlp = _StubNlp(
+        {
+            "Has diabetes.": [FilteredSpan(text="diabetes", entity_type="disorder")],
+            "Takes metformin.": [FilteredSpan(text="metformin", entity_type="therapeutic agent")],
+        },
+        seen=[],
+    )
+    svc._stub = stub
+    return svc
+
+
+# --------------------------------------------------------------- EV1519-1
+class TestEv1519OverLongMention:
+    LONG = "x" * (MAX_QUERY_CHARS + 1)
+
+    def test_search_layer_rejects_the_query_that_extraction_must_survive(self):
+        with pytest.raises(ValueError, match="exceeds max"):
+            _validate_query(self.LONG)
+
+    def test_single_text_resolve_drops_the_over_long_mention(self, service):
+        concepts = service.resolve_spans([
+            FilteredSpan(text="diabetes", entity_type="disorder"),
+            FilteredSpan(text=self.LONG, entity_type="panel"),
+        ])
+        assert [c.code for c in concepts] == ["73211009"]
+
+    def test_batch_resolve_drops_the_over_long_mention(self, service):
+        lists = service._resolve_spans_batch_locked([
+            [FilteredSpan(text=self.LONG, entity_type="panel"),
+             FilteredSpan(text="diabetes", entity_type="disorder")],
+            [FilteredSpan(text="metformin", entity_type="therapeutic agent")],
+        ])
+        assert [[c.code for c in row] for row in lists] == [
+            ["73211009"], ["372567009"],
+        ]
+
+    @pytest.mark.parametrize("mode", ["canonical", "hybrid", "lexical"])
+    def test_extract_returns_the_other_concepts_in_every_mode(self, service, mode):
+        service._nlp.spans_by_text["Has diabetes. Takes " + self.LONG + "."] = [
+            FilteredSpan(text="diabetes", entity_type="disorder"),
+            FilteredSpan(text=self.LONG, entity_type="panel"),
+        ]
+        text = "Has diabetes. Takes " + self.LONG + "."
+        concepts = service.extract(text, mode=mode, min_grade="certain")
+        assert [c.code for c in concepts] == ["73211009"]
+
+    def test_extract_batch_keeps_one_result_list_per_text(self, service):
+        long_text = "Has diabetes. Takes " + self.LONG + "."
+        service._nlp.spans_by_text[long_text] = [
+            FilteredSpan(text="diabetes", entity_type="disorder"),
+            FilteredSpan(text=self.LONG, entity_type="panel"),
+        ]
+        lists = service.extract([long_text, "Takes metformin.", ""])
+        assert [len(row) for row in lists] == [1, 1, 0]
+        assert lists[0][0].code == "73211009"
+        assert lists[1][0].code == "372567009"
+
+    def test_mention_exactly_at_the_limit_is_still_searched(self, service):
+        at_limit = "x" * MAX_QUERY_CHARS
+        service._stub.answers[at_limit] = [_row("1", "SNOMEDCT_US", "At the limit", "condition")]
+        concepts = service.resolve_spans([
+            FilteredSpan(text=at_limit, entity_type="disorder"),
+        ])
+        assert [c.code for c in concepts] == ["1"]
+
+

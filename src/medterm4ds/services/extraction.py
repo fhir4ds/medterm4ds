@@ -1684,6 +1684,22 @@ def _validate_min_grade(grade: str) -> None:
         raise ValueError(f"Unknown min_grade: {grade!r}. Valid: {valid}.")
 
 
+def _drop_unsearchable(spans: list[FilteredSpan]) -> list[FilteredSpan]:
+    """Drop spans no search mode can resolve (EV1519-1).
+
+    ``SearchService`` rejects a query longer than ``MAX_QUERY_CHARS``. One
+    such mention — a pasted URL or blob that the NER model typed as an
+    entity — failed ``extract()`` for its WHOLE document with that
+    search-layer error, in every mode and format. Every candidate text the
+    resolvers derive from a span is a substring of the span text, so an
+    over-long span can never resolve: it is dropped like any other
+    unresolved mention instead of failing its document.
+    """
+    from medterm4ds.services.search import MAX_QUERY_CHARS
+
+    return [s for s in spans if len(s.text.strip()) <= MAX_QUERY_CHARS]
+
+
 def _annotation_marker_values(
     fields: list[str],
     *,
@@ -2427,6 +2443,7 @@ class ExtractionService:
         )
 
         search = get_search_service()
+        spans = _drop_unsearchable(spans)
         search_mode = mode or self._search_mode
         # EV05-EXPLORER-1: the canonical-mode default floor is 'probable'
         # (v0.0.3 doctrine — anchors grade exact/probable at best, so
@@ -2783,6 +2800,7 @@ class ExtractionService:
                 )
                 for s in spans_lists
             ]
+        spans_lists = [_drop_unsearchable(s) for s in spans_lists]
 
         from medterm4ds.services.search import (
             _result_types_to_prefixes,
