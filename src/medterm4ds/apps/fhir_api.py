@@ -1899,6 +1899,11 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         """
         # _format takes precedence over Accept per §3.1.0.1.11.
         fmt = request.query_params.get("_format", "").lower().strip()
+        # A media type may carry parameters (charset, fhirVersion). They say
+        # nothing about the format and are ignored here, as they are in the
+        # Accept header below: 'application/fhir+xml; fhirVersion=4.0' asked
+        # for XML and was answered JSON.
+        fmt = fmt.split(";", 1)[0].strip()
         # QC-318 (MEDIUM): query-string form decoding turns a literal '+' into
         # a space, so the spec-documented full-MIME value
         # ``_format=application/fhir+xml`` arrives as 'application/fhir xml'

@@ -493,6 +493,35 @@ class TestBodyDiagnostics:
         assert "Parameter 'system'" in text
 
 
+class TestFormatParameterWithMediaTypeParameters:
+    """Media-type parameters on ``_format`` are ignored, as they are on ``Accept``."""
+
+    @pytest.mark.parametrize(
+        "fmt,xml",
+        [
+            ("application/fhir+xml; fhirVersion=4.0", True),
+            ("application/fhir+xml;charset=UTF-8", True),
+            ("application/xml; charset=utf-8", True),
+            ("xml", True),
+            ("application/fhir+json; fhirVersion=4.0", False),
+            ("json", False),
+        ],
+    )
+    def test_format(self, fhir_client, fmt: str, xml: bool) -> None:
+        response = fhir_client.get("/fhir/metadata", params={"_format": fmt})
+        assert response.status_code == 200
+        assert ("xml" in response.headers["content-type"]) is xml, (
+            fmt,
+            response.headers["content-type"],
+        )
+
+    def test_accept_with_a_media_type_parameter(self, fhir_client) -> None:
+        response = fhir_client.get(
+            "/fhir/metadata", headers={"accept": "application/fhir+xml; fhirVersion=4.0"}
+        )
+        assert "xml" in response.headers["content-type"]
+
+
 # ---------------------------------------------------------------------------
 # Catch-all diagnostics
 # ---------------------------------------------------------------------------
