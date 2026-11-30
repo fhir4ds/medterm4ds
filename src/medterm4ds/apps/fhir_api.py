@@ -784,6 +784,31 @@ _EXTRACT_KNOWN_PARAMS = frozenset(
 )
 
 
+def _body_diagnostic(error: dict[str, Any]) -> str:
+    """Diagnostics for a request body FastAPI could not read as the body model.
+
+    ``error`` is one ``RequestValidationError`` entry whose ``loc`` starts
+    with ``body``: a missing body, bytes that are not JSON, a JSON value of
+    the wrong shape, or a member that failed its own validation.
+    """
+    location = [str(part) for part in error.get("loc", [])]
+    message = error.get("msg", "Invalid request")
+    if len(location) > 1:
+        return f"Request body {'.'.join(location[1:])}: {message}"
+    kind = error.get("type", "")
+    if kind == "missing":
+        return (
+            "Request body is required for this POST request "
+            "(a FHIR resource in JSON form)."
+        )
+    if kind == "json_invalid":
+        detail = (error.get("ctx") or {}).get("error") or message
+        return f"Request body is not valid JSON: {detail}"
+    if kind in ("dict_type", "model_attributes_type"):
+        return "Request body must be a JSON object (a FHIR resource)."
+    return f"Request body: {message}"
+
+
 def fhir_parameter_entries(body: dict[str, Any]) -> list[Any]:
     """``parameter`` entries of a FHIR Parameters body, read defensively.
 
@@ -1676,9 +1701,15 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             # was stripped from its own diagnostic and rendered as
             # "Parameter 'unknown'".
             loc_parts = [str(p) for p in first.get("loc", [])]
-            loc = ".".join(loc_parts[1:])
-            msg = first.get("msg", "Invalid request")
-            diagnostics = f"Parameter '{loc or 'unknown'}': {msg}"
+            if loc_parts[:1] == ["body"]:
+                # The body itself failed: name the body, not a parameter
+                # the request never had ("Parameter '42': JSON decode
+                # error" was the JSON parser's position).
+                diagnostics = _body_diagnostic(first)
+            else:
+                loc = ".".join(loc_parts[1:])
+                msg = first.get("msg", "Invalid request")
+                diagnostics = f"Parameter '{loc or 'unknown'}': {msg}"
             if len(errors) > 1:
                 diagnostics += f" (and {len(errors) - 1} more validation error(s))"
         else:
@@ -6874,6 +6905,37 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
     _register_conformance_routes()
 
     # -- Catch-all for unknown FHIR resource types --
+    def _unsupported_path(resource_type: str) -> str:
+        """Diagnostics for a request path no route matches.
+
+        The resource type is client-supplied and is echoed in bounded form
+        (MAX_ERROR_FIELD_CHARS elsewhere). A supported type name, or
+        "metadata", reaches these routes only through a path the server
+        does not serve (a trailing slash, an operation it lacks): the
+        client is told where the type is served instead of being told the
+        type is unsupported.
+        """
+        clean = "".join(ch for ch in resource_type if ch >= " " or ch == " ")
+        shown = clean if len(clean) <= 64 else f"{clean[:64]}... ({len(clean)} characters)"
+        if clean in ("CodeSystem", "ValueSet", "ConceptMap"):
+            return (
+                f"Nothing is served at this path for {clean}: this terminology "
+                "server is read-only and stores no resources. Its operations "
+                f"are invoked at /fhir/{clean}/$<operation>; the list is at "
+                "GET /fhir/metadata."
+            )
+        if clean == "metadata":
+            return (
+                "Nothing is served below this path: the capability statement "
+                "is at GET /fhir/metadata."
+            )
+        return (
+            f"Resource type {shown!r} is not supported by this "
+            "terminology server. medterm4ds exposes CodeSystem, ValueSet, "
+            "and ConceptMap (per FHIR R4 §4.7.1.1) plus the terminology "
+            "operations listed in /fhir/metadata."
+        )
+
     # Registered LAST so all explicit routes (operations + CodeSystem/ValueSet/
     # ConceptMap READ+SEARCH) match first. Without this, requests for any other
     # FHIR resource type (Patient, Observation, etc.) get Starlette's default
@@ -6891,10 +6953,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             build_operation_outcome(
                 "error",
                 "not-found",
-                f"Resource type {resource_type!r} is not supported by this "
-                "terminology server. medterm4ds exposes CodeSystem, ValueSet, "
-                "and ConceptMap (per FHIR R4 §4.7.1.1) plus the terminology "
-                "operations listed in /fhir/metadata.",
+                _unsupported_path(resource_type),
             ),
             status=404,
         )
@@ -6909,10 +6968,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             build_operation_outcome(
                 "error",
                 "not-found",
-                f"Resource type {resource_type!r} is not supported by this "
-                "terminology server. medterm4ds exposes CodeSystem, ValueSet, "
-                "and ConceptMap (per FHIR R4 §4.7.1.1) plus the terminology "
-                "operations listed in /fhir/metadata.",
+                _unsupported_path(resource_type),
             ),
             status=404,
         )
@@ -6942,10 +6998,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             build_operation_outcome(
                 "error",
                 "not-supported",
-                f"Resource type {resource_type!r} is not supported by this "
-                "terminology server. medterm4ds is read-only and exposes "
-                "CodeSystem, ValueSet, and ConceptMap (per FHIR R4 §4.7.1.1) "
-                "plus the terminology operations listed in /fhir/metadata.",
+                _unsupported_path(resource_type),
             ),
             status=405,
         )
@@ -6960,10 +7013,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             build_operation_outcome(
                 "error",
                 "not-supported",
-                f"Resource type {resource_type!r} is not supported by this "
-                "terminology server. medterm4ds is read-only and exposes "
-                "CodeSystem, ValueSet, and ConceptMap (per FHIR R4 §4.7.1.1) "
-                "plus the terminology operations listed in /fhir/metadata.",
+                _unsupported_path(resource_type),
             ),
             status=405,
         )

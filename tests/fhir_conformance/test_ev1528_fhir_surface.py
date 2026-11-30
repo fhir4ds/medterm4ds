@@ -459,3 +459,78 @@ async def _post_streamed(app, chunks: list[bytes]):
             "/fhir/CodeSystem/$lookup", content=stream(), headers=JSON
         )
 
+
+# ---------------------------------------------------------------------------
+# Validation diagnostics
+# ---------------------------------------------------------------------------
+
+
+class TestBodyDiagnostics:
+    """A body that fails validation is named as the body, not as a parameter."""
+
+    def test_missing_body(self, fhir_client) -> None:
+        status, resource_type, text = _outcome(
+            fhir_client.post("/fhir/CodeSystem/$lookup", headers=JSON)
+        )
+        assert (status, resource_type) == (422, "OperationOutcome")
+        assert "Request body is required" in text
+
+    @pytest.mark.parametrize("content", [b'{"resourceType": ', b"{42}", b"[1, 2]", b'"x"'])
+    def test_unreadable_json_body(self, fhir_client, content: bytes) -> None:
+        status, resource_type, text = _outcome(
+            fhir_client.post("/fhir/CodeSystem/$lookup", content=content, headers=JSON)
+        )
+        assert (status, resource_type) == (422, "OperationOutcome")
+        assert text.startswith("Request body")
+        assert "Parameter" not in text
+
+    def test_missing_query_parameter_keeps_its_name(self, fhir_client) -> None:
+        status, resource_type, text = _outcome(fhir_client.get("/fhir/CodeSystem/$lookup"))
+        assert (status, resource_type) == (422, "OperationOutcome")
+        assert "Parameter 'system'" in text
+
+
+# ---------------------------------------------------------------------------
+# Catch-all diagnostics
+# ---------------------------------------------------------------------------
+
+
+class TestCatchAllDiagnostics:
+    """An unknown path is described by what is served, in bounded words."""
+
+    def test_metadata_with_a_trailing_slash_points_to_the_route(self, fhir_client) -> None:
+        status, resource_type, text = _outcome(fhir_client.get("/fhir/metadata/"))
+        assert (status, resource_type) == (404, "OperationOutcome")
+        assert "/fhir/metadata" in text
+        assert "not supported" not in text
+
+    @pytest.mark.parametrize(
+        "path,method",
+        [
+            ("/fhir/CodeSystem/$lookup/", "post"),
+            ("/fhir/CodeSystem/$translate", "post"),
+            ("/fhir/ValueSet/$nothing", "post"),
+        ],
+    )
+    def test_known_type_without_a_route_is_pointed_to_its_operations(
+        self, fhir_client, path: str, method: str
+    ) -> None:
+        response = getattr(fhir_client, method)(path, content=b"{}", headers=JSON)
+        status, resource_type, text = _outcome(response)
+        assert (status, resource_type) == (405, "OperationOutcome")
+        assert "/fhir/CodeSystem/$" in text or "/fhir/" in text
+        assert "is not supported by this" not in text
+
+    def test_long_resource_type_is_bounded(self, fhir_client) -> None:
+        resource_type = "A" * 5000
+        status, resource_type_, text = _outcome(fhir_client.get(f"/fhir/{resource_type}/1"))
+        assert (status, resource_type_) == (404, "OperationOutcome")
+        assert len(text) < 400
+        assert "5000" in text
+        assert "A" * 100 not in text
+
+    def test_unknown_type_keeps_its_sentence(self, fhir_client) -> None:
+        status, _, text = _outcome(fhir_client.get("/fhir/Patient/123"))
+        assert status == 404
+        assert "Resource type 'Patient' is not supported by this" in text
+
