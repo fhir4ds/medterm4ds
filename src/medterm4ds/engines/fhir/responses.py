@@ -496,6 +496,39 @@ OPDEF_EXTRACT = f"{CAPABILITY_STATEMENT_URL}/OperationDefinition/CodeSystem-extr
 
 DEFAULT_FHIR_BASE_URL = "http://127.0.0.1:8001/fhir"
 
+# CapabilityStatement.rest.resource.searchParam for the conformance resources.
+# FHIR R4: searchParam.definition "SHALL be populated if the search parameter
+# refers to a SearchParameter defined by the FHIR core specification". These
+# five are the standard conformance parameters; their SearchParameter
+# resources are shared by CodeSystem, ValueSet and ConceptMap.
+_CONFORMANCE_SEARCH_PARAMS = (
+    {
+        "name": "url",
+        "type": "uri",
+        "definition": "http://hl7.org/fhir/SearchParameter/conformance-url",
+    },
+    {
+        "name": "version",
+        "type": "token",
+        "definition": "http://hl7.org/fhir/SearchParameter/conformance-version",
+    },
+    {
+        "name": "name",
+        "type": "string",
+        "definition": "http://hl7.org/fhir/SearchParameter/conformance-name",
+    },
+    {
+        "name": "title",
+        "type": "string",
+        "definition": "http://hl7.org/fhir/SearchParameter/conformance-title",
+    },
+    {
+        "name": "status",
+        "type": "token",
+        "definition": "http://hl7.org/fhir/SearchParameter/conformance-status",
+    },
+)
+
 
 def build_capability_statement(base_url: str = DEFAULT_FHIR_BASE_URL) -> dict[str, Any]:
     """Build a FHIR CapabilityStatement advertising supported operations.
@@ -563,13 +596,7 @@ def build_capability_statement(base_url: str = DEFAULT_FHIR_BASE_URL) -> dict[st
                             {"code": "read"},
                             {"code": "search-type"},
                         ],
-                        "searchParam": [
-                            {"name": "url", "type": "uri"},
-                            {"name": "version", "type": "token"},
-                            {"name": "name", "type": "string"},
-                            {"name": "title", "type": "string"},
-                            {"name": "status", "type": "token"},
-                        ],
+                        "searchParam": [dict(param) for param in _CONFORMANCE_SEARCH_PARAMS],
                         "operation": [
                             {"name": "lookup", "definition": OPDEF_LOOKUP},
                             {"name": "validate-code", "definition": OPDEF_CS_VALIDATE_CODE},
@@ -606,13 +633,7 @@ def build_capability_statement(base_url: str = DEFAULT_FHIR_BASE_URL) -> dict[st
                             {"code": "read"},
                             {"code": "search-type"},
                         ],
-                        "searchParam": [
-                            {"name": "url", "type": "uri"},
-                            {"name": "version", "type": "token"},
-                            {"name": "name", "type": "string"},
-                            {"name": "title", "type": "string"},
-                            {"name": "status", "type": "token"},
-                        ],
+                        "searchParam": [dict(param) for param in _CONFORMANCE_SEARCH_PARAMS],
                         "operation": [
                             {"name": "expand", "definition": OPDEF_EXPAND},
                             {"name": "validate-code", "definition": OPDEF_VS_VALIDATE_CODE},
@@ -624,13 +645,7 @@ def build_capability_statement(base_url: str = DEFAULT_FHIR_BASE_URL) -> dict[st
                             {"code": "read"},
                             {"code": "search-type"},
                         ],
-                        "searchParam": [
-                            {"name": "url", "type": "uri"},
-                            {"name": "version", "type": "token"},
-                            {"name": "name", "type": "string"},
-                            {"name": "title", "type": "string"},
-                            {"name": "status", "type": "token"},
-                        ],
+                        "searchParam": [dict(param) for param in _CONFORMANCE_SEARCH_PARAMS],
                         "operation": [
                             {
                                 "name": "translate",

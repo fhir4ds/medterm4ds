@@ -534,3 +534,27 @@ class TestCatchAllDiagnostics:
         assert status == 404
         assert "Resource type 'Patient' is not supported by this" in text
 
+
+# ---------------------------------------------------------------------------
+# CapabilityStatement search parameters
+# ---------------------------------------------------------------------------
+
+_SEARCH_PARAMETER_DEFINITIONS = {
+    "url": "http://hl7.org/fhir/SearchParameter/conformance-url",
+    "version": "http://hl7.org/fhir/SearchParameter/conformance-version",
+    "name": "http://hl7.org/fhir/SearchParameter/conformance-name",
+    "title": "http://hl7.org/fhir/SearchParameter/conformance-title",
+    "status": "http://hl7.org/fhir/SearchParameter/conformance-status",
+}
+
+
+class TestSearchParameterDefinition:
+    def test_every_advertised_search_parameter_names_its_definition(
+        self, fhir_client
+    ) -> None:
+        resources = fhir_client.get("/fhir/metadata").json()["rest"][0]["resource"]
+        assert {r["type"] for r in resources} == {"CodeSystem", "ValueSet", "ConceptMap"}
+        for resource in resources:
+            advertised = {p["name"]: p.get("definition") for p in resource["searchParam"]}
+            assert advertised == _SEARCH_PARAMETER_DEFINITIONS, resource["type"]
+
