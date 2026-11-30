@@ -737,6 +737,40 @@ class TestSubsumptionAdvertisement:
 LNC = "http://loinc.org"
 
 
+class TestValueSetValidateCodeImplicitUrl:
+    """`$validate-code` scopes membership by the implicit value set URLs `$expand` resolves."""
+
+    def _result(self, fhir_client, **params) -> object:
+        response = fhir_client.get("/fhir/ValueSet/$validate-code", params=params)
+        assert (response.status_code, response.json()["resourceType"]) == (200, "Parameters"), response.text[:200]
+        return P(response)["result"]["boolean"]
+
+    def test_whole_system_url_of_the_code_system(self, fhir_client) -> None:
+        """`<system>/vs` names all codes of the system (was: "Unknown root concept 'vs'")."""
+        assert self._result(fhir_client, url=f"{SCT}/vs", system=SCT, code="73211009") is True
+
+    def test_code_of_another_system_is_not_a_member(self, fhir_client) -> None:
+        assert self._result(fhir_client, url=f"{ICD10CM}/vs", system=SCT, code="73211009") is False
+
+    def test_whole_system_url_for_a_non_snomed_system(self, fhir_client) -> None:
+        assert self._result(fhir_client, url=f"{LNC}/vs", system=LNC, code="2160-0") is True
+
+    def test_trailing_slash_and_unknown_code(self, fhir_client) -> None:
+        assert self._result(fhir_client, url=f"{SCT}/vs/", system=SCT, code="nope") is False
+
+    def test_unrecognized_url_is_still_refused(self, fhir_client) -> None:
+        response = fhir_client.get(
+            "/fhir/ValueSet/$validate-code",
+            params={"url": "http://example.org/vs", "system": SCT, "code": "73211009"},
+        )
+        assert (response.status_code, "Unresolvable ValueSet url" in response.text) == (400, True)
+
+    def test_intensional_form_is_unchanged(self, fhir_client) -> None:
+        url = f"{SCT}/73211009?fhir_vs=isa"
+        assert self._result(fhir_client, url=url, system=SCT, code="44054006") is True
+        assert self._result(fhir_client, url=url, system=SCT, code="nope") is False
+
+
 class TestForwardedHost:
     """Only an authority is taken from X-Forwarded-Host."""
 

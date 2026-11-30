@@ -412,6 +412,21 @@ def expand_url_pattern(
     )
 
 
+def implicit_value_set_system(url: str) -> str | None:
+    """The source named by the implicit whole-system value set URL.
+
+    FHIR R4 defines the value set of all codes of a code system as the
+    system URL with ``/vs`` appended. ``$expand`` resolves that form for
+    every advertised system; ``$validate-code`` resolves it to the same
+    whole-system gate (it read ``/vs`` as a root concept, or called the
+    url unresolvable). ``None`` for any other URL.
+    """
+    stripped = url.rstrip("/")
+    if not stripped.endswith("/vs"):
+        return None
+    return fhir_uri_to_system(stripped[:-3])
+
+
 def resolve_implicit_vs_gate(
     url: str, engine: LocalDuckDBEngine
 ) -> tuple[str, str]:
@@ -443,6 +458,11 @@ def resolve_implicit_vs_gate(
     path_parts = parsed.path.strip("/").split("/")
     query_params = parse_qs(parsed.query)
     fhir_vs_raw = query_params.get("fhir_vs", [""])[0]
+
+    if not fhir_vs_raw:
+        whole_system = implicit_value_set_system(url)
+        if whole_system is not None:
+            return whole_system, ""
 
     query_code: str | None = None
     fhir_vs = fhir_vs_raw
