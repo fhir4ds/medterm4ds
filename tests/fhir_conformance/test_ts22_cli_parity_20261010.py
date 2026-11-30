@@ -102,28 +102,33 @@ def _run(args: list[str], env_extra: dict | None = None):
 
 
 class TestCLI1CanonicalizationDead:
-    """CLI1 — search display-canonicalization crashed by design debt."""
+    """CLI1 — search display canonicalization crashed by design debt.
 
-    def test_c10_warning_on_happy_query(self, cli_db):
-        """A happy-path search with MEDTERM4DS_DB set emits the
-        canonicalization warning — QC-400 never runs. Flip when
-        _local_duckdb_config_from_args tolerates the search parser's
-        Namespace (getattr default)."""
+    EV1517-1 closed it: the search parser carries no engine flags, so the
+    engine config now comes from the MEDTERM4DS_* defaults instead of off the
+    Namespace. The two pins below are flipped to the fixed behaviour.
+    """
+
+    def test_c10_no_warning_on_happy_query(self, cli_db):
+        """A happy-path search with MEDTERM4DS_DB set opens the database and
+        canonicalizes displays — no warning. (Was: the QC06-001 warning on
+        every run, because QC-400 never ran.)"""
         r = _run(
             ["search", "diabetes", "--mode", "lexical"],
             env_extra={"MEDTERM4DS_DB": str(cli_db)},
         )
-        assert "display canonicalization" in r.stderr
+        assert r.returncode == 0, r.stderr
+        assert "display canonicalization" not in r.stderr
 
-    def test_c11_warning_names_attribute_error(self, cli_db):
-        """The warning's cause is the AttributeError tell — the DB
-        open succeeded; the CONFIG construction crashed on the flag
-        QC-382 removed. (Diagnostic pin: names the real defect.)"""
+    def test_c11_no_attribute_error_tell(self, cli_db):
+        """The AttributeError tell is gone with its cause."""
         r = _run(
             ["search", "diabetes", "--mode", "lexical"],
             env_extra={"MEDTERM4DS_DB": str(cli_db)},
         )
-        assert "memory_profile" in r.stderr
+        assert r.returncode == 0, r.stderr
+        assert "memory_profile" not in r.stderr
+        assert "Traceback" not in r.stderr
 
     def test_c12_no_env_no_warning(self):
         """Without MEDTERM4DS_DB the engine-less path is the DOCUMENTED

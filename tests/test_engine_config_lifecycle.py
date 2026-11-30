@@ -567,3 +567,104 @@ def test_cli_text_search_engine_none_without_db_env(monkeypatch, tmp_path, capsy
     rc = cli_mod.run_text_search(args)
     assert rc == 0
     assert captured["engine"] is None
+
+
+# EV1517-1: the QC06-001 engine path must work through the REAL parser.
+# ---------------------------------------------------------------------------
+#
+# The two tests above build their Namespace by hand and give it the engine
+# knobs of a ``--db`` command. The ``search`` parser carries none of them
+# (QC-382), so in the real CLI ``_local_duckdb_config_from_args`` raised
+# AttributeError, the best-effort ``except Exception`` swallowed it, and
+# EVERY intelligent-mode search shipped raw index displays (the matched atom
+# text, e.g. "Metformin" for five different codes) with an internal error
+# message on stderr.
+
+
+def _search_env(monkeypatch, tmp_path, *, open_error=None):
+    """MEDTERM4DS_DB set to an existing file; the engine opener stubbed."""
+    from types import SimpleNamespace
+
+    import medterm4ds.services.search as search_mod
+    from medterm4ds.apps import cli as cli_mod
+
+    db = tmp_path / "umls.duckdb"
+    db.write_bytes(b"\0" * 4)
+    captured = {}
+
+    class _FakeSearch:
+        def __call__(self, query, *, mode, sources, count, result_types, engine):
+            captured["engine"] = engine
+            return []
+
+    def _connect(path):
+        if open_error is not None:
+            raise open_error
+        return SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setattr(cli_mod, "_connect_read_only", _connect)
+    monkeypatch.setattr(
+        cli_mod, "LocalDuckDBEngine",
+        lambda con, config=None: ("engine", config),
+    )
+    monkeypatch.setattr(search_mod, "search", _FakeSearch())
+    monkeypatch.setenv("MEDTERM4DS_DB", str(db))
+    for name in ("MEDTERM4DS_MEMORY_PROFILE", "MEDTERM4DS_MEMORY_LIMIT", "MEDTERM4DS_TEMP_DIR",
+                 "MEDTERM4DS_THREADS", "MEDTERM4DS_QUERY_CHUNK_SIZE"):
+        monkeypatch.delenv(name, raising=False)
+    return cli_mod, captured
+
+
+def test_cli_text_search_canonicalizes_through_the_real_parser(monkeypatch, tmp_path, capsys):
+    """EV1517-1: a Namespace from ``build_parser`` has no engine knobs; the
+    search command must still hand an engine to the service when
+    MEDTERM4DS_DB resolves, and must not print the internal error."""
+    cli_mod, captured = _search_env(monkeypatch, tmp_path)
+    args = cli_mod.build_parser().parse_args(["search", "metformin", "--limit", "3"])
+    assert not hasattr(args, "memory_profile"), "precondition: the search parser carries no engine knobs"
+    rc = cli_mod.run_text_search(args)
+    assert rc == 0
+    assert captured["engine"] is not None, "engine= must reach the search service"
+    err = capsys.readouterr().err
+    assert "serving raw index displays" not in err
+    assert "memory_profile" not in err
+
+
+def test_cli_text_search_honours_the_engine_env_defaults(monkeypatch, tmp_path):
+    """The search command uses the same MEDTERM4DS_* defaults as every --db
+    command (QC-464), not a profile of its own."""
+    cli_mod, captured = _search_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("MEDTERM4DS_MEMORY_PROFILE", "low")
+    monkeypatch.setenv("MEDTERM4DS_THREADS", "3")
+    args = cli_mod.build_parser().parse_args(["search", "metformin"])
+    assert cli_mod.run_text_search(args) == 0
+    _tag, config = captured["engine"]
+    from medterm4ds.core.config import LOCAL_DUCKDB_MEMORY_PROFILES
+    assert config.memory_limit == LOCAL_DUCKDB_MEMORY_PROFILES["low"].memory_limit
+    assert config.threads == 3
+
+
+def test_cli_text_search_warns_and_continues_when_the_db_cannot_open(monkeypatch, tmp_path, capsys):
+    """Search reads the indexes, not the database: an unopenable MEDTERM4DS_DB
+    costs the canonical displays and nothing else (the documented contract)."""
+    cli_mod, captured = _search_env(
+        monkeypatch, tmp_path, open_error=SystemExit("Error: not a valid DuckDB database file")
+    )
+    args = cli_mod.build_parser().parse_args(["search", "metformin"])
+    rc = cli_mod.run_text_search(args)
+    assert rc == 0
+    assert captured["engine"] is None
+    assert "could not open" in capsys.readouterr().err
+
+
+def test_cli_text_search_does_not_swallow_programming_errors(monkeypatch, tmp_path):
+    """The best-effort branch covers an unopenable database only; a bug in
+    the engine wiring must surface, not degrade to raw displays."""
+    cli_mod, _captured = _search_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        cli_mod, "LocalDuckDBEngine",
+        lambda con, config=None: (_ for _ in ()).throw(AttributeError("wiring bug")),
+    )
+    args = cli_mod.build_parser().parse_args(["search", "metformin"])
+    with pytest.raises(AttributeError, match="wiring bug"):
+        cli_mod.run_text_search(args)

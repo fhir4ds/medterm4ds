@@ -490,7 +490,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _engine_env_defaults() -> dict[str, object]:
+    """Engine knobs as the ``MEDTERM4DS_*`` environment defaults define them.
+
+    The ONE definition of the defaults every ``--db`` command puts on its
+    engine flags (``_add_common_engine_args``) and of the config used by the
+    commands that open the database without carrying those flags (``search``
+    opens it behind ``MEDTERM4DS_DB`` for display canonicalization only), so
+    one operator environment yields one engine budget (QC-464).
+    """
+    return {
+        "memory_profile": env_str("MEDTERM4DS_MEMORY_PROFILE", "balanced"),
+        "memory_limit": _env_memory_limit(),
+        "temp_dir": env_str("MEDTERM4DS_TEMP_DIR"),
+        "threads": env_int("MEDTERM4DS_THREADS", minimum=1),
+        "query_chunk_size": env_int("MEDTERM4DS_QUERY_CHUNK_SIZE", minimum=1),
+    }
+
+
 def _add_common_engine_args(parser: argparse.ArgumentParser, *, db_required: bool = True) -> None:
+    defaults = _engine_env_defaults()
     parser.add_argument(
         "--db",
         required=db_required,
@@ -511,7 +530,7 @@ def _add_common_engine_args(parser: argparse.ArgumentParser, *, db_required: boo
     parser.add_argument(
         "--memory-profile",
         choices=tuple(sorted(LOCAL_DUCKDB_MEMORY_PROFILES)),
-        default=env_str("MEDTERM4DS_MEMORY_PROFILE", "balanced"),
+        default=defaults["memory_profile"],
         help=(
             "Named local DuckDB memory profile "
             "(default: $MEDTERM4DS_MEMORY_PROFILE or balanced)."
@@ -520,7 +539,7 @@ def _add_common_engine_args(parser: argparse.ArgumentParser, *, db_required: boo
     parser.add_argument(
         "--memory-limit",
         type=_memory_limit_string,
-        default=_env_memory_limit(),
+        default=defaults["memory_limit"],
         help=(
             "Override DuckDB memory limit (DuckDB size string, e.g. 4GB, 512MB; "
             "default: $MEDTERM4DS_MEMORY_LIMIT)."
@@ -528,7 +547,7 @@ def _add_common_engine_args(parser: argparse.ArgumentParser, *, db_required: boo
     )
     parser.add_argument(
         "--temp-dir",
-        default=env_str("MEDTERM4DS_TEMP_DIR"),
+        default=defaults["temp_dir"],
         help="DuckDB temporary directory (default: $MEDTERM4DS_TEMP_DIR).",
     )
     # QC-466 (MEDIUM): --threads/--query-chunk-size now validate like
@@ -539,13 +558,13 @@ def _add_common_engine_args(parser: argparse.ArgumentParser, *, db_required: boo
     parser.add_argument(
         "--threads",
         type=_positive_int,
-        default=env_int("MEDTERM4DS_THREADS", minimum=1),
+        default=defaults["threads"],
         help="Override DuckDB thread count (default: $MEDTERM4DS_THREADS).",
     )
     parser.add_argument(
         "--query-chunk-size",
         type=_positive_int,
-        default=env_int("MEDTERM4DS_QUERY_CHUNK_SIZE", minimum=1),
+        default=defaults["query_chunk_size"],
         help=(
             "Override local DuckDB internal query chunk size "
             "(default: $MEDTERM4DS_QUERY_CHUNK_SIZE)."
@@ -1889,10 +1908,26 @@ def run_text_search(args: argparse.Namespace) -> int:
     con = None
     db_path = os.getenv("MEDTERM4DS_DB")
     if db_path and Path(db_path).exists():
+        import duckdb
+
         try:
             con = _connect_read_only(Path(db_path))
-            engine = LocalDuckDBEngine(con, config=_local_duckdb_config_from_args(args))
-        except Exception as exc:  # best-effort: canonical displays, not correctness
+            # EV1517-1: the search parser carries no engine flags, so the
+            # config comes from the MEDTERM4DS_* defaults. Reading it off
+            # ``args`` raised AttributeError, the broad except below swallowed
+            # it, and every intelligent search shipped raw index displays.
+            engine = LocalDuckDBEngine(
+                con,
+                config=_local_duckdb_config_from_args(
+                    argparse.Namespace(**_engine_env_defaults())
+                ),
+            )
+        except (duckdb.Error, OSError, RuntimeError, ValueError, SystemExit) as exc:
+            # Best effort: canonical displays, not correctness. An unopenable
+            # database costs the preferred terms and nothing else (search
+            # reads the indexes). SystemExit is _connect_read_only's own
+            # invalid-file envelope (EV07-QA-01). Programming errors
+            # (AttributeError, TypeError, ...) are not caught here.
             print(
                 f"Warning: could not open {db_path} for display "
                 f"canonicalization ({exc}); serving raw index displays.",
