@@ -977,8 +977,7 @@ class _PatientFriendlyCache:
             if json_path.exists():
                 try:
                     with json_path.open() as f:
-                        self._data[source_lower] = json.load(f)
-                    loaded.append(source_lower)
+                        data = json.load(f)
                 except (json.JSONDecodeError, OSError) as exc:
                     # CR-004/CR-015: this failure degrades $lookup output
                     # (no patient-friendly custom properties for this source).
@@ -992,13 +991,52 @@ class _PatientFriendlyCache:
                         json_path, type(exc).__name__, exc, source_lower,
                     )
                     missing.append(source_lower)
+                    continue
+                if not isinstance(data, dict):
+                    # EV1510-1: valid JSON that is not a code -> entry object.
+                    # Stored anyway, the source was reported as loaded and
+                    # then every $lookup for it failed in get().
+                    logger.warning(
+                        "Patient-friendly JSON %s is not an object mapping "
+                        "codes to entries (got %s) — patient-friendly custom "
+                        "properties will be skipped for %s. Re-generate the "
+                        "artifact to restore enrichment.",
+                        json_path, type(data).__name__, source_lower,
+                    )
+                    missing.append(source_lower)
+                    continue
+                self._data[source_lower] = data
+                loaded.append(source_lower)
             else:
                 missing.append(source_lower)
         return {"loaded": loaded, "missing": missing, "dir": str(baseline)}
 
+
+
     def get(self, source: str, code: str) -> dict[str, Any] | None:
         """Look up pre-computed patient-friendly data for a code."""
         return self._data.get(source.lower(), {}).get(code)
+
+
+_PF_STRING_FIELDS = ("name", "match_type", "canonical_code", "canonical_system", "tty")
+
+
+def _malformed_patient_friendly_entry(entry: object) -> str | None:
+    """Say why a patient-friendly cache entry cannot enrich a ``$lookup``.
+
+    An entry is an object whose consumed fields are strings or null. Returns
+    a description of the first violation, or ``None`` when the entry is
+    usable (``None`` itself means "no entry").
+    """
+    if entry is None:
+        return None
+    if not isinstance(entry, dict):
+        return f"expected an object, got {type(entry).__name__}"
+    for field in _PF_STRING_FIELDS:
+        value = entry.get(field)
+        if value is not None and not isinstance(value, str):
+            return f"{field} must be a string, got {type(value).__name__}"
+    return None
 
 
 def _log_startup_banner(
@@ -3226,20 +3264,31 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         code_info = results[0] if results else None
 
         # Enrich with patient_friendly custom properties.
-        # Per CS-02 HISTORIAN QA-046: defensively guard against malformed
-        # pf_cache entries (per-code value that is not a dict). The TS-04
-        # HISTORIAN QA-038 "silent-wrong-answer at error-isolation boundary"
-        # class applies — without this guard, ``pf.get('name')`` raises
-        # ``AttributeError`` (e.g. when ``pf`` is a list), which propagates
-        # past the route handler (which only checks ``isinstance(payload,
-        # Response)``) to FastAPI's default 500 with text/plain body. FHIR R4
-        # §3.1.0.1.5 + §3.1.0.1.9 require an OperationOutcome body with
-        # ``application/fhir+json`` Content-Type on every error response.
-        # Skip silently when the entry is malformed (consistent with "no PF
-        # data found" — the custom properties are optional Out parameters
-        # whose absence is spec-conformant per §4.8.21.1 0..* cardinality).
+        # Per CS-02 HISTORIAN QA-046 + QC-04 EV1510-1: guard against
+        # malformed pf_cache entries (a value that is not a dict, or a
+        # consumed field that is not a string). The TS-04 HISTORIAN QA-038
+        # "silent-wrong-answer at error-isolation boundary" class applies:
+        # ``pf.get('name')`` on a list, or ``.lower()`` on a non-string
+        # canonical_system inside ``sab_label_to_fhir_uri``, raises
+        # ``AttributeError`` past the route handler to FastAPI's default
+        # 500 with text/plain body. FHIR R4 §3.1.0.1.5 + §3.1.0.1.9 require
+        # an OperationOutcome body with ``application/fhir+json``
+        # Content-Type on every error response. Skip with a WARNING when the
+        # entry is malformed (consistent with "no PF data found" — the
+        # custom properties are optional Out parameters whose absence is
+        # spec-conformant per §4.8.21.1 0..* cardinality).
         custom_props: dict[str, Any] = {}
         pf = pf_cache.get(source, code)
+        malformed = _malformed_patient_friendly_entry(pf)
+        if malformed is not None:
+            logger.warning(
+                "Malformed patient-friendly cache entry for source=%r "
+                "code=%r (%s) — skipping custom-property enrichment. "
+                "Re-generate the patient_friendly_%s.json artifact to "
+                "silence this warning.",
+                source, code, malformed, source.lower(),
+            )
+            pf = None
         if isinstance(pf, dict):
             custom_props["patient-friendly"] = pf.get("name")
             custom_props["match-type"] = pf.get("match_type")
@@ -3270,18 +3319,6 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     custom_props["canonical-system"] = raw_sab
             if pf.get("tty"):
                 custom_props["tty"] = pf.get("tty")
-        elif pf is not None:
-            # Malformed entry — log at WARNING (operator signal) and skip
-            # custom-property enrichment. The Out `property` group is 0..*
-            # per FHIR R4 §4.8.21.1, so absence is spec-conformant; the
-            # lookup still succeeds with the engine's canonical data.
-            logger.warning(
-                "Malformed patient-friendly cache entry for source=%r "
-                "code=%r (expected dict, got %s) — skipping custom-property "
-                "enrichment. Re-generate the patient_friendly_%s.json "
-                "artifact to silence this warning.",
-                source, code, type(pf).__name__, source.lower(),
-            )
 
         return build_parameters_lookup(
             code_info,
