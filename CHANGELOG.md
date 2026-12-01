@@ -356,6 +356,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `$subsumes` answers `not-subsumed`. The set is computed once at startup
   from the served database (the prepared `walk_edges` table, else the raw
   relationship table). [04f9de3]
+- **The semantic search engine is created once under the service's lock.**
+  `SearchService` checked for an existing engine and built one when none
+  was found without holding its lock, so first-time searches that arrived
+  together could each construct a SapBERT engine. The check and the
+  construction now run under the same lock the index loads use. [d206e53]
 
 ### Notes
 
