@@ -1069,7 +1069,7 @@ class _PatientFriendlyCache:
                 try:
                     with json_path.open() as f:
                         data = json.load(f)
-                except (json.JSONDecodeError, OSError) as exc:
+                except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
                     # CR-004/CR-015: this failure degrades $lookup output
                     # (no patient-friendly custom properties for this source).
                     # GLOBAL_RULES "Silent Fallbacks" requires WARNING+ for
