@@ -21,6 +21,14 @@ from medterm4ds.services import athena_snapshot
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "deploy" / "hf-spaces" / "terminology-demo" / "startup_data.py"
 
+# The sdist ships tests/ but not deploy/, so in that tree there is no script
+# to load. Skip at module level, as tests/test_athena_parquet.py does.
+if not SCRIPT.is_file():
+    pytest.skip(
+        "deploy/hf-spaces/terminology-demo/startup_data.py not present (sdist)",
+        allow_module_level=True,
+    )
+
 
 @pytest.fixture
 def startup(tmp_path, monkeypatch):
