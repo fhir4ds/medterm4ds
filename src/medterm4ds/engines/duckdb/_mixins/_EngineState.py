@@ -9,7 +9,8 @@ from pathlib import Path
 import duckdb
 
 from medterm4ds.core.config import LocalDuckDBConfig
-from medterm4ds.core.sql import chunks
+from medterm4ds.core.normalize import DEFAULT_INVENTORY_SOURCES, normalize_source
+from medterm4ds.core.sql import chunks, sql_literal
 from medterm4ds.engines.duckdb._engine_base import *  # noqa: F401,F403
 
 # Multi-row VALUES batch size for temp-table staging (QC-371). ~1000 keeps
@@ -71,6 +72,9 @@ class _EngineState:
         self._active_source_code_cache: dict[str, set[str]] = {}
         # Per-source walk_edges coverage memo (QC-402). Keyed by source name.
         self._walk_edges_source_cache: dict[str, bool] = {}
+        # Per-source answer of the raw hierarchy probe (see
+        # _raw_hierarchy_rows_exist). Keyed by the normalized source name.
+        self._raw_hierarchy_cache: dict[str, bool] = {}
         self.con.execute(f"SET preserve_insertion_order={str(preserve_insertion_order).lower()}")
         # QC-465 (MEDIUM): these were falsy checks (``if threads:``), so
         # explicit-but-falsy overrides were silently DROPPED instead of
@@ -82,24 +86,16 @@ class _EngineState:
         if threads is not None:
             self.con.execute(f"PRAGMA threads={int(threads)}")
         if memory_limit is not None:
-            self.con.execute(f"PRAGMA memory_limit='{memory_limit}'")
+            self.con.execute(f"PRAGMA memory_limit={sql_literal(memory_limit)}")
         if temp_directory is not None:
-            self.con.execute(f"PRAGMA temp_directory='{Path(temp_directory)}'")
+            # A path is free text: o'brien must not end the SQL literal.
+            self.con.execute(f"PRAGMA temp_directory={sql_literal(str(Path(temp_directory)))}")
 
 
 
     def prepare_cache(
         self,
-        sources: Sequence[str] = (
-            "ICD10CM",
-            "ICD10PCS",
-            "HCPCS",
-            "SNOMEDCT_US",
-            "RXNORM",
-            "LNC",
-            "CVX",
-            "CPT",
-        ),
+        sources: Sequence[str] | None = None,
         *,
         create_indexes: bool = True,
     ) -> None:
@@ -108,9 +104,28 @@ class _EngineState:
         The temp tables intentionally shadow `mrconso` and `mrrel` so the rest
         of the engine can keep using the same SQL. The original database tables
         remain accessible through their fully-qualified catalog name.
+
+        ``sources`` defaults to DEFAULT_INVENTORY_SOURCES, the same inventory
+        the servers and ``connect()`` use (it used to be a second, shorter
+        list here: a direct engine user lost ATC without a signal).
         """
+        if sources is None:
+            sources = DEFAULT_INVENTORY_SOURCES
         if self.cache_prepared:
             return
+
+        # The sources are SABs: normalize case and aliases (the same
+        # normalization every (source, code) boundary applies), and never
+        # build an EMPTY shadow — it would answer not-found for every code.
+        requested = _dedupe(
+            normalize_source(source) for source in sources if str(source).strip()
+        )
+        if not requested:
+            raise ValueError(
+                "prepare_cache needs at least one source, got "
+                f"{list(sources)!r}; an empty list would shadow mrconso and "
+                "mrrel with nothing"
+            )
 
         # prepare_cache creates/drops multiple temp tables and mt4ds tables;
         # invalidate the existence cache so probes during and after prepare
@@ -120,33 +135,69 @@ class _EngineState:
         catalog = self._base_catalog_name()
         base_conso = f'"{catalog}".main.mrconso'
         base_rel = f'"{catalog}".main.mrrel'
-        relevant_sources = tuple(_dedupe([*sources, "MEDLINEPLUS", "CHV"]))
+        relevant_sources = tuple(_dedupe([*requested, "MEDLINEPLUS", "CHV"]))
         placeholders = ",".join(["?"] * len(relevant_sources))
 
-        self.con.execute(
-            f"""
-            CREATE TEMP TABLE mrconso AS
-            SELECT CODE, TTY, STR, AUI, SUPPRESS, SAB, CUI
-            FROM {base_conso}
-            WHERE SUPPRESS = 'N'
-              AND CODE IS NOT NULL
-              AND CODE != ''
-              AND SAB IN ({placeholders})
-            """,
-            list(relevant_sources),
-        )
-        self.con.execute("CREATE TEMP TABLE mt4ds_cache_aui AS SELECT AUI FROM mrconso WHERE AUI IS NOT NULL")
-        self.con.execute("CREATE TEMP TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
-        self.con.execute(
-            f"""
-            INSERT INTO mrrel
-            SELECT r.AUI1, r.AUI2, r.RELA, r.REL
-            FROM {base_rel} r
-            WHERE r.AUI1 IN (SELECT AUI FROM mt4ds_cache_aui)
-              AND r.AUI2 IN (SELECT AUI FROM mt4ds_cache_aui)
-            """
-        )
-        self.con.execute("DROP TABLE mt4ds_cache_aui")
+        # Only what this call creates is dropped when it fails: a shadow that
+        # another engine built on the same connection is not ours to remove.
+        shadow_tables = ("mrconso", "mt4ds_cache_aui", "mrrel")
+
+        def temp_tables() -> set[str]:
+            rows = self.con.execute(
+                "SELECT table_name FROM duckdb_tables() "
+                "WHERE database_name = 'temp' AND schema_name = 'main'"
+            ).fetchall()
+            return {str(row[0]) for row in rows}
+
+        tables_before = temp_tables()
+        try:
+            self.con.execute(
+                f"""
+                CREATE TEMP TABLE mrconso AS
+                SELECT CODE, TTY, STR, AUI, SUPPRESS, SAB, CUI
+                FROM {base_conso}
+                WHERE SUPPRESS = 'N'
+                  AND CODE IS NOT NULL
+                  AND CODE != ''
+                  AND SAB IN ({placeholders})
+                """,
+                list(relevant_sources),
+            )
+            self.con.execute("CREATE TEMP TABLE mt4ds_cache_aui AS SELECT AUI FROM mrconso WHERE AUI IS NOT NULL")
+            self.con.execute("CREATE TEMP TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
+            self.con.execute(
+                f"""
+                INSERT INTO mrrel
+                SELECT r.AUI1, r.AUI2, r.RELA, r.REL
+                FROM {base_rel} r
+                WHERE r.AUI1 IN (SELECT AUI FROM mt4ds_cache_aui)
+                  AND r.AUI2 IN (SELECT AUI FROM mt4ds_cache_aui)
+                """
+            )
+            self.con.execute("DROP TABLE mt4ds_cache_aui")
+        except BaseException:
+            # A half-built shadow must not survive: lookups would keep
+            # answering from the new temp mrconso while every relationship
+            # query read the EMPTY temp mrrel, and the retry would fail on
+            # 'mrconso already exists' instead of the real cause. The names
+            # are catalog-qualified so only the TEMP tables can be dropped.
+            for table in shadow_tables:
+                if table not in tables_before:
+                    self.con.execute(f"DROP TABLE IF EXISTS temp.main.{table}")
+            self._invalidate_table_exists_cache()
+            raise
+
+        served = {
+            str(row[0])
+            for row in self.con.execute("SELECT DISTINCT SAB FROM mrconso").fetchall()
+        }
+        absent = [source for source in relevant_sources if source not in served]
+        if absent:
+            logger.warning(
+                "prepare_cache: source(s) %s have no active codes in this database "
+                "and are not served through this connection.",
+                ", ".join(repr(source) for source in absent),
+            )
 
         if create_indexes:
             for ddl in (
@@ -275,6 +326,7 @@ class _EngineState:
         the leading ``source`` column); memoized because the dispatch runs per
         (source, chunk).
         """
+        source = normalize_source(source)
         cached = self._walk_edges_source_cache.get(source)
         if cached is not None:
             return cached
@@ -284,15 +336,90 @@ class _EngineState:
         ).fetchone()
         covered = probe is not None
         if not covered:
-            logger.warning(
-                "mt4ds.walk_edges has 0 rows for source %r — hierarchy ops for "
-                "this source fall back to the raw mrrel path (prepared tables "
-                "are stale or partial; rebuild with `medterm4ds data "
-                "prepare-derived --db <db>`).",
-                source,
-            )
+            from medterm4ds.engines.duckdb.prepared import hierarchy_edge_sources
+
+            if source in hierarchy_edge_sources() and self._raw_hierarchy_rows_exist(source):
+                logger.warning(
+                    "mt4ds.walk_edges has 0 rows for source %r — hierarchy ops for "
+                    "this source fall back to the raw mrrel path (prepared tables "
+                    "are stale or partial; rebuild with `medterm4ds data "
+                    "prepare-derived --db <db>`).",
+                    source,
+                )
+            else:
+                # Either no strategy gives this source hierarchy edges (CVX),
+                # or the release carries no hierarchy rows for it (HCPCS in
+                # UMLS 2026AA): the fallback is the built state of a current
+                # schema, not a stale one.
+                logger.debug(
+                    "mt4ds.walk_edges has no rows for source %r (its source "
+                    "strategy declares no hierarchy, or the release has no "
+                    "hierarchy rows for it); hierarchy ops use the raw mrrel "
+                    "path.",
+                    source,
+                )
         self._walk_edges_source_cache[source] = covered
         return covered
+
+    def _raw_hierarchy_rows_exist(self, source: str) -> bool:
+        """Does the raw relationship table hold a parent/child row in ``source``?
+
+        The walk_edges builders read the parent/child rows of mrrel (REL in
+        PAR/CHD/RB/RN) with both ends in the source. A source can declare a
+        hierarchy and still have no such row in a release (HCPCS in UMLS
+        2026AA), so an empty ``mt4ds.walk_edges`` slice is stale only when
+        this answers yes, and ``$subsumes`` is promised only when it does.
+        The raw tables are read by their qualified names, so neither the
+        ``prepare_cache`` shadow nor a missing prepared schema changes the
+        answer. The probe is a join over mrrel, so it runs once per source.
+
+        When the raw table cannot be read the answer is yes: the caller then
+        keeps its warning, or its promise, instead of dropping it.
+        """
+        source = normalize_source(source)
+        cached = self._raw_hierarchy_cache.get(source)
+        if cached is not None:
+            return cached
+        from medterm4ds.engines.duckdb.prepared import _raw_ref
+
+        try:
+            mrrel = _raw_ref("mrrel", con=self.con)
+            mrconso = _raw_ref("mrconso", con=self.con)
+            probe = self.con.execute(
+                f"SELECT 1 FROM {mrrel} r "
+                f"JOIN {mrconso} child ON child.AUI = r.AUI1 "
+                f"JOIN {mrconso} parent ON parent.AUI = r.AUI2 "
+                "WHERE r.REL IN ('PAR', 'CHD', 'RB', 'RN') "
+                "AND child.SAB = ? AND parent.SAB = ? "
+                "AND child.CODE != parent.CODE LIMIT 1",
+                [source, source],
+            ).fetchone()
+            answer = probe is not None
+        except duckdb.Error:
+            logger.warning(
+                "The raw mrrel table could not be checked for hierarchy rows "
+                "of source %r; treating it as holding them.",
+                source,
+                exc_info=True,
+            )
+            answer = True
+        self._raw_hierarchy_cache[source] = answer
+        return answer
+
+    def has_hierarchy(self, source: str) -> bool:
+        """Does this database hold at least one subsumption edge of ``source``?
+
+        The FHIR facade promises ``$subsumes`` for a code system only when
+        this answers yes. True when ``mt4ds.walk_edges`` has a row for the
+        source; otherwise when the raw relationship table has a parent/child
+        row between two different codes of the source. A source can declare a
+        hierarchy and carry no such row in a release (HCPCS in UMLS 2026AA),
+        and then every ``$subsumes`` answers not-subsumed.
+        """
+        source = normalize_source(source)
+        if self._table_exists("walk_edges") and self._walk_edges_cover_source(source):
+            return True
+        return self._raw_hierarchy_rows_exist(source)
 
     def _invalidate_table_exists_cache(self) -> None:
         """Clear the _table_exists cache. Call after any DDL that may have

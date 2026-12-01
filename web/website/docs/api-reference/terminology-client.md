@@ -16,9 +16,9 @@ terms = mt.connect("data/umls_current.duckdb", memory_profile="low")
 
 ```python
 mt.connect(
-    db_path,
+    db_path=None,
     *,
-    memory_profile="balanced",
+    memory_profile=None,
     memory_limit=None,
     temp_directory=None,
     threads=None,
@@ -27,6 +27,10 @@ mt.connect(
     prepare_cache=False,
     cache_sources=None,
     cache_indexes=False,
+    umls_api_key=None,
+    version="2026AA",
+    cache_dir=None,
+    offline=None,
 ) -> Terminology
 ```
 
@@ -34,8 +38,8 @@ Creates a `Terminology` client backed by `LocalDuckDBEngine`.
 
 | Parameter | Purpose |
 | --- | --- |
-| `db_path` | Local DuckDB database path. Must exist — a nonexistent path raises `RuntimeError` instead of creating an empty database. |
-| `memory_profile` | One of `fast`, `balanced`, or `low`. |
+| `db_path` | Local DuckDB database path, or `None` (the default) for the provisioned lookup database under `~/.medterm4ds/`, which is built on first use. A path that does not exist raises `RuntimeError` instead of creating an empty database. |
+| `memory_profile` | One of `fast`, `balanced`, or `low`. `None` (the default) takes `MEDTERM4DS_MEMORY_PROFILE`, else `fast`. |
 | `memory_limit` | Optional DuckDB memory limit override. |
 | `temp_directory` | Optional DuckDB spill directory. |
 | `threads` | Optional DuckDB thread count. |
@@ -44,6 +48,10 @@ Creates a `Terminology` client backed by `LocalDuckDBEngine`.
 | `prepare_cache` | Creates temporary filtered tables for repeated local work. |
 | `cache_sources` | Optional source list for cache preparation. |
 | `cache_indexes` | Create indexes on prepared temp tables. Defaults to `False` (since 0.0.2). |
+| `umls_api_key` | UTS API key for the one-time build of the provisioned database; `UMLS_API_KEY` from the environment when omitted. |
+| `version` | UMLS release of the provisioned database (`"2026AA"`). |
+| `cache_dir` | Where the provisioned database and search artifacts live; `~/.medterm4ds/` when omitted. |
+| `offline` | `True` never downloads; `None` takes `MEDTERM4DS_OFFLINE`, else online. |
 
 Use the client as a context manager when the connection should close
 automatically:

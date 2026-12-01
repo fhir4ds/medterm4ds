@@ -45,6 +45,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from medterm4ds.core.env import env_str
+from medterm4ds.core.staging import recover_parked_dir, sweep_staging
 from medterm4ds.engines.fhir import system_to_fhir_uri
 
 logger = logging.getLogger(__name__)
@@ -462,6 +464,9 @@ def resolve(cache_root: Path, *, rel: str | None = None) -> tuple[Path, dict]:
     rel = rel or release()
     base = base_dir(cache_root, rel)
     if not is_present(base):
+        # A refresh killed at the swap parks the release in .stale-*.
+        recover_parked_dir(base)
+    if not is_present(base):
         raise AssociationsLayoutError(
             f"associations release {rel} is not present at {base}"
         )
@@ -505,6 +510,10 @@ def download(cache_root: Path, *, rel: str | None = None) -> Path:
         "parquet/**",
         f"naming/{rel}/*",
     ]
+    # A refresh killed at the swap parks the previous release in .stale-*:
+    # put it back (or drop it once superseded), then sweep dead staging dirs.
+    recover_parked_dir(base)
+    sweep_staging(base.parent, f".tmp-{base.name}-")
     tmp = base.parent / f".tmp-{base.name}-{os.getpid()}"
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -520,7 +529,7 @@ def download(cache_root: Path, *, rel: str | None = None) -> Path:
             repo_type="model",
             local_dir=str(tmp),
             allow_patterns=patterns,
-            token=os.getenv("HF_TOKEN"),
+            token=env_str("HF_TOKEN"),
         )
         validate_manifest(_read_manifest(tmp), tmp, rel)
         if not graph_file(tmp, rel).is_file():
@@ -535,7 +544,9 @@ def download(cache_root: Path, *, rel: str | None = None) -> Path:
             base.rename(stale)
         try:
             tmp.rename(base)
-        except Exception:
+        except BaseException:
+            # BaseException, not Exception: a Ctrl-C between the two renames
+            # must put the release back too.
             if stale is not None:
                 stale.rename(base)
             raise

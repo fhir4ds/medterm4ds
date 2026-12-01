@@ -486,16 +486,16 @@ def _ndc_candidates(code: str) -> list[str]:
     return []
 
 
-def _relationship_values(relationship: str) -> list[str]:
-    value = str(relationship or "isa")
-    if value.upper() == "PAR" or value.lower() == "isa":
-        return ["isa", "PAR"]
-    return [value]
-
-
 def _is_isa_relationship(relationship: str | None) -> bool:
-    value = str(relationship or "isa")
-    return value.lower() == "isa" or value.upper() == "PAR"
+    """``isa`` (and its FHIR filter-operator spelling ``is-a``) or ``PAR``."""
+    value = str(relationship or "isa").lower()
+    return value in ("isa", "is-a") or value.upper() == "PAR"
+
+
+def _relationship_values(relationship: str) -> list[str]:
+    if _is_isa_relationship(relationship):
+        return ["isa", "PAR"]
+    return [str(relationship or "isa")]
 
 
 def _source_hierarchy_family(source: str) -> str:

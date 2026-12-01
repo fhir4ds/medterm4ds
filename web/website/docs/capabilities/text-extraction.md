@@ -21,8 +21,8 @@ concepts = mt.extract(
 )
 for c in concepts:
     print(f"  {c.code:12s} {c.display:35s} matched='{c.matched_text}' status={c.status}")
-# → 44054006     Type 2 Diabetes                      matched='T2DM'      status=affirmed
-# → 6809         Metformin                            matched='metformin' status=affirmed
+# → 44054006     Type 2 Diabetes                     matched='T2DM' status=affirmed
+# → 6809         Metformin                           matched='metformin' status=affirmed
 # CKD and chest pain EXCLUDED — negated by ConText
 
 # NLP only: text spans without code resolution (no SapBERT needed)
@@ -69,9 +69,9 @@ Calls both steps. The `format` parameter controls depth:
 
 | `format` | Returns | Requires | Latency |
 |---|---|---|---|
-| `"codes"` (default) | `ExtractedConcept` with resolved codes | medspaCy + NER + SapBERT | ~250ms |
-| `"terms"` | `FilteredSpan` with text spans only | medspaCy + NER only | ~180ms |
-| `"annotated"` | dict: `concepts` + `annotated_text` + `spans` | medspaCy + NER + SapBERT | ~250ms |
+| `"codes"` (default) | `ExtractedConcept` with resolved codes | medspaCy + NER + SapBERT | ~60-80ms |
+| `"terms"` | `FilteredSpan` with text spans only | medspaCy + NER only | ~40ms |
+| `"annotated"` | dict: `concepts` + `annotated_text` + `spans` | medspaCy + NER + SapBERT | ~60-80ms |
 
 Same parameter across all surfaces:
 
@@ -99,8 +99,9 @@ whole batch before embedding (`MEDTERM4DS_EMBED_BATCH_SIZE`, default 64).
 Measured: ~34x vs per-text calls on repeat-heavy drug-label corpora.
 
 ```python
-results = mt.extract([note1, note2, note3], format="codes")
-# results[0] has exactly the shape extract(note1, format="codes") returns
+notes = ["Patient takes metformin 500 mg daily.", "Denies chest pain.", "History of CKD."]
+results = mt.extract(notes, format="codes")
+# results[0] has exactly the shape extract(notes[0], format="codes") returns
 ```
 
 Batched inference shifts span scores at the last float digits (same drift
@@ -120,7 +121,7 @@ fields render as `UNKNOWN` so field positions stay stable:
 ```python
 mt.extract("Patient takes metformin 500 mg daily.", format="annotated",
            annotation_fields=["source_code", "text"])
-# annotated_text: "Patient takes [RXNORM:6809|metformin] [UNKNOWN|500 mg] daily."
+# annotated_text: "Patient takes [RXNORM:6809|metformin 500 mg] daily."
 ```
 
 Available on every surface (comma-separated on wire surfaces):
@@ -149,10 +150,13 @@ medspaCy ConText analyzes the syntactic context around each entity mention:
 Include filtered statuses with parameters:
 
 ```python
+text = "Patient has T2DM. No CKD."
+
 # Include negated mentions (for problem-list-style extraction)
 spans = mt.find_terms(text, include_negated=True)
+# -> T2DM affirmed, CKD negated
 
-# Include historical (for past medical history)
+# Include historical mentions (for past medical history)
 spans = mt.find_terms(text, include_historical=True)
 ```
 
@@ -200,6 +204,6 @@ export MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS=200000
 pip install medterm4ds[extraction]  # adds gliner + medspacy + transformers
 ```
 
-CPU is sufficient — ~250ms/note (medspaCy ~30ms + GLiNER ~120ms + search
-~70ms warm, v0.0.5); optional GPU acceleration via
+CPU is sufficient: about 60-80 ms per note once the models are loaded
+(measured on v0.0.15; the first call pays the model load, about 10 s); optional GPU acceleration via
 [Engine Configuration](../getting-started/engine-configuration.md).

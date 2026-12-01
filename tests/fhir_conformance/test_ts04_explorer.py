@@ -889,8 +889,9 @@ def test_e81_deployment_base_url_scheme_env_var_https(monkeypatch, tmp_path):
         r = client.get("/fhir/metadata")
         body = r.json()
         impl_url = body.get("implementation", {}).get("url", "")
-        assert impl_url == "https://fhir.example.com:443", (
-            f"Expected https://fhir.example.com:443; got {impl_url!r}"
+        assert impl_url == "https://fhir.example.com:443/fhir", (
+            f"Expected https://fhir.example.com:443/fhir (the FHIR service base); "
+            f"got {impl_url!r}"
         )
 
 

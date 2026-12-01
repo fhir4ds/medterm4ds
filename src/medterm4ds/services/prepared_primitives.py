@@ -97,6 +97,77 @@ def same_cui_crosswalk_sql(con) -> tuple[str, str]:
     return "mt4ds.same_cui_edges", ""
 
 
+def same_cui_edge_rows(
+    con,
+    source: str,
+    code_table: str,
+    *,
+    target_sources: Sequence[str] | None = None,
+) -> list[tuple[str, str, str, str, str, str, str]]:
+    """Same-CUI crosswalk edges for one source, ONE ROW PER TARGET CODE.
+
+    EV1505-1: the prepared edge tables hold one row per TARGET ATOM (a code
+    with six active atoms yields six rows), so a reader that maps rows 1:1
+    reports the same target once per atom. Each (code, target_source,
+    target_code) is collapsed here to its preferred atom: the lowest-rank atom
+    in ``mt4ds.best_atoms`` (rank 1 is the lookup answer). Ties break by CUI
+    then AUI, so the choice never depends on row order.
+
+    ``source`` is the UMLS SAB of the input codes; ``code_table`` is a temp
+    table with a ``code`` column; ``target_sources`` is an optional SAB
+    allow-list.
+
+    Returns ``(code, cui, target_source, target_code, target_aui,
+    target_cui, target_tty)`` ordered by code, target_source, target_code.
+
+    The edge filter runs before the rank join (the CTE): with the join in
+    the same query block as the filter, DuckDB built its hash table over
+    the whole 18-million-row ``best_atoms`` on every call, which made each
+    `$translate` about 150 ms slower.
+    """
+    edge_table, match_filter = same_cui_crosswalk_sql(con)
+    params: list[object] = [source]
+    target_filter = ""
+    if target_sources:
+        target_filter = "AND sce.target_source IN (SELECT unnest(?))"
+        params.append(list(target_sources))
+    preferred_join = ""
+    preferred_order = ""
+    if table_exists(con, "best_atoms"):
+        preferred_join = (
+            "LEFT JOIN mt4ds.best_atoms ba "
+            "ON ba.source = e.target_source AND ba.aui = e.target_aui"
+        )
+        preferred_order = "ba.rank NULLS LAST, "
+    return con.execute(
+        f"""
+        WITH edges AS (
+            SELECT sce.code, sce.cui, sce.target_source, sce.target_code,
+                   sce.target_aui, sce.target_cui, sce.target_tty
+            FROM {edge_table} sce
+            WHERE sce.source = ?
+              AND sce.code IN (SELECT code FROM {code_table})
+              {target_filter}
+              {match_filter}
+        )
+        SELECT code, cui, target_source, target_code, target_aui, target_cui, target_tty
+        FROM (
+            SELECT e.code, e.cui, e.target_source, e.target_code,
+                   e.target_aui, e.target_cui, e.target_tty,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY e.code, e.target_source, e.target_code
+                       ORDER BY {preferred_order}e.cui, e.target_aui
+                   ) AS rn
+            FROM edges e
+            {preferred_join}
+        )
+        WHERE rn = 1
+        ORDER BY code, target_source, target_code
+        """,
+        params,
+    ).fetchall()
+
+
 def walk_closure_table(con, max_depth: int, sources: str | Iterable[str] | None = None) -> str | None:
     """Return the bounded parent-walk closure table when it can satisfy depth.
 

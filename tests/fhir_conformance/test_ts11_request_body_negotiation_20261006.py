@@ -119,14 +119,18 @@ class TestQ1XmlRequestBodiesRejected:
         ],
     )
     def test_q11_xml_body_rejected(self, fhir_client, path, body):
-        """Every POST surface rejects application/fhir+xml bodies
-        with 422. WHEN the fix lands (XML body parsing or correct
-        415), flip to the negotiated behavior."""
+        """Every POST surface refuses application/fhir+xml bodies with
+        415 Unsupported Media Type, in an OperationOutcome that names
+        the media type (FHIR R4 http.html §3.1.0.1.9). The server reads
+        JSON bodies only; XML is a response format. Should XML bodies
+        ever be parsed, flip this pin (and q13)."""
         r = fhir_client.post(path, content=body, headers=XML_HEADERS)
-        assert r.status_code == 422, (
+        assert r.status_code == 415, (
             f"XML body now accepted on {path} ({r.status_code}) — "
             "flip this pin (and q13)."
         )
+        assert r.json()["resourceType"] == "OperationOutcome"
+        assert "Unsupported Media Type" in r.text
 
     def test_q12_json_equivalents_all_200(self, fhir_client):
         """Controls: the same logical requests as JSON bodies all
@@ -144,14 +148,14 @@ class TestQ1XmlRequestBodiesRejected:
         assert r2.json()["type"] == "batch-response"
 
     def test_q13_divergence_pinned(self, fhir_client):
-        """THE FINDING: format advertised + response-side supported +
-        request-side rejected. Same logical lookup: JSON 200 vs XML
-        422."""
+        """The advertised `xml` format is a response format: the same
+        logical lookup is JSON 200 vs XML 415. The refusal carries the
+        status the spec names for it."""
         j = fhir_client.post("/fhir/CodeSystem/$lookup", json=JSON_LOOKUP)
         x = fhir_client.post(
             "/fhir/CodeSystem/$lookup", content=XML_LOOKUP, headers=XML_HEADERS
         )
-        assert j.status_code == 200 and x.status_code == 422, (
+        assert j.status_code == 200 and x.status_code == 415, (
             "XML request bodies now honored — flip q11/q13 pins."
         )
 
@@ -172,32 +176,32 @@ class TestRequestBodyNegotiationControls:
         assert r.text.startswith("<?xml")
 
     def test_r11_errors_honor_accept(self, fhir_client):
-        """422 responses render in the Accept-negotiated format even
-        when the request Content-Type was XML."""
+        """The 415 renders in the Accept-negotiated format even when
+        the request Content-Type was XML."""
         r = fhir_client.post(
             "/fhir/CodeSystem/$lookup",
             content=XML_LOOKUP,
             headers={**XML_HEADERS, "Accept": "application/fhir+xml"},
         )
-        assert r.status_code == 422
+        assert r.status_code == 415
         assert "fhir+xml" in r.headers["content-type"]
         assert r.text.startswith("<?xml")
 
     def test_r12_malformed_xml_safe_failure(self, fhir_client):
-        """Malformed XML body → 422 OperationOutcome, never a 500 or
+        """Malformed XML body → 415 OperationOutcome, never a 500 or
         unhandled parser traceback."""
         r = fhir_client.post(
             "/fhir/CodeSystem/$lookup",
             content="<Parameters><broken",
             headers=XML_HEADERS,
         )
-        assert r.status_code == 422
+        assert r.status_code == 415
         assert r.json()["resourceType"] == "OperationOutcome"
 
     def test_r13_empty_and_form_bodies(self, fhir_client):
-        """Empty body and form-encoded body → 422 OperationOutcome
-        (not 500); consistent safe rejection of unsupported
-        encodings."""
+        """Empty JSON body → 422 and form-encoded body → 415, both an
+        OperationOutcome (not 500): consistent safe refusal of a body
+        the operation cannot read."""
         r1 = fhir_client.post(
             "/fhir/CodeSystem/$lookup",
             content=b"",
@@ -210,24 +214,23 @@ class TestRequestBodyNegotiationControls:
             content="system=X&code=Y",
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
-        assert r2.status_code == 422
+        assert r2.status_code == 415
         assert r2.json()["resourceType"] == "OperationOutcome"
 
 
 # Q2 is observed inside q11 responses; explicit pin:
 class TestQ2MisleadingDiagnostic:
     def test_q20_xml_rejection_diagnostic_shape(self, fhir_client):
-        """The 422 for well-formed XML names 'Parameter unknown' — a
-        JSON-parser artifact, not a parameter problem. Rides with
-        Q1's fix (parse or 415 with an accurate reason)."""
+        """The refusal for well-formed XML names the media type. It is
+        no longer the JSON-parser artifact ('Parameter unknown'), which
+        described a parameter problem the request never had."""
         r = fhir_client.post(
             "/fhir/CodeSystem/$lookup",
             content=XML_LOOKUP,
             headers=XML_HEADERS,
         )
-        assert r.status_code == 422
-        text = r.text
-        # current misleading diagnostic present (pin)
-        assert "Input should be a valid dictionary" in text or (
-            "Parameter" in text
-        )
+        assert r.status_code == 415
+        text = r.json()["issue"][0]["diagnostics"]
+        assert "Unsupported Media Type" in text
+        assert "application/fhir+xml" in text
+        assert "Parameter" not in text

@@ -132,6 +132,6 @@ resource = concept_map_to_fhir(
 
 Known source URIs are in `FHIR_CODE_SYSTEMS`. Unknown sources fall back to:
 
-```python
+```text
 urn:medterm4ds:CodeSystem:{SOURCE}
 ```

@@ -35,8 +35,8 @@ Optional (server bind):
 
 | Variable | Default | Description |
 |---|---|---|
-| `MEDTERM4DS_API_HOST` | `127.0.0.1` (local) / `0.0.0.0` (HF Spaces) | Bind host. Docker forces `0.0.0.0` for HF Spaces reachability — see [SECURITY.md](https://github.com/fhir4ds/medterm4ds/blob/main/SECURITY.md) for auth implications. |
-| `MEDTERM4DS_FHIR_API_PORT` | `8001` (local) / `7860` (HF Spaces) | Bind port. HF Spaces requires 7860. |
+| `MEDTERM4DS_API_HOST` | `127.0.0.1` (local) / `0.0.0.0` (HF Spaces) | Bind host. A server name or URL (not a wildcard such as `0.0.0.0`) is also the address advertised in `/fhir/metadata`. Docker forces `0.0.0.0` for HF Spaces reachability — see [SECURITY.md](https://github.com/fhir4ds/medterm4ds/blob/main/SECURITY.md) for auth implications. |
+| `MEDTERM4DS_FHIR_API_PORT` | `8001` (local) / `7860` (HF Spaces) | Bind port, an integer from 1 to 65535 (the server does not start on any other value). HF Spaces requires 7860. |
 
 Optional (data provisioning):
 
@@ -70,7 +70,7 @@ Optional (operational):
 
 | Variable | Default | Description |
 |---|---|---|
-| `MEDTERM4DS_MEMORY_PROFILE` | `low` (in Docker) | DuckDB memory profile (`low`, `balanced`, `high`). |
+| `MEDTERM4DS_MEMORY_PROFILE` | `low` (in Docker) | DuckDB memory profile (`fast`, `balanced`, `low`). |
 | `MEDTERM4DS_DEVICE` | `auto` | torch device for GLiNER/SapBERT inference (`auto`, `cpu`, `cuda`, `cuda:<n>`, `mps`). GPU use in Docker requires the nvidia container runtime; with it, `auto` picks the GPU automatically. |
 | `MEDTERM4DS_EXTRACT_BATCH_SIZE` | `32` | GLiNER inference batch size (sentences per forward pass) when `extract()` is called with a list of texts. |
 | `MEDTERM4DS_EMBED_BATCH_SIZE` | `64` | SapBERT queries per forward pass in canonical search/resolve batches. Raise on large-GPU hosts. |

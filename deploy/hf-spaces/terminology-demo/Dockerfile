@@ -24,11 +24,10 @@ RUN pip install --no-cache-dir -r /app/requirements.txt \
     && pip install --no-cache-dir \
         https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
 
-# medterm4ds v0.0.14 from PyPI (athena Parquet serving, associations
-# widening on all search modes, patient-friendly resolve modes, FHIR
-# unknown-param/valueSet/compose guards, base-install import fix,
-# terminology default release 2026.11.14.2).
-RUN pip install --no-cache-dir "medterm4ds[fhir,search,extraction]==0.0.14"
+# medterm4ds v0.0.15 from PyPI (validated arguments at every boundary,
+# FHIR request-body and advertised-address repairs, stage-then-swap cache
+# repairs, transformers 5.x allowed, terminology default release 2026.11.14.2).
+RUN pip install --no-cache-dir "medterm4ds[fhir,search,extraction]==0.0.15"
 
 # Bake the pinned GLiNER NER weights into the image so /extract needs no
 # runtime download (pinned revision from services/extraction.py).
@@ -51,7 +50,7 @@ ENV MEDTERM4DS_DB=/data/lookup.duckdb \
     DEMO_DB_THREADS=2 \
     DEMO_PROVISION_DATA=true
 
-COPY app.py /app/app.py
+COPY demo_app.py /app/demo_app.py
 COPY startup_data.py /app/startup_data.py
 
 EXPOSE 7860
@@ -59,4 +58,4 @@ EXPOSE 7860
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=5 \
     CMD curl -sf http://localhost:7860/health || exit 1
 
-CMD ["python", "app.py"]
+CMD ["python", "demo_app.py"]

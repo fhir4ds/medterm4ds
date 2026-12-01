@@ -97,7 +97,7 @@ def _memory_limit_string(value: str) -> str:
         return validate_memory_limit(value)
     except ValueError:
         raise argparse.ArgumentTypeError(
-            f"expects a DuckDB size string like 4GB or 512MB, got {value!r}"
+            f"expects a DuckDB size string with a unit, like 4GB or 512MB, got {value!r}"
         ) from None
 
 
@@ -490,11 +490,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _engine_env_defaults() -> dict[str, object]:
+    """Engine knobs as the ``MEDTERM4DS_*`` environment defaults define them.
+
+    The ONE definition of the defaults every ``--db`` command puts on its
+    engine flags (``_add_common_engine_args``) and of the config used by the
+    commands that open the database without carrying those flags (``search``
+    opens it behind ``MEDTERM4DS_DB`` for display canonicalization only), so
+    one operator environment yields one engine budget (QC-464).
+    """
+    return {
+        "memory_profile": env_str("MEDTERM4DS_MEMORY_PROFILE", "balanced"),
+        "memory_limit": _env_memory_limit(),
+        "temp_dir": env_str("MEDTERM4DS_TEMP_DIR"),
+        "threads": env_int("MEDTERM4DS_THREADS", minimum=1),
+        "query_chunk_size": env_int("MEDTERM4DS_QUERY_CHUNK_SIZE", minimum=1),
+    }
+
+
 def _add_common_engine_args(parser: argparse.ArgumentParser, *, db_required: bool = True) -> None:
+    defaults = _engine_env_defaults()
     parser.add_argument(
         "--db",
         required=db_required,
-        default=None if db_required else os.getenv("MEDTERM4DS_DB"),
+        default=None if db_required else env_str("MEDTERM4DS_DB"),
         help=(
             "Path to the UMLS DuckDB database."
             if db_required
@@ -511,7 +530,7 @@ def _add_common_engine_args(parser: argparse.ArgumentParser, *, db_required: boo
     parser.add_argument(
         "--memory-profile",
         choices=tuple(sorted(LOCAL_DUCKDB_MEMORY_PROFILES)),
-        default=env_str("MEDTERM4DS_MEMORY_PROFILE", "balanced"),
+        default=defaults["memory_profile"],
         help=(
             "Named local DuckDB memory profile "
             "(default: $MEDTERM4DS_MEMORY_PROFILE or balanced)."
@@ -520,7 +539,7 @@ def _add_common_engine_args(parser: argparse.ArgumentParser, *, db_required: boo
     parser.add_argument(
         "--memory-limit",
         type=_memory_limit_string,
-        default=_env_memory_limit(),
+        default=defaults["memory_limit"],
         help=(
             "Override DuckDB memory limit (DuckDB size string, e.g. 4GB, 512MB; "
             "default: $MEDTERM4DS_MEMORY_LIMIT)."
@@ -528,7 +547,7 @@ def _add_common_engine_args(parser: argparse.ArgumentParser, *, db_required: boo
     )
     parser.add_argument(
         "--temp-dir",
-        default=env_str("MEDTERM4DS_TEMP_DIR"),
+        default=defaults["temp_dir"],
         help="DuckDB temporary directory (default: $MEDTERM4DS_TEMP_DIR).",
     )
     # QC-466 (MEDIUM): --threads/--query-chunk-size now validate like
@@ -539,13 +558,13 @@ def _add_common_engine_args(parser: argparse.ArgumentParser, *, db_required: boo
     parser.add_argument(
         "--threads",
         type=_positive_int,
-        default=env_int("MEDTERM4DS_THREADS", minimum=1),
+        default=defaults["threads"],
         help="Override DuckDB thread count (default: $MEDTERM4DS_THREADS).",
     )
     parser.add_argument(
         "--query-chunk-size",
         type=_positive_int,
-        default=env_int("MEDTERM4DS_QUERY_CHUNK_SIZE", minimum=1),
+        default=defaults["query_chunk_size"],
         help=(
             "Override local DuckDB internal query chunk size "
             "(default: $MEDTERM4DS_QUERY_CHUNK_SIZE)."
@@ -569,7 +588,7 @@ def _add_patient_friendly_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--batch-size", type=_positive_int, default=5000, help="Codes per resolution batch (default: 5000).")
     parser.add_argument("--fetch-size", type=_positive_int, default=10_000, help="Rows fetched per source-code scan (default: 10000).")
-    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = exact/same-CUI matches only).")
+    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
     parser.add_argument("--limit", type=_positive_int, default=None, help="Optional total code limit (must be >= 1).")
     parser.add_argument(
         "--no-prepare-cache",
@@ -750,7 +769,7 @@ def _add_bulk_hierarchy_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_bulk_patient_friendly_args(parser: argparse.ArgumentParser) -> None:
     _add_bulk_record_args(parser)
-    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = exact/same-CUI matches only).")
+    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
 
 
 def _add_lookup_args(parser: argparse.ArgumentParser) -> None:
@@ -915,14 +934,23 @@ def _add_optimize_args(parser: argparse.ArgumentParser) -> None:
     _add_common_engine_args(parser)
     parser.add_argument("--source", required=True, help="Source vocabulary for all codes.")
     parser.add_argument("--code", action="append", required=True, help="Code to optimize.")
-    parser.add_argument("--relationship", default=None, help="Hierarchy relationship override.")
+    parser.add_argument(
+        "--relationship",
+        default=None,
+        help="Hierarchy relationship (default: isa). 'is-a' is accepted for isa; any other "
+             "value must be a UMLS RELA/REL the source carries in this database.",
+    )
     parser.add_argument(
         "--output-format",
         choices=("compact", "flat"),
         default="compact",
         help="Optimize rule format.",
     )
-    parser.add_argument("--include-codes", action="store_true", help="Include the input code list in the output payload.")
+    parser.add_argument(
+        "--include-codes",
+        action="store_true",
+        help="Include each rule's covered and excluded codes in the output.",
+    )
     parser.add_argument("--output", default=None, help="Optional output path. Defaults to stdout JSON.")
     parser.add_argument(
         "--format",
@@ -954,10 +982,15 @@ def _add_sources_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_sample_codes_args(parser: argparse.ArgumentParser) -> None:
     _add_common_engine_args(parser)
+    # No argparse default: the service samples the standard inventory as far
+    # as this database carries it. A literal default here was an explicit
+    # list, and a database built from part of UMLS failed on every source
+    # it lacks.
     parser.add_argument(
         "--sources",
-        default=",".join(DEFAULT_INVENTORY_SOURCES),
-        help="Comma-separated source vocabularies.",
+        default=None,
+        help="Comma-separated source vocabularies. Defaults to the standard "
+        "inventory, as far as this database carries it.",
     )
     parser.add_argument(
         "--per-source",
@@ -1105,7 +1138,7 @@ def _validate_cli_max_depth(
     # the DB, and raised the service ValueError inside
     # write_checkpointed_rows AFTER a 0-byte output artifact existed (the
     # QC-377 validate-before-filesystem family). Patient-friendly keeps 0
-    # ("exact/same-CUI only"); mapping keeps 0 ("no ancestor walk").
+    # ("no hierarchy walk"); mapping keeps 0 ("no ancestor walk").
     max_depth = getattr(args, "max_depth", None)
     if max_depth is None:
         return
@@ -1122,13 +1155,16 @@ def _validate_cli_max_depth(
         )
     if max_depth == 0 and warn_on_zero:
         # patient_friendly surface: max_depth=0 silently skips the broader
-        # walk. The service now logs a WARNING, but for the CLI bulk path
-        # the WARNING may be missed — surface it on stderr too so operators
-        # building conceptmap exports see the degraded run.
+        # walk (the hierarchy fallback). The service logs a WARNING, but for the CLI
+        # bulk path the WARNING may be missed — surface it on stderr too so
+        # operators building conceptmap exports see the degraded run. The
+        # RxNorm group/ingredient ladder does not read max_depth and still
+        # answers (QC-04 EV1511-1).
         import sys
         print(
-            "Warning: --max-depth 0 skips the broader walk; only "
-            "exact/same_cui matches will be returned.",
+            "Warning: --max-depth 0 skips the broader walk (hierarchy "
+            "fallback); only exact/same_cui matches and the RxNorm "
+            "group/ingredient ladder will be returned.",
             file=sys.stderr,
         )
 
@@ -1886,10 +1922,26 @@ def run_text_search(args: argparse.Namespace) -> int:
     con = None
     db_path = os.getenv("MEDTERM4DS_DB")
     if db_path and Path(db_path).exists():
+        import duckdb
+
         try:
             con = _connect_read_only(Path(db_path))
-            engine = LocalDuckDBEngine(con, config=_local_duckdb_config_from_args(args))
-        except Exception as exc:  # best-effort: canonical displays, not correctness
+            # EV1517-1: the search parser carries no engine flags, so the
+            # config comes from the MEDTERM4DS_* defaults. Reading it off
+            # ``args`` raised AttributeError, the broad except below swallowed
+            # it, and every intelligent search shipped raw index displays.
+            engine = LocalDuckDBEngine(
+                con,
+                config=_local_duckdb_config_from_args(
+                    argparse.Namespace(**_engine_env_defaults())
+                ),
+            )
+        except (duckdb.Error, OSError, RuntimeError, ValueError, SystemExit) as exc:
+            # Best effort: canonical displays, not correctness. An unopenable
+            # database costs the preferred terms and nothing else (search
+            # reads the indexes). SystemExit is _connect_read_only's own
+            # invalid-file envelope (EV07-QA-01). Programming errors
+            # (AttributeError, TypeError, ...) are not caught here.
             print(
                 f"Warning: could not open {db_path} for display "
                 f"canonicalization ({exc}); serving raw index displays.",

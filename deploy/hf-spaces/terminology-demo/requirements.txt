@@ -1,6 +1,6 @@
 # terminology-demo Space dependencies.
-# medterm4ds itself is pip-installed (see Dockerfile) from the PUBLIC
-# GitHub repo at a pinned commit, with the fhir/search/extraction extras.
+# medterm4ds itself is pip-installed (see Dockerfile) from PyPI at a pinned
+# version, with the fhir/search/extraction extras.
 #
 # search: torch CPU + faiss + transformers (SapBERT weights come from the
 #         terminology release volume/download, never baked)

@@ -76,9 +76,8 @@ medterm4ds extract "65yo M with T2DM on metformin" --format terms
 
 | Step | Latency (CPU) |
 |---|---|
-| medspaCy pipeline | ~30ms |
-| NER model | ~150ms |
-| SapBERT search (per span) | ~70ms warm (v0.0.5) |
-| **Total (typical note)** | **~250ms** |
+| NER pipeline (medspaCy + GLiNER) | ~40ms |
+| SapBERT search for the note | ~20-40ms |
+| **Total (typical note, models loaded)** | **~60-80ms** |
 
 No GPU required.

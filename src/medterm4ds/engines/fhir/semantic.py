@@ -154,8 +154,13 @@ class SemanticSearchEngine:
                 # legacy operator dirs without a manifest remain None.
                 pass
 
-            from transformers import AutoModel, AutoTokenizer
+            # Opt-in pool sizing (MEDTERM4DS_NATIVE_THREADS): applied before
+            # the native libs load so the pin precedes their pools (see
+            # core/runtime.py).
+            from medterm4ds.core.runtime import apply_thread_pinning
 
+            apply_thread_pinning()
+            from transformers import AutoModel, AutoTokenizer
             self._tokenizer = AutoTokenizer.from_pretrained(str(self._model_dir))
             self._model = AutoModel.from_pretrained(str(self._model_dir))
             self._model.eval()

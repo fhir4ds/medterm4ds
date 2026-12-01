@@ -18,32 +18,46 @@ result = terms.resolve("ICD10CM", "E11")
 print(result.status)      # "active"
 print(result.resolved.code)  # "E11"
 
-# NDC (drug package code)
-result = terms.resolve("NDC", "0002-0821-01")
-print(result.resolved.source)  # "RXNORM"
-print(result.resolved.code)    # "860975"
+# NDC (drug package code): any common NDC format, answered with its RxNorm code
+result = terms.resolve("NDC", "00002-6885-30")
+print(result.status)            # "ndc_resolved"
+print(result.resolved.source)   # "RXNORM"
+print(result.resolved.code)     # "2588561"
 
-# Obsolete code → replacement
-result = terms.resolve("ICD10CM", "OLD_CODE")
-print(result.status)  # "obsolete"
-print(result.replacements)  # [CodeRef(...)]
+# A retired code that another code replaced (LOINC 1009-0 was mapped to 1007-4)
+result = terms.resolve("LNC", "1009-0")
+print(result.status)                    # "replaced"
+print(result.resolved.code)             # "1007-4"
+print(result.replacement_relationship)  # "mapped_to"
+
+# A retired code with no known replacement keeps its own record
+result = terms.resolve("RXNORM", "128793")   # Vicodin
+print(result.status)                         # "historical"
 ```
+
+Outputs above were measured on the UMLS 2026AA database.
 
 ## Resolution statuses
 
 | Status | Meaning |
 |---|---|
 | `active` | Code is current and valid |
-| `historical` | Code was valid but has been superseded |
-| `obsolete` | Code is no longer in use; replacements may be available |
+| `ndc_resolved` | An NDC that RxNorm lists, answered with its RxNorm code |
+| `historical` | The code is retired or suppressed and no single replacement is known; it resolves to its own record |
+| `replaced` | The code was superseded and one replacement is known: `resolved` is that replacement |
+| `ambiguous` | More than one replacement is known; `candidates` lists them and nothing is resolved |
 | `not_found` | Code does not exist in the source |
 
 ## NDC resolution
 
-NDC (National Drug Code) inputs are automatically resolved to RxNorm codes through RxNorm attributes in `MRSAT.RRF`. The resolver:
-1. Normalizes the NDC format (11-digit, hyphenated, etc.)
-2. Looks up in `mrsat` (UMLS attributes)
+NDC (National Drug Code) inputs are resolved to RxNorm codes through the NDC
+attributes RxNorm carries in `MRSAT`. The resolver:
+1. Normalizes the NDC format (11-digit, hyphenated 5-4-2 or 4-4-2, etc.)
+2. Looks the normalized value up in `mrsat` (`SAB = 'RXNORM'`, `ATN = 'NDC'`)
 3. Returns the corresponding RxNorm code
+
+Only NDCs that RxNorm lists resolve; any other NDC answers `not_found`
+(`match_type = "invalid_ndc"` when it is not a well-formed NDC).
 
 Resolution output identifies the original NDC, the normalized NDC11, the RxNorm
 target code, the status, and the resolution route.
@@ -52,9 +66,9 @@ NDC handling matters for historical medication data. Some NDCs are obsolete,
 package-specific, or reused across source releases, so downstream drug analysis
 should preserve both the resolved RxCUI and the original NDC.
 
-## Working with obsolete codes
+## Working with retired codes
 
-Historical data often contains obsolete or suppressed codes. Resolution can
+Historical data often contains retired or suppressed codes. Resolution can
 return active exact matches, historical exact matches, replacement targets,
 ambiguous replacements, missing codes, and NDC-to-RxCUI resolutions.
 
@@ -71,6 +85,6 @@ useful, but they are not always clinically equivalent.
 Every resolution carries `matched_via` provenance — the exact steps the resolver took, including match type and depth. Useful for audit trails and debugging.
 
 ```python
-print(result.matched_via.to_dict())
-# → {"strategy": "ndc_lookup", "steps": [...]}
+print(terms.resolve("LNC", "1009-0").matched_via.to_dict())
+# → {"strategy": "historical_replacement", "steps": [...]}
 ```

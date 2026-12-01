@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import cast
 
 from medterm4ds.core.models import CodeRef, CodeRelation
+from medterm4ds.core.normalize import validate_code_nonempty, validate_source_sab
 from medterm4ds.engines.base import HierarchyDirection, HierarchyEngine
 
 _DIRECTION_ALIASES = {
@@ -56,6 +57,13 @@ def get_code_relations(
         item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
         for item in codes
     ]
+    # EV1507-1 (MEDIUM): the two canonical guards every other (source, code)
+    # service applies (QC-422/414/431). An empty or URI-form source, or an
+    # empty code, is a caller error, not an empty walk: before this the engine
+    # answered [] and warned that the prepared tables were stale for source ''.
+    for ref in normalized:
+        validate_source_sab(ref.source)
+        validate_code_nonempty(str(ref.code))
     return engine.get_code_relations(
         normalized,
         direction=normalized_direction,

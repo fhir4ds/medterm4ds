@@ -5,6 +5,9 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -190,6 +193,60 @@ class TestProvenanceAndRefresh:
         ]
 
 
+    def test_refresh_mid_swap_failure_leaves_no_family_missing(
+        self, monkeypatch, tmp_path
+    ):
+        """Each family's previous copy was deleted just before its new copy
+        was moved into place. A failure at that move left the family
+        missing until the next successful refresh; the family now gets its
+        previous copy back."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        _reload_search(monkeypatch, revision="vM-keep")
+        import medterm4ds.core.artifact_cache as ac
+
+        root = tmp_path / ".cache" / "medterm4ds" / "vM-keep"
+        import huggingface_hub
+
+        generation = ["old"]
+
+        def fake_snapshot(*, local_dir, allow_patterns, **kw):
+            for pattern in allow_patterns:
+                sub = Path(local_dir) / pattern.rstrip("/*")
+                sub.mkdir(parents=True, exist_ok=True)
+                (sub / f"{generation[0]}.bin").write_bytes(b"x")
+            return local_dir
+
+        monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot)
+
+        ac.cache_refresh(revision=None)  # a complete cache to refresh over
+        families = sorted(
+            name for name in os.listdir(root)
+            if (root / name).is_dir() and not name.startswith(".")
+        )
+        generation[0] = "new"
+        real_replace = os.replace
+        calls = []
+
+        def flaky_replace(src, dst):
+            calls.append(dst)
+            if len(calls) == 2:
+                raise OSError("simulated kill mid-swap")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(ac.os, "replace", flaky_replace)
+        with pytest.raises(OSError, match="simulated kill mid-swap"):
+            ac.cache_refresh(revision=None)
+        assert len(families) >= 2
+        swapped, kept = [], []
+        for name in families:
+            files = sorted(p.name for p in (root / name).iterdir())
+            assert files in (["new.bin"], ["old.bin"]), (name, files)
+            (swapped if files == ["new.bin"] else kept).append(name)
+        # The first family landed; the one whose move failed and every
+        # family after it keep their previous copy.
+        assert len(swapped) == 1 and len(kept) == len(families) - 1
+        assert not [p for p in root.iterdir() if p.name.startswith(".stale-")]
+
     def test_refresh_download_failure_preserves_cache(self, monkeypatch, tmp_path):
         """EV07-QA-01: a failing snapshot_download must leave the existing
         families and provenance marker untouched (delete-first was the
@@ -355,6 +412,80 @@ class TestProvenanceAndRefresh:
         assert not [
             p for p in base.parent.iterdir() if p.name.startswith(".stale-")
         ]
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+    def test_interrupted_terminology_refresh_keeps_the_active_release(
+        self, monkeypatch, tmp_path, interrupt
+    ):
+        """A Ctrl-C during the multi-GB download raises a BaseException.
+        The restore path caught ``Exception`` only, so the release stayed
+        renamed to ``.stale-*`` and nothing was active afterwards."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.setenv("MEDTERM4DS_LAYOUT", "terminology")
+        monkeypatch.setenv("MEDTERM4DS_TERMINOLOGY_RELEASE", "2099.01.01.2")
+        _reload_search(monkeypatch, revision="vT-int")
+        import medterm4ds.core.artifact_cache as ac
+        import medterm4ds.core.terminology as term
+        import medterm4ds.services.search as search_mod
+
+        root = search_mod._terminology_root()
+        base = term.base_dir(root)
+        base.mkdir(parents=True)
+        (base / "good.txt").write_text("good release")
+
+        def interrupted(dl_root):
+            raise interrupt()
+
+        monkeypatch.setattr(term, "download", interrupted)
+        with pytest.raises(interrupt):
+            ac.cache_refresh(terminology=True)
+        assert (base / "good.txt").read_text() == "good release"
+        assert not [
+            p for p in base.parent.iterdir() if p.name.startswith(".stale-")
+        ]
+
+    def test_refresh_recovers_a_killed_refresh_before_detecting_the_layout(
+        self, monkeypatch, tmp_path
+    ):
+        """After a refresh was killed mid-download no release is active.
+        An auto-layout ``cache_refresh()`` used to read that as "no
+        terminology layout" and refresh the legacy families instead; it
+        must put the stranded release back first, then refresh it."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.setenv("MEDTERM4DS_TERMINOLOGY_RELEASE", "2099.01.01.3")
+        _reload_search(monkeypatch, revision="vT-recover")
+        import medterm4ds.core.artifact_cache as ac
+        import medterm4ds.core.terminology as term
+        import medterm4ds.services.search as search_mod
+
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        root = search_mod._terminology_root()
+        base = term.base_dir(root)
+        base.mkdir(parents=True)
+        (base / "manifest.json").write_text("{}")
+        stale = base.parent / f".stale-{base.name}-{dead.pid}"
+        base.rename(stale)
+
+        import huggingface_hub
+
+        def no_legacy_refresh(**_kwargs):
+            raise AssertionError("the stranded terminology release was not recovered")
+
+        monkeypatch.setattr(huggingface_hub, "snapshot_download", no_legacy_refresh)
+        refreshed = []
+
+        def fake_download(dl_root):
+            refreshed.append(dl_root)
+            return types.SimpleNamespace(
+                repo_id="fhir4ds/terminology", release="2099.01.01.3",
+                base=base, space_id="esp_x",
+            )
+
+        monkeypatch.setattr(term, "download", fake_download)
+        report = ac.cache_refresh()
+        assert report["layout"] == "terminology"
+        assert refreshed == [root]
 
 
 class TestCacheInfo:

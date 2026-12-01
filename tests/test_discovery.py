@@ -188,8 +188,15 @@ def test_unknown_sources_raise_instead_of_silent_empty(engine):
         get_source_stats(engine=engine, sources=["NOSUCHSOURCE"])
     with pytest.raises(ValueError, match="not found in this database"):
         sample_source_codes(engine=engine, sources=["NOSUCH"])
-    with pytest.raises(ValueError, match="not found in this database"):
+    # A URI-form source is rejected before the lookup, with the SAB diagnostic
+    # every source-bearing tool emits (EV1525-9); it used to be reported as
+    # 'not found in this database' with the URI upper-cased.
+    with pytest.raises(ValueError, match="looks like a URI/OID"):
         get_source_stats(engine=engine, sources=["http://snomed.info/sct"])
+    with pytest.raises(ValueError, match="looks like a URI/OID"):
+        sample_source_codes(engine=engine, sources=["http://snomed.info/sct"])
+    with pytest.raises(ValueError, match="looks like a URI/OID"):
+        search_names("diabetes", engine=engine, sources=["http://snomed.info/sct"])
 
 
 def test_get_code_ttys_rejects_empty_code_and_uri_source(engine):

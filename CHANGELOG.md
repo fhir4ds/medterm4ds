@@ -7,6 +7,444 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.15] - 2026-11-30
+
+### Added
+
+- **Opt-in thread-pool pinning**: `MEDTERM4DS_NATIVE_THREADS=N` pins the
+  torch (intra- and inter-op) and faiss thread pools, sizes the DuckDB
+  connections medterm4ds opens itself, and forwards the value to
+  `OMP_NUM_THREADS` / `MKL_NUM_THREADS` / `OPENBLAS_NUM_THREADS`. Unset or
+  `0` pins nothing, as before the knob existed. It bounds thread
+  oversubscription when several processes share a machine; it is not a
+  stability measure (it costs wall time: ~45% in one benchmark with three
+  concurrent legs). Separate from `MEDTERM4DS_THREADS`, which sizes DuckDB
+  for the bundled apps.
+
+### Changed
+
+- **`transformers` 5.x allowed** (`>=4.30.0,<6`, was `<5`), gated on the
+  full suite before the change. The old cap came from gliner 0.2.27, whose
+  extraction scores collapsed on transformers 5 [287f00e]; gliner 0.2.30
+  does not. Tested: search, hybrid, canonical and API on transformers
+  5.15.0 / torch 2.7.1 / faiss-cpu 1.14.3 / numpy 2.2.6 /
+  huggingface-hub 1.27.0 (Python 3.10); extraction on transformers 5.15.0
+  + gliner 0.2.30 (Python 3.13, spaCy 3.8; full suite 9,567 passed,
+  0 failed); and the full suite on transformers 5.20.2, the version a
+  fresh install resolves today under `<6`, with gliner 0.2.30 /
+  huggingface-hub 2.5.0 / tokenizers 0.23.3 (Python 3.13; 9,576 passed,
+  0 failed). uv.lock changes only in the specifier: it still resolves
+  transformers 4.57.6 + gliner 0.2.28.
+
+### Fixed
+
+- **An empty `HF_TOKEN` no longer breaks Hugging Face downloads.** The
+  value was passed to the hub raw, so `HF_TOKEN=""` became the token `""`
+  and went on the wire as `Authorization: Bearer ` (nothing after the
+  space). huggingface-hub 0.x sent it; huggingface-hub 1.x (the line
+  transformers 5 requires) rejects it on every request, so a fresh install
+  could not provision its models and `$search` answered 503. Typical
+  trigger: a CI pipeline that injects an unset secret as an empty string
+  (`HF_TOKEN: ${{ secrets.HF_TOKEN }}` in a fork). Empty now means no
+  token. [5cf7431]
+- **An interrupted `data cache-refresh --terminology` no longer leaves no
+  active release.** The refresh renames the active release to
+  `.stale-<release>-<pid>` before its multi-GB download and renamed it back
+  only from an `except Exception` handler, so a Ctrl-C (KeyboardInterrupt)
+  or a kill left nothing active: the next search fell back to the legacy
+  layout (a `ManifestError` against the serving embedding space) or started
+  the whole download again. The release is now put back on any exit, and
+  readers (`terminology.resolve`, `terminology.download`, and the refresh's
+  own layout detection) first restore a release left by a refresh whose
+  process no longer exists, dropping that refresh's partial download. A
+  refresh that is still running is left alone. On Windows a leftover is
+  never restored (the process check is POSIX-only).
+- **Extraction installs on Python <= 3.11.** The extras that pull in
+  medspacy (`extraction`, `all`, `dev`) now pin
+  `numpy<2; python_version < "3.12"`. medspacy resolves spaCy 3.7 there,
+  whose wheels are built against NumPy 1.x, and a resolver that maximizes
+  NumPy pairs it with thinc 8.2.4, the last release that does not cap
+  NumPy: consistent on paper, but `import medspacy` fails at runtime with
+  "numpy.dtype size changed". With the pin a fresh resolution takes numpy
+  1.26.4 and thinc 8.2.5. Extraction tests (313) pass on Python 3.10 with
+  transformers 5.15.0 / torch 2.7.1 / faiss-cpu 1.14.3 / gliner 0.2.30.
+  uv.lock changes only NumPy below 3.12 (1.26.4); 3.12 and up keep 2.4.6.
+- **A failed `data prepare-derived` is no longer reported as current.** The
+  command recorded the prepared-schema version in the manifest before it
+  built the tables, and `--replace` drops the previous schema first. A
+  builder that failed, or a run that was killed, left a half-built schema
+  whose manifest said it was up to date, so the runtime enabled the
+  prepared paths on it. The version is now written only after every table
+  was built. Until then the manifest carries a `building:` marker, which
+  the runtime reads as stale: prepared paths stay off and one warning says
+  to rebuild. [28a4977]
+- **A blank `MEDTERM4DS_SOURCES` no longer starts a server with no
+  sources.** `MEDTERM4DS_SOURCES=""` (a CI pipeline that injects an unset
+  variable as an empty string) or `","` gave the MCP, API and FHIR servers
+  an empty source list: the cache was built with nothing in it and every
+  lookup answered not-found, with no error. A blank value now means the
+  default inventory. [84cb35b]
+- **A failed `prepare_cache` no longer leaves a half-built cache.** When a
+  statement failed midway (for example out of memory while building the
+  relationship table), the new code table and an empty relationship table
+  stayed in place: lookups kept answering, every hierarchy answer was
+  silently empty, and a retry failed with "mrconso already exists" instead
+  of the real cause. The temporary tables are now removed on any exit and
+  the cause is raised again. `prepare_cache` also normalizes source names
+  (`snomed` is `SNOMEDCT_US`), refuses an empty list, warns about a
+  requested source that has no codes in the database, and defaults to the
+  same inventory as the servers, so ATC is served through it. [15ec179,
+  680a401]
+- **A blank `MEDTERM4DS_*` pin means unset.** An exported-but-empty
+  variable was read as an empty value by the pins that did not go through
+  the shared helpers. `MEDTERM4DS_HF_REVISION=""` made the cache directory
+  the cache root, so an artifact cache from before revisions had
+  directories was used as if it were a revision, without the warning that
+  exists for it, and the terminology release was never fetched.
+  `MEDTERM4DS_HOME=""` moved the database cache to the working directory,
+  `MEDTERM4DS_LAYOUT=""` turned the terminology layout off, a blank memory
+  profile failed the servers at startup, and a blank
+  `MEDTERM4DS_FHIR_API_PORT`, `MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS` or
+  `MEDTERM4DS_NER_THRESHOLD` crashed the import. All of these now read as
+  unset. `MEDTERM4DS_NER_MODEL_REVISION` keeps its meaning: empty disables
+  the pin. [7586cd0]
+- **Staging directories left by killed downloads are removed.** Every
+  download stages into a directory named with its process id. A killed
+  process cannot remove its own, and nothing else did, so each one stayed
+  on disk (a partial model download is gigabytes). The split-layout
+  download also left its staging directory behind on an ordinary failure.
+  Each download now removes the staging directories of processes that no
+  longer exist before creating its own, and cleans up its own on failure.
+  The associations and athena snapshots get the recovery the terminology
+  release already had: a release parked by a refresh that was killed is
+  put back by the next reader. A parked terminology release that is
+  superseded is removed instead of staying behind as an orphan, and a unit
+  name containing glob characters is now found. [56f7902]
+- **`optimize` checks its `relationship` argument.** Any string was
+  accepted and echoed in the result. Only `isa` selects a hierarchy, so
+  `is-a` (the FHIR spelling) and any typo returned every input code as its
+  own rule with reduction 0.0, which looks like an input without a
+  hierarchy. `is-a` is now accepted for `isa`; any other value must exist
+  as a relationship of the source in the database, otherwise it is a
+  `ValueError` that names the value. The CLI help and the MCP and REST
+  descriptions say so. [2e9d4a5, 8a45dda, bf424b0]
+- **`optimize` reports input codes that are not in the source.** Such a
+  code (a typo, or a code with a space around it) is kept as its own
+  include rule, because an optimizer must not drop a code; it now also
+  logs one warning that names the codes. The result is unchanged.
+  [b1cc31d]
+- **Engine settings.** `memory_limit` without a unit (`512`) was accepted
+  and failed when the connection opened, with a DuckDB parser error; it is
+  now a `ValueError` at the boundary. A `temp_directory` that contains an
+  apostrophe opened the connection instead of failing on the malformed
+  statement. [9bb9b20, bcaa9cc]
+- **Mappings report each same-CUI target code once.** The prepared
+  crosswalk tables hold one row per target atom, and every reader mapped
+  rows one to one. A target concept with six active atoms (ICD-10-CM E11
+  to SNOMEDCT_US 44054006) came back as six identical mappings, `$translate`
+  emitted six identical matches, and `max_results_per_code` was spent on
+  duplicates. [f5bc8e0]
+- **A historical lookup keeps the atom's term type.** A lookup with
+  `resolve_mode="historical"` returned `tty=None` for an obsolete atom that
+  has one (the RxNorm brand 128793, "Vicodin", TTY BN). [0898e04]
+- **`bytes` is rejected as a code.** `lookup("SNOMEDCT_US", b"44054006")`
+  was accepted as a sequence of codes and answered with one not-found row
+  per byte. It now raises `TypeError`, as an integer code already did.
+  [e6f84e9]
+- **The source labels `ICD-10-CM` and `ICD-10-PCS` are accepted.** The
+  official hyphenated spellings were missing from the label map, so they
+  were silent not-founds on the Python surface while the FHIR surface
+  accepted the canonical URIs. [7074e45]
+- **The hierarchy service rejects empty and URI-form sources and empty
+  codes.** It answered a success-shaped `[]` where lookup, mapping and
+  patient-friendly raise, and logged "prepared tables stale" for the
+  source `''`. An unknown but well-formed source still answers `[]`.
+  [0b53b2b]
+- **`$lookup` survives a malformed patient-friendly baseline file.** A
+  well-formed JSON file whose top level is not an object was reported as
+  loaded at startup, and every `$lookup` for that code system then failed
+  with a text/plain 500. A non-string `canonical_system`, `name` or `tty`
+  in an entry did the same. The loader now requires a code-to-entry object
+  and otherwise reports the source as missing, with a warning that names
+  the file. [332d0eb]
+- **`patient_friendly` says what `max_depth=0` still returns.** `max_depth`
+  bounds the broader-hierarchy walk only. The RxNorm group/ingredient
+  ladder does not read it, so an RxNorm brand still answers at match depth
+  3. The service warning, the CLI warning and both help strings promised
+  "exact/same-CUI matches only". Wording only; no behaviour change.
+  [4101cee]
+- **`Terminology.search` forwards the caller's filters.** `tty_filters` was
+  dropped, so a caller asking for preferred terms got unfiltered rows with
+  no signal, and an explicitly empty `sources` was turned into "every
+  vocabulary". An empty `sources` now raises as the service does. A TTY
+  filter together with an intelligent mode (`lexical`, `semantic`,
+  `hybrid`, `canonical`) raises: those modes match codes, not atoms.
+  [41f3b3c]
+- **Unknown result types are rejected in every search mode.** Lexical,
+  semantic and hybrid search intersected unknown names away and returned
+  an empty result, so `result_types=["bogus"]` was indistinguishable from
+  "no match" while canonical mode raised. One request drew opposite
+  verdicts on `$search`: 200 with `total=0` on lexical and hybrid, 400 on
+  canonical. All modes now raise a `ValueError` that names the valid
+  types. [713d74f]
+- **`medterm4ds search` canonicalizes displays when `MEDTERM4DS_DB` is
+  set.** The engine settings were read from arguments the search parser
+  does not define; the error was swallowed and results shipped the raw
+  index display, which is the matched atom text (several codes all read
+  "Metformin"). [de7f07b]
+- **LOINC surrogate codes stay out of name search.** `MTHU*` codes are
+  UMLS-assigned stand-ins for unpublished LOINC parts, not LOINC codes.
+  The implicit `http://loinc.org/vs` expansion already excluded them;
+  name search still offered them, so 8 of the first 100
+  `$expand?filter=creatinine` results were not LOINC codes. Other
+  vocabularies' `MTHU` codes are untouched. [c5b60fb]
+- **TTY filters are validated.** `tty_filters=[]`, `[""]` or `" , "`
+  silently returned unfiltered results, and an unknown TTY returned an
+  empty result that looked like "no match". A filter with no non-blank
+  entry now raises `ValueError`, and so does a filter none of whose TTYs
+  exist in the database (the error names them). A TTY that exists but not
+  in the selected vocabularies is still a real empty result. [c743d02]
+- **Discovery validates its arguments.** An explicitly empty source filter
+  (`sources=[]`, `""`, `" , "`) returned an empty result where an unknown
+  source raises. A source given as a FHIR URI or OID got a generic "not
+  found"; the message now says a UMLS source abbreviation is expected. A
+  float, boolean, string or `None` passed as `query`, `limit` or
+  `per_source` was compared or failed deeper down; it now raises
+  `TypeError` at the boundary. This covers source stats, sample codes,
+  name search and cross-reference. [b1784e8]
+- **`discover` and `cross_reference` validate their arguments.**
+  `cross_reference(to_sources=[])` fell through to the default targets, an
+  unknown `from_source` returned an empty success, and `mode=None`
+  crashed. `discover` accepted a float `depth` or `limit`, and an unknown
+  code came back as the root of the result as if it existed; the root is
+  now the usual missing-code shape (null fields) with no descendants.
+  [31e385f]
+- **Sources without hierarchy rows are no longer called stale.** The
+  prepared-table gate logged "stale or partial; rebuild" on every hierarchy
+  call for CVX, whose strategy declares no hierarchy, and for HCPCS, which
+  declares one but has no hierarchy rows in UMLS 2026AA. Rebuilding cannot
+  add rows to either. The warning now fires only when the raw relationship
+  table holds hierarchy rows for the source that the prepared table lacks.
+  [6d4d22d]
+- **One over-long mention no longer fails the whole `extract` call.** A
+  mention longer than the search query limit (a pasted URL or blob that
+  the model typed as an entity) raised the search layer's query-length
+  error for the whole document: Python raised, and FHIR `$extract`
+  answered 400 for a text well under its own size cap. Such a span cannot
+  resolve and is now dropped like any other unresolved mention. [072b322]
+- **`result_types` is a hard filter in every extraction mode.** In the
+  lexical, semantic and hybrid modes a `result_types` made only of names
+  the category indexes cannot serve (`drug_class`, `symptom`, `vital`) was
+  intersected to an empty set and the filter silently skipped:
+  `result_types=["vital"]` returned drugs and diagnoses. Such a request
+  now raises `ValueError` naming the served categories, as the search
+  surface does. [af665cb]
+- **`extract` validates per-call `ner_labels`.** An empty list reached the
+  model as its own `IndexError` on Python and MCP, and a blank label was
+  accepted and left the mention's vocabulary unconstrained. The labels
+  must now be a non-empty list of non-blank strings. `None` keeps the
+  pipeline defaults and a bare string is the single-label form. [b2d1961]
+- **The default code sample works on a partial database.** `sample_codes()`
+  with no sources (Python, MCP, REST and the CLI) asked for the whole
+  standard inventory and failed on every source the database lacks
+  (`source(s) not found in this database: 'HCPCS', 'CVX', 'ATC'`), for
+  example on a database built from part of UMLS. It now samples the
+  standard inventory as far as the database carries it, and a database
+  with none of it from every source it has. An explicit `sources` list is
+  checked as before.
+- **The athena `$translate` answer names its target system.** Through
+  `urn:medterm4ds:athena-conceptmap` each match carried `"system": "ATHENA"`
+  in `match.concept`: an internal label, not a system URI. The map translates
+  to `urn:athena:concept-id`, and the match now says so.
+- **Cache and download repairs.** The interrupted-refresh recovery parsed
+  the process id in a leftover's name with `str.isdigit()`, which is true
+  for characters such as a superscript two that `int()` rejects, so such a
+  directory next to an absent release aborted the recovery [575acda]. A
+  blank string passed as the explicit athena token reached the hub as a
+  malformed `Authorization` header on huggingface_hub 1.x [bba3f34]. The
+  opt-in thread pin ran after `from gliner import GLiNER` had already
+  loaded torch, so the variables it exports arrived too late for the
+  OpenMP runtime that import had started [2094cbb].
+- **The FHIR API answers an unreadable request body with a 400, never a
+  500.** A `Parameters` body with `parameter: 5` or `parameter: null`, a
+  parameter `name` that is not a string, `codeableConcept.coding: 5`, a
+  `$closure` coding whose `system` or `code` is a number, or a `$expand`
+  compose block with a null or non-string `system` reached the client as a
+  bare `500 Internal Server Error` (`text/plain`), and the batch endpoint
+  turned each into a per-entry 500. Every reader now goes through one
+  boundary: such a member reads as absent and the request follows the
+  operation's own missing-parameter path, a 400 `OperationOutcome`; a
+  compose `system` that is not a string is a 400 that names the element.
+  [2126e06]
+- **`/fhir/metadata` advertises the address clients can call.** The
+  advertised address is now the FHIR service base URL,
+  `<scheme>://<host>:<port>[/prefix]/fhir`. Before, the HF Space (bound to
+  `0.0.0.0`) advertised `http://0.0.0.0:7860`, a deployment behind an https
+  proxy advertised the http scheme of the internal request,
+  `implementation.url` stopped at the host although every REST interface
+  lives under `/fhir`, and `TerminologyCapabilities.url` pointed at a path
+  the server does not serve (it is now `<base>/metadata?mode=terminology`).
+  `MEDTERM4DS_API_HOST` naming a server is advertised; a wildcard bind
+  address, or nothing configured, advertises the request's own address,
+  read through `X-Forwarded-Proto` and `X-Forwarded-Host` when a proxy set
+  them. An unusable host (another scheme, a userinfo, a query, a missing
+  host, a port out of range) or port (`MEDTERM4DS_FHIR_API_PORT` outside
+  1-65535) is one named error at startup; before, a host with a path
+  prefix produced `https://example.org/fhir:8001`, a bare `https://` failed
+  with "not enough values to unpack", and the port was read three ways.
+  The value is not repeated in the message, because a userinfo may hold a
+  secret. [cddbf93]
+- **The FHIR API refuses a body it will not read before parsing it.** A
+  body in a media type the server does not read (XML, form data,
+  `text/plain`) answered 422 `Parameter 'unknown': Input should be a valid
+  dictionary`: the JSON parser's complaint about a request that had no
+  parameter problem. It is now `415 Unsupported Media Type`. A body over
+  10 MB (the REST facade's limit, now one shared value) is `413`; before,
+  a 20 MB Bundle was parsed. Both are an `OperationOutcome` in the
+  negotiated format. A batch Bundle carries at most 1000 entries (413
+  above): each entry runs an operation in turn on the single database
+  connection. [d69df0a]
+- **Two FHIR refusals say what the request lacked.** A POST whose body
+  failed validation was reported as a parameter the request never had
+  (`Parameter 'unknown': Field required` with no body, `Parameter '42':
+  JSON decode error` for bytes that are not JSON); the body is now named as
+  the body. A path no route matches echoed the whole client-supplied
+  resource type into the diagnostics (5,000 characters of path became
+  5,198 characters of `OperationOutcome`) and called a supported type
+  unsupported (`/fhir/metadata/` said `metadata` was not supported). The
+  echoed type is bounded to 64 characters and a supported type name, or
+  `metadata`, gets the path where it is served. [a7f580b]
+- **Media-type parameters on `_format` are ignored.**
+  `_format=application/fhir+xml; fhirVersion=4.0` asked for XML and was
+  answered JSON: the value was compared whole, so a `fhirVersion` or
+  `charset` parameter made the requested format unrecognised. The same
+  string in `Accept` was honoured. Parameters are now ignored on `_format`
+  as they are on `Accept`. [6027c63]
+- **Only an address is taken from `X-Forwarded-Host`.** With no address
+  configured, `/fhir/metadata` advertises the request's own address and
+  reads it through `X-Forwarded-Host` behind a proxy. The header was used as
+  given, so a value carrying a scheme and a path was advertised as
+  `http://https://evil.example.org/x/fhir` and one carrying a userinfo as
+  `http://user:pw@evil.example.org/fhir`. Only an authority (host, or
+  host:port) is taken from the header; anything else is ignored and the
+  request's own host is advertised. [f33a016]
+- **`ValueSet/$validate-code` resolves the implicit value set URL of every
+  code system.** FHIR R4 names the value set of all codes of a code system
+  `<system-url>/vs`, and `$expand` resolves it for every advertised system.
+  `$validate-code` did not: `http://snomed.info/sct/vs` was read as an
+  intensional SNOMED URL with the root concept `vs` (400, "Unknown root
+  concept 'vs'") and `http://loinc.org/vs` was called unresolvable. The form
+  now scopes membership to the whole code system. [c3954df]
+- **A method a path does not serve is reported as not-supported.** A
+  request with a method the path does not serve (DELETE on an instance
+  path, PUT on `/fhir/metadata`) answered 405 with issue.code `processing`
+  and the text "Method Not Allowed". It is now `not-supported`, like the
+  405 the read-only handlers issue themselves, and the text names the
+  method, the path and the methods the path serves. [db4404a]
+- **Advertised search parameters name their definitions.**
+  `CapabilityStatement.rest.resource.searchParam` listed `url`, `version`,
+  `name`, `title` and `status` without `definition`, which FHIR R4 requires
+  for the standard parameters. Each now carries its canonical
+  `SearchParameter` URL. [42c0ae6]
+- **`$subsumes` is promised only for a code system whose hierarchy the
+  database holds.** `TerminologyCapabilities` advertised
+  `subsumption: true` from the source strategy alone, so HCPCS promised it
+  on UMLS 2026AA, which carries no HCPCS hierarchy rows: every HCPCS
+  `$subsumes` answers `not-subsumed`. The set is computed once at startup
+  from the served database (the prepared `walk_edges` table, else the raw
+  relationship table). [04f9de3]
+- **The semantic search engine is created once under the service's lock.**
+  `SearchService` checked for an existing engine and built one when none
+  was found without holding its lock, so first-time searches that arrived
+  together could each construct a SapBERT engine. The check and the
+  construction now run under the same lock the index loads use. [d206e53]
+- **`MEDTERM4DS_OFFLINE` is read as a boolean.** `0`, `false` and `no` all
+  turned offline mode on, so an operator who asked for the network was told
+  the cache was missing. The variable now takes `1/true/yes/on`; any other
+  value means online. [2916138]
+- **A `result_types` filter reaches the search before the list is cut.** In
+  the lexical, semantic and hybrid modes `extract` fetched its five best
+  rows over every category and filtered afterwards, so a filter whose rows
+  ranked sixth or later returned nothing. The filter is now applied by the
+  search itself, as it is on the search surface. A name the chosen mode
+  cannot serve is refused before the model runs. [f3b877e, 21448b5]
+- **`optimize` no longer reports valid codes as unknown on a prepared
+  server.** The input checks read the shadow tables `prepare_cache` builds
+  for its own sources, so for any other source the database seemed to hold
+  no codes for it and every valid code was reported as not in the source.
+  The checks read the raw tables. [ab1adbe]
+- **A kept derived table is not stamped with a version it was not built
+  for.** `data prepare-derived --no-replace` rebuilt nothing but recorded
+  the package's schema version, so tables built by an older version read as
+  current. The version row now keeps the version that built the kept tables
+  and the report names them; a replace run stamps the new version. A run
+  that rebuilds nothing also no longer marks a complete schema as being
+  rebuilt when it is interrupted. [e25c6ab]
+- **A cache swap parks the previous copy until the new one has landed.**
+  The split layout's families and model units, and the legacy family
+  refresh, deleted the live copy before moving the staged copy into place;
+  a failure or a kill in between left no copy. The previous copy is parked
+  under a recoverable name, restored when the move fails, and removed only
+  afterwards; the next download puts back a unit a killed swap left parked.
+  A parked unit is also put back behind an incomplete remnant, recovery
+  tolerates a second process recovering the same unit, and a staging name
+  with a number no process could own no longer stops every sweep. [6bd7cf6,
+  eab3ab1]
+- **A prepared connection keeps a shadow another engine built.** A failed
+  `prepare_cache` dropped the three shadow tables whether or not it had
+  created them, so a second engine on a prepared connection took the first
+  engine's shadow away. Only the tables the call created are dropped. The
+  default source inventory now lives in `core` (the engine no longer
+  imports the service layer for it). [c704184, dafc39e]
+- **FHIR: a code that is not a string is not a code.** A `Coding.code` or
+  compose concept code of another type was converted with `str()`: a code
+  of `{"a": 1}` became a contains entry, a coding whose code was a list was
+  looked up as a code nobody sent, and a numeric excluded code became an
+  exclusion key. Compose concept codes and displays of another type are
+  refused with 400; the coding readers answer only for two strings.
+  [9076b42]
+- **FHIR: unreadable JSON is reported with the parser's reason.** A body
+  that was cut short was reported as `Request body 16: JSON decode error`;
+  it is now `Request body is not valid JSON: ...`. [58421e6]
+- **FHIR: an https address without a port variable is advertised as
+  written.** `MEDTERM4DS_API_HOST=https://fhir.example.org` was advertised
+  as `https://fhir.example.org:8001/fhir`, a port no client reaches with
+  TLS. A set `MEDTERM4DS_FHIR_API_PORT` is still appended. [ec31110]
+- **FHIR: a patient-friendly artifact that is not UTF-8 degrades with a
+  warning** instead of stopping the server with a traceback. [c6be230]
+- **REST facade: bodies are bounded and refused before they are parsed.**
+  The facade checked `Content-Length` alone, so a streamed body was parsed
+  whole and a form body was answered 422 as if it were a malformed object.
+  It now answers 413 over 10,000,000 bytes (declared or measured) and 415
+  for a non-JSON media type, like the FHIR server. An unusable
+  `MEDTERM4DS_API_PORT` is one named error. [562dcd1, e1ecec0]
+- **A source-presence question is answered by a presence probe.** The
+  default code sample and `cross_reference` counted a source's codes to
+  learn whether the database carried it (a full scan for SNOMED CT); the
+  local engine now answers from one memoized probe. The hierarchy checks
+  share one memoized probe as well. [839a722, c704184]
+- **`Terminology.search` accepts any iterable of names as `sources`**; an
+  empty one is still refused. [0d9de9d]
+- **`hierarchy_df()` walks the depth `hierarchy()` walks.** The two are one
+  traversal in two shapes, but the DataFrame form still defaulted to one
+  level where the list form (and every other surface) walks five, and it
+  could not ask for retired concepts. It now defaults to 5 and accepts
+  `include_retired`. [a3cc2cf]
+- **`$translate` no longer hashes the whole atom table.** The reader that
+  reports each same-CUI target code once joined `mt4ds.best_atoms` beside
+  the filter on the edge table, so DuckDB built a hash table over all 18
+  million atoms on every call: a `$translate` took 490 ms where it took
+  305 ms before. The filtered edges now feed the join from a CTE (323 ms to
+  342 ms). [e348a4e]
+
+### Notes
+
+- **An environment on Python <= 3.11 that already carries NumPy 2 cannot
+  import medspacy until its packages are reinstalled under the pin above.**
+  Upgrading medterm4ds alone does not change installed versions (the
+  shared dev user-site is such an environment). Search and hybrid are
+  unaffected.
+
 ## [0.0.14] - 2026-11-21
 
 ### Added

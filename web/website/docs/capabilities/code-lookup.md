@@ -35,8 +35,9 @@ print(result.name)  # "Diabetes Type 2"
 ## Batch lookup
 
 ```python
-# Batch: preserves input order, returns None for missing codes
-infos = terms.lookup_batch([
+# Batch: a list of (source, code) pairs, answered in input order; a code that
+# is not found gives None in its place
+infos = terms.lookup([
     ("ICD10CM", "E11.9"),
     ("SNOMEDCT_US", "44054006"),
     ("RXNORM", "860975"),

@@ -141,10 +141,14 @@ def get_code_infos(
             cui = resolution.resolved_cui
             aui = resolution.resolved_aui
             suppress = resolution.resolved_suppress
-            # CR-056: the resolved atom's TTY is fetched in ONE batch after
-            # the loop — the per-code engine.get_code_infos([target_ref])
-            # round-trip made resolve paths N+1.
-            tty = info.tty if (info is not None and target_ref == ref) else None
+            # CR-056: the post-loop fix-up below fetches a still-missing TTY
+            # in ONE batch (the per-code round-trip made resolve paths N+1).
+            # EV1502-1: the resolution record carries the resolved atom's TTY
+            # whenever the engine knows it; engines that do not (remote)
+            # leave it None and take the batched fetch.
+            tty = resolution.resolved_tty
+            if tty is None and info is not None and target_ref == ref:
+                tty = info.tty
         else:
             # historical (or ambiguous/duplicate fallthrough): show the
             # input atom's display from the resolution record.
@@ -153,7 +157,10 @@ def get_code_infos(
             cui = resolution.input_cui
             aui = resolution.input_aui
             suppress = resolution.input_suppress
-            tty = None  # resolution does not carry input TTY
+            # EV1502-1: the input atom's TTY rides on the resolution record.
+            # The active-only engine lookup has no row for a suppressed atom,
+            # so the batched fix-up below could never supply it.
+            tty = resolution.input_tty
         if display is None and cui is None and info is None:
             out.append(None)
             continue
@@ -167,7 +174,7 @@ def get_code_infos(
                 suppress=suppress if suppress is not None else (info.suppress if info else None),
             )
         )
-        if use_resolved and target_ref != ref:
+        if use_resolved and target_ref != ref and out[-1] is not None and out[-1].tty is None:
             tty_fixups.append((len(out) - 1, target_ref))
     if tty_fixups:
         from dataclasses import replace

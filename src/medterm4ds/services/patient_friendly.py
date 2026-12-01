@@ -35,15 +35,19 @@ def get_patient_friendly_names(
     # QC-075/QC-082 (MEDIUM): max_depth < 0 is a programming bug.
     if max_depth < 0:
         raise ValueError("max_depth must be non-negative")
-    # QC-075/QC-082 (MEDIUM): max_depth == 0 silently skips the broader
-    # walk, returning only exact/same_cui matches (or 'original' for
-    # codes with no direct hit). This is a valid use case (caller wants
-    # only direct hits), but the silent degradation was the bug — surface
-    # a WARNING so the caller knows the broader walk was skipped.
+    # QC-075/QC-082 (MEDIUM): max_depth == 0 silently skipped the broader
+    # walk (the hierarchy fallback). This is a valid use case, but
+    # the silent degradation was the bug — surface a WARNING so the caller
+    # knows the walk was skipped. QC-04 EV1511-1: the walk is the only thing
+    # max_depth bounds. Exact/same_cui matches still resolve, and so do the
+    # RxNorm group/ingredient matches (a fixed path ladder in
+    # rxnorm_tty_walk that does not read max_depth), so the warning must
+    # not promise exact/same_cui only.
     if max_depth == 0:
         _logger.warning(
-            "patient_friendly called with max_depth=0: broader walk is "
-            "skipped, only exact/same_cui matches will be returned"
+            "patient_friendly called with max_depth=0: the broader walk "
+            "(hierarchy fallback) is skipped; only exact/same_cui matches "
+            "and the RxNorm group/ingredient ladder will be returned"
         )
     normalized = [
         item if isinstance(item, CodeRef) else CodeRef.from_pair(item)

@@ -26,6 +26,8 @@ import logging
 import os
 from pathlib import Path
 
+from medterm4ds.core.env import env_str
+
 logger = logging.getLogger(__name__)
 
 LEGACY_REVISION = "v0.0.5"
@@ -33,7 +35,7 @@ LEGACY_REVISION = "v0.0.5"
 
 def hf_repo_id() -> str:
     """HF repo holding prebuilt artifacts (``MEDTERM4DS_HF_REPO_ID``)."""
-    return os.getenv("MEDTERM4DS_HF_REPO_ID", "fhir4ds/medterm4ds")
+    return env_str("MEDTERM4DS_HF_REPO_ID", "fhir4ds/medterm4ds")
 
 
 def env_pin(name: str) -> str | None:
@@ -51,7 +53,7 @@ def env_pin(name: str) -> str | None:
 
 def hf_revision() -> str:
     """Artifact-set revision tag (``MEDTERM4DS_HF_REVISION``)."""
-    return os.getenv("MEDTERM4DS_HF_REVISION", LEGACY_REVISION)
+    return env_str("MEDTERM4DS_HF_REVISION", LEGACY_REVISION)
 
 
 def cache_dir() -> Path:

@@ -5,24 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 
 from medterm4ds.core.models import CodeRef
-from medterm4ds.core.normalize import normalize_source
+from medterm4ds.core.normalize import DEFAULT_INVENTORY_SOURCES, normalize_source
 
-DEFAULT_INVENTORY_SOURCES = (
-    "ICD10CM",
-    "ICD10PCS",
-    "HCPCS",
-    "SNOMEDCT_US",
-    "RXNORM",
-    "LNC",
-    "CVX",
-    "CPT",
-    # QC-341 (EC-15 LOW): ATC was added to SYSTEM_TO_FHIR_URI (QC-006)
-    # without extending this default, so MCP prepare_cache scope / health()
-    # 'sources' and CLI data-setup defaults silently excluded ATC while the
-    # FHIR CapabilityStatement advertised it.
-    "ATC",
-)
-
+__all__ = ["DEFAULT_INVENTORY_SOURCES", "normalize_sources", "sources_from_env"]
 
 def normalize_sources(sources: Sequence[str] | str | None) -> tuple[str, ...]:
     """Normalize a source list or comma-separated source string."""
@@ -34,6 +19,19 @@ def normalize_sources(sources: Sequence[str] | str | None) -> tuple[str, ...]:
         raw_sources = [str(source).strip() for source in sources]
     normalized = [normalize_source(source) for source in raw_sources if source]
     return tuple(dict.fromkeys(normalized))
+
+
+def sources_from_env(raw: str | None) -> tuple[str, ...]:
+    """Inventory sources from ``MEDTERM4DS_SOURCES``.
+
+    An unset value, a blank one, or one that names no source (``","``) means
+    the default inventory — the rule the other env pins follow. A set-but-
+    empty variable (the CI ``${VAR:-}`` shape) used to prepare an EMPTY
+    shadow, so the server started and answered not-found for every code.
+    """
+    if raw is None:
+        return DEFAULT_INVENTORY_SOURCES
+    return normalize_sources(raw) or DEFAULT_INVENTORY_SOURCES
 
 
 def count_source_codes(con, sources: Sequence[str] | str | None = None) -> dict[str, int]:

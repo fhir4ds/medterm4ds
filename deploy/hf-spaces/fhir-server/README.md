@@ -73,8 +73,8 @@ Set at container start to tune behavior. All optional unless noted.
 
 | Var | Default | Purpose |
 |---|---|---|
-| `MEDTERM4DS_API_HOST` | `127.0.0.1` (localhost sidecar) / `0.0.0.0` (HF Spaces) | Bind host. The Dockerfile forces `0.0.0.0` for HF Spaces reachability — see `SECURITY.md` for the auth implications. |
-| `MEDTERM4DS_FHIR_API_PORT` | `8001` (local) / `7860` (HF Spaces) | Bind port. HF Spaces requires 7860. |
+| `MEDTERM4DS_API_HOST` | `127.0.0.1` (localhost sidecar) / `0.0.0.0` (HF Spaces) | Bind host. The Dockerfile forces `0.0.0.0` for HF Spaces reachability — see `SECURITY.md` for the auth implications. A wildcard is never advertised in `/fhir/metadata`: the Space advertises the address of the request (`https://<space>.hf.space/fhir`). |
+| `MEDTERM4DS_FHIR_API_PORT` | `8001` (local) / `7860` (HF Spaces) | Bind port, an integer from 1 to 65535. HF Spaces requires 7860. |
 
 **Search + extraction assets (set automatically by app.py at startup):**
 

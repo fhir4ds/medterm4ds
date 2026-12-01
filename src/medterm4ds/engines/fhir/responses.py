@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -173,8 +174,14 @@ def build_parameters_translate(
     source_system_uri: str,
     source_code: str,
     reverse: bool = False,
+    target_system_uri: str | None = None,
 ) -> dict[str, Any]:
     """Build a FHIR Parameters resource for ConceptMap $translate.
+
+    ``target_system_uri`` is for a map whose target is not a code system in
+    the registry (the athena bridge translates to ``urn:athena:concept-id``):
+    every ``match.concept.system`` then carries that URI. Without it the
+    target's system comes from the registry, as for the crosswalk.
 
     The match.equivalence value is sourced from each ``CodeMapping.relationship``
     and translated to the FHIR R4 ConceptMapEquivalence enum via
@@ -197,7 +204,10 @@ def build_parameters_translate(
     translated_count = 0
     for m in mappings:
         equivalence = _fhir_equivalence_from_relationship(m.relationship)
-        target_uri = system_to_fhir_uri(m.target.source) or m.target.source
+        if target_system_uri is not None:
+            target_uri = target_system_uri
+        else:
+            target_uri = system_to_fhir_uri(m.target.source) or m.target.source
         found_coding = {
             "system": target_uri,
             "code": m.target.code,
@@ -485,20 +495,55 @@ OPDEF_SEARCH = f"{CAPABILITY_STATEMENT_URL}/OperationDefinition/CodeSystem-searc
 OPDEF_EXTRACT = f"{CAPABILITY_STATEMENT_URL}/OperationDefinition/CodeSystem-extract"
 
 
-def build_capability_statement(base_url: str = "http://127.0.0.1:8001") -> dict[str, Any]:
+DEFAULT_FHIR_BASE_URL = "http://127.0.0.1:8001/fhir"
+
+# CapabilityStatement.rest.resource.searchParam for the conformance resources.
+# FHIR R4: searchParam.definition "SHALL be populated if the search parameter
+# refers to a SearchParameter defined by the FHIR core specification". These
+# five are the standard conformance parameters; their SearchParameter
+# resources are shared by CodeSystem, ValueSet and ConceptMap.
+_CONFORMANCE_SEARCH_PARAMS = (
+    {
+        "name": "url",
+        "type": "uri",
+        "definition": "http://hl7.org/fhir/SearchParameter/conformance-url",
+    },
+    {
+        "name": "version",
+        "type": "token",
+        "definition": "http://hl7.org/fhir/SearchParameter/conformance-version",
+    },
+    {
+        "name": "name",
+        "type": "string",
+        "definition": "http://hl7.org/fhir/SearchParameter/conformance-name",
+    },
+    {
+        "name": "title",
+        "type": "string",
+        "definition": "http://hl7.org/fhir/SearchParameter/conformance-title",
+    },
+    {
+        "name": "status",
+        "type": "token",
+        "definition": "http://hl7.org/fhir/SearchParameter/conformance-status",
+    },
+)
+
+
+def build_capability_statement(base_url: str = DEFAULT_FHIR_BASE_URL) -> dict[str, Any]:
     """Build a FHIR CapabilityStatement advertising supported operations.
 
     Conforms to FHIR R4 terminology-service §4.7.1.1 item 4: includes the
     required elements url, version, name, title, status, date, description,
     kind=instance, fhirVersion.
 
-    The ``base_url`` carries the deployment scheme + host + port (e.g.
-    ``https://fhir.example.com:443``). It is surfaced as
-    ``implementation.url`` and ``rest[].url`` per FHIR R4 §3.2.1.0.5 so
-    clients can discover the deployment endpoint — including the correct
-    scheme for HTTPS deployments (per §4.7.2 'Servers SHOULD ensure that
-    all interactions occur over a secure connection'). Found by SKEPTIC
-    iteration TS-04 (QA-037).
+    ``base_url`` is the FHIR service base URL (``https://fhir.example.com/fhir``):
+    the scheme, host, port and path clients call. It is surfaced as
+    ``implementation.url`` ("An absolute base URL for the implementation.
+    This forms the base for REST interfaces", FHIR R4 §3.2.1.0.5), including
+    the correct scheme for HTTPS deployments (per §4.7.2 'Servers SHOULD
+    ensure that all interactions occur over a secure connection').
     """
     return {
         "resourceType": "CapabilityStatement",
@@ -552,13 +597,7 @@ def build_capability_statement(base_url: str = "http://127.0.0.1:8001") -> dict[
                             {"code": "read"},
                             {"code": "search-type"},
                         ],
-                        "searchParam": [
-                            {"name": "url", "type": "uri"},
-                            {"name": "version", "type": "token"},
-                            {"name": "name", "type": "string"},
-                            {"name": "title", "type": "string"},
-                            {"name": "status", "type": "token"},
-                        ],
+                        "searchParam": [dict(param) for param in _CONFORMANCE_SEARCH_PARAMS],
                         "operation": [
                             {"name": "lookup", "definition": OPDEF_LOOKUP},
                             {"name": "validate-code", "definition": OPDEF_CS_VALIDATE_CODE},
@@ -595,13 +634,7 @@ def build_capability_statement(base_url: str = "http://127.0.0.1:8001") -> dict[
                             {"code": "read"},
                             {"code": "search-type"},
                         ],
-                        "searchParam": [
-                            {"name": "url", "type": "uri"},
-                            {"name": "version", "type": "token"},
-                            {"name": "name", "type": "string"},
-                            {"name": "title", "type": "string"},
-                            {"name": "status", "type": "token"},
-                        ],
+                        "searchParam": [dict(param) for param in _CONFORMANCE_SEARCH_PARAMS],
                         "operation": [
                             {"name": "expand", "definition": OPDEF_EXPAND},
                             {"name": "validate-code", "definition": OPDEF_VS_VALIDATE_CODE},
@@ -613,13 +646,7 @@ def build_capability_statement(base_url: str = "http://127.0.0.1:8001") -> dict[
                             {"code": "read"},
                             {"code": "search-type"},
                         ],
-                        "searchParam": [
-                            {"name": "url", "type": "uri"},
-                            {"name": "version", "type": "token"},
-                            {"name": "name", "type": "string"},
-                            {"name": "title", "type": "string"},
-                            {"name": "status", "type": "token"},
-                        ],
+                        "searchParam": [dict(param) for param in _CONFORMANCE_SEARCH_PARAMS],
                         "operation": [
                             {
                                 "name": "translate",
@@ -650,8 +677,17 @@ def build_capability_statement(base_url: str = "http://127.0.0.1:8001") -> dict[
     }
 
 
-def build_terminology_capabilities(base_url: str = "http://127.0.0.1:8001") -> dict[str, Any]:
+def build_terminology_capabilities(
+    base_url: str = DEFAULT_FHIR_BASE_URL,
+    subsumption_sources: Collection[str] | None = None,
+) -> dict[str, Any]:
     """Build a FHIR TerminologyCapabilities resource.
+
+    ``subsumption_sources`` is the set of sources whose hierarchy rows the
+    served database holds. ``codeSystem[].subsumption`` is promised for
+    those only: a source can declare a hierarchy in its strategy and carry
+    none in the release, and ``$subsumes`` then answers not-subsumed for
+    every pair. Without the set the strategy registry's answer is used.
 
     Conforms to FHIR R4 terminology-service §4.7.1.1 item 5 and the R4
     TerminologyCapabilities invariants tcp-2/tcp-3: includes the required
@@ -676,12 +712,18 @@ def build_terminology_capabilities(base_url: str = "http://127.0.0.1:8001") -> d
         # QC-339 (EC-15 MEDIUM): declare subsumption=true where the source
         # has a real subsumption hierarchy so the TerminologyCapabilities no
         # longer contradicts the CapabilityStatement's $subsumes operation.
-        if _subsumption_capable(source):
+        capable = (
+            source in subsumption_sources
+            if subsumption_sources is not None
+            else _subsumption_capable(source)
+        )
+        if capable:
             entry["subsumption"] = True
         code_systems.append(entry)
     return {
         "resourceType": "TerminologyCapabilities",
-        "url": f"{base_url}/TerminologyCapabilities/terminology",
+        # The address that returns this resource.
+        "url": f"{base_url.rstrip('/')}/metadata?mode=terminology",
         "name": CAPABILITY_STATEMENT_NAME,
         "title": CAPABILITY_STATEMENT_TITLE,
         "status": "active",

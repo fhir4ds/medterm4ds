@@ -56,11 +56,13 @@ MemoryProfile = Literal["fast", "balanced", "low"]
 # QC-380 (MEDIUM): DuckDB size-string format for memory_limit. Canonical
 # pattern lives here (single source of truth per GLOBAL_RULES) so the CLI
 # argparse validator, the Python ``connect()`` argument, and the
-# MEDTERM4DS_MEMORY_LIMIT env path all enforce the same shape. Accept what
-# DuckDB's ByteSize parser accepts: integer or decimal amount plus an
-# optional decimal/binary unit suffix (case-insensitive).
+# MEDTERM4DS_MEMORY_LIMIT env path all enforce the same shape: integer or
+# decimal amount plus a decimal/binary unit suffix (case-insensitive).
+# The unit is mandatory: DuckDB rejects a bare number ("Unknown unit for
+# memory"), so it must fail here with a named error, not as a DuckDB
+# parser error when the connection opens.
 _MEMORY_LIMIT_PATTERN = re.compile(
-    r"^\s*\d+(?:\.\d+)?\s*(?:b|kb|mb|gb|tb|pb|eb|kib|mib|gib|tib|pib)?\s*$",
+    r"^\s*\d+(?:\.\d+)?\s*(?:b|kb|mb|gb|tb|pb|eb|kib|mib|gib|tib|pib)\s*$",
     re.IGNORECASE,
 )
 
@@ -70,12 +72,13 @@ def validate_memory_limit(value: str) -> str:
 
     Also rejects the empty string (QC-465: ``memory_limit=''`` previously
     fell through a falsy check in the engine and silently reverted the
-    profile limit to DuckDB's ~80%-of-RAM default).
+    profile limit to DuckDB's ~80%-of-RAM default) and a value without a
+    unit, which DuckDB rejects.
     """
     if not isinstance(value, str) or not _MEMORY_LIMIT_PATTERN.match(value):
         raise ValueError(
-            f"memory_limit must be a DuckDB size string like 4GB or 512MB, "
-            f"got {value!r}"
+            f"memory_limit must be a DuckDB size string with a unit, like "
+            f"4GB or 512MB, got {value!r}"
         )
     return value
 

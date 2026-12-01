@@ -30,7 +30,7 @@ from medterm4ds.services.hierarchy import (
     get_descendants_bfs,
     normalize_hierarchy_direction,
 )
-from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, normalize_sources
+from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, sources_from_env
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.optimize import optimize_codes
@@ -70,8 +70,8 @@ class McpSettings:
             raise RuntimeError("MEDTERM4DS_DB is required for the MCP server.")
         return cls(
             db_path=Path(db_path),
-            sources=normalize_sources(os.getenv("MEDTERM4DS_SOURCES")),
-            memory_profile=os.getenv("MEDTERM4DS_MEMORY_PROFILE", "fast"),  # type: ignore[arg-type]
+            sources=sources_from_env(os.getenv("MEDTERM4DS_SOURCES")),
+            memory_profile=env_str("MEDTERM4DS_MEMORY_PROFILE", "fast"),  # type: ignore[arg-type]
             # CR-044 (review-5 finding 6): env_str treats whitespace-only as
             # unset like the facade/CLI; the old ``or None`` idiom passed
             # " " through to validate_memory_limit and crashed at startup.
@@ -183,7 +183,7 @@ class McpRuntime:
                 else f"default ({DEFAULT_TERMINOLOGY_RELEASE})"
             ),
             "embedding_model_dir_pinned": bool(
-                os.getenv("MEDTERM4DS_EMBEDDING_MODEL_DIR")
+                env_str("MEDTERM4DS_EMBEDDING_MODEL_DIR")
             ),
         }
         # EV08-QA-04 (MEDIUM, run-2): the athena block (design §2 + HH1
@@ -1359,6 +1359,11 @@ def create_mcp_server(
         include_codes: bool = False,
     ) -> dict[str, Any] | str:
         """Optimize a valueset into compact hierarchy include/exclude rules.
+
+        relationship is the UMLS hierarchy relationship (default: isa).
+        'is-a' is accepted for isa; any other value must be a RELA/REL the
+        source carries in this database. include_codes adds each rule's
+        covered and excluded codes to the result.
 
         Note: output_format here is the RENDER format (dict/table/tree); the
         rule format is rule_format (compact/flat). Passing

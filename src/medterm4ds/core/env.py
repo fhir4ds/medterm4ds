@@ -58,6 +58,28 @@ def env_bool(name: str, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def env_port(name: str, default: int) -> int:
+    """Read ``name`` as a TCP port (an integer from 1 to 65535); unset/blank
+    -> ``default``.
+
+    Any other value is a ValueError that names the variable, so an operator
+    sees one message where the port is first read instead of a traceback
+    from wherever the value was converted.
+    """
+    raw = env_str(name)
+    if raw is None:
+        return default
+    try:
+        port = int(raw)
+    except ValueError:
+        port = 0
+    if not 1 <= port <= 65535:
+        raise ValueError(
+            f"{name} must be an integer between 1 and 65535; got {raw!r}."
+        )
+    return port
+
+
 def env_str(name: str, default: str | None = None) -> str | None:
     """Read ``name`` as a string; unset/blank -> ``default``.
 

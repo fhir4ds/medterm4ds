@@ -32,7 +32,7 @@ patient-friendly names:
 ```python
 import medterm4ds as mt
 
-terms = mt.connect("~/src/medterm4ds/data/umls_current.duckdb", memory_profile="low")
+terms = mt.connect("/path/to/umls.duckdb")
 
 info = terms.lookup("ICD10CM", "E11.9")
 friendly = terms.patient_friendly("ICD10CM", "E11.9")
@@ -48,11 +48,13 @@ functions and engines directly when you need lower-level control.
 
 ```text
 src/medterm4ds/
-  core/                  # CodeRef, CodeInfo, CodeMapping, CodeRelation models
+  core/                  # CodeRef, CodeInfo, CodeMapping, CodeRelation models; env, config, staging
   sources/               # Source-specific preparation rules (TTY, hierarchy, friendly strategy)
   engines/
-    duckdb/              # local DuckDB execution, split into focused modules:
-      engine.py          #   dispatcher + remaining helpers (~2100 lines)
+    duckdb/              # local DuckDB execution: a base class plus focused mixins
+      _engine_base.py    #   the engine class the mixins compose into
+      _mixins/           #   lookup, hierarchy, mapping, resolution, patient-friendly,
+                         #   discovery, optimize, indications, connection state
       hierarchy.py       #   parent/child/ancestor/descendant traversal
       mappings.py        #   source-to-target code mappings (same-CUI + ancestors)
       resolution.py      #   active/historical/obsolete/NDC code resolution
@@ -60,10 +62,11 @@ src/medterm4ds/
       indications.py     #   condition->medication may_treat/may_prevent traversal
       prepared.py        #   mt4ds prepared-schema builders
     api/                 # remote API engine (HTTP client)
+    fhir/                # FHIR URI mapping, response builders, closure, semantic search
   services/              # public batch-first service functions
   ds.py                  # DataFrame-friendly service wrappers
-  domains/               # Diagnosis/lab/procedure/drug/vaccine + evidence wrappers
-  outputs/               # serialization, FHIR ConceptMap, checkpoint/resume
+  domains/               # terminology (diagnosis/lab/procedure/drug/vaccine) + evidence wrappers
+  outputs/               # serialization, FHIR ConceptMap, checkpoint/resume, rendering
   apps/                  # CLI, FastAPI, MCP, FHIR R4 terminology server adapters
 ```
 
@@ -119,8 +122,9 @@ Valid result types: `condition`, `symptom`, `lab`, `vital`, `medication`,
 
 ### Environment
 
-- `MEDTERM4DS_UMLS_DB` — UMLS DuckDB path (default
-  `~/src/medterm4ds/data/umls_2026aa.duckdb`)
+- `MEDTERM4DS_UMLS_DB` (or `MEDTERM4DS_DB`) — path to the UMLS DuckDB
+  file. There is no default: without it, the ancestor fallback of
+  `search canonical` is disabled and a warning says so
 - `MEDTERM4DS_SEARCH_INDEX_DIR` — BM25 index directory
 - `MEDTERM4DS_EMBEDDING_MODEL_DIR` — SapBERT model directory
 
@@ -193,7 +197,7 @@ terminology operations plus a custom text-to-code search.
 **Local dev** (with existing UMLS DuckDB):
 ```bash
 pip install -e '.[fhir]'
-export MEDTERM4DS_DB=~/src/medterm4ds/data/umls_current.duckdb
+export MEDTERM4DS_DB=/path/to/umls.duckdb
 python -m medterm4ds.apps.fhir_api
 # Server runs on http://127.0.0.1:8001/fhir/
 ```
@@ -226,9 +230,10 @@ docker run -p 7860:7860 \
 
 `$search` supports three modes via the `searchMode` parameter:
 
-- **`lexical`** (default): BM25 token matching (~1ms). Covers 80-90% of queries.
-- **`semantic`**: Fine-tuned SapBERT embeddings + FAISS ANN (~100ms). Catches novel phrasings like "high blood sugar" → Hyperglycemia.
-- **`hybrid`**: Reciprocal-rank fusion of the lexical and semantic candidate pools (~130-170ms). Best accuracy.
+- **`lexical`** (default): BM25 token matching (~50ms warm, a few ms for
+  short queries). Covers 80-90% of queries.
+- **`semantic`**: Fine-tuned SapBERT embeddings + FAISS ANN (~80ms warm). Catches novel phrasings like "high blood sugar" → Hyperglycemia.
+- **`hybrid`**: Reciprocal-rank fusion of the lexical and semantic candidate pools (~140ms warm). Best accuracy.
 
 Results include a match-grade (`certain` / `probable` / `possible`), modeled after FHIR Patient `$match`.
 
@@ -244,7 +249,7 @@ because the search index is active-only.
 ### Conformance testing
 
 ```bash
-make fhir-conformance    # 2546 conformance probes across 18 FHIR R4 spec chunks, ~8 minutes
+make fhir-conformance    # about 8,400 conformance tests, 15 minutes or so
 ```
 
 See the [demo notebook](notebooks/fhir_terminology_server_demo.ipynb) for a
@@ -299,7 +304,7 @@ codes.
 ```python
 import medterm4ds as mt
 
-terms = mt.connect("~/src/medterm4ds/data/umls_current.duckdb")
+terms = mt.connect("/path/to/umls.duckdb")
 info = terms.lookup("ICD10CM", "E11.9")
 ```
 
@@ -310,7 +315,7 @@ when a service receives an NDC input.
 ```python
 import medterm4ds as mt
 
-terms = mt.connect("~/src/medterm4ds/data/umls_current.duckdb")
+terms = mt.connect("/path/to/umls.duckdb")
 row = terms.resolve("NDC", "0002-0821-01")
 ```
 
@@ -325,7 +330,7 @@ The discovery vertical slice exposes inventory and search helpers:
 ```python
 import medterm4ds as mt
 
-terms = mt.connect("~/src/medterm4ds/data/umls_current.duckdb")
+terms = mt.connect("/path/to/umls.duckdb")
 results = terms.search("diabetes", sources=["ICD10CM", "SNOMEDCT_US"], limit=25)
 ```
 
@@ -336,7 +341,7 @@ and using structured provenance to show the selected source atom and target atom
 ```python
 import medterm4ds as mt
 
-terms = mt.connect("~/src/medterm4ds/data/umls_current.duckdb")
+terms = mt.connect("/path/to/umls.duckdb")
 mappings = terms.map("ICD10CM", "E11.9", target_sources=["SNOMEDCT_US"])
 ```
 
@@ -347,7 +352,7 @@ rules.
 ```python
 import medterm4ds as mt
 
-terms = mt.connect("~/src/medterm4ds/data/umls_current.duckdb")
+terms = mt.connect("/path/to/umls.duckdb")
 result = terms.optimize("ICD10CM", ["E11.40", "E11.41"])
 ```
 
@@ -361,7 +366,7 @@ the REST `/hierarchy` endpoint and the six MCP walk tools) to include them.
 ```python
 import medterm4ds as mt
 
-terms = mt.connect("~/src/medterm4ds/data/umls_current.duckdb")
+terms = mt.connect("/path/to/umls.duckdb")
 relations = terms.ancestors("ICD10CM", "E11.9", max_depth=3)
 ```
 
@@ -388,7 +393,7 @@ pandas by default, or Polars with `backend="polars"` when Polars is installed.
 ```python
 import medterm4ds as mt
 
-terms = mt.connect("~/src/medterm4ds/data/umls_current.duckdb")
+terms = mt.connect("/path/to/umls.duckdb")
 
 lookup_df = terms.lookup_df("ICD10CM", ["E11.9", "E11.40"])
 mapping_df = terms.map_df(
@@ -419,7 +424,7 @@ transform implementation.
 ```python
 import medterm4ds as mt
 
-terms = mt.connect("~/src/medterm4ds/data/umls_current.duckdb")
+terms = mt.connect("/path/to/umls.duckdb")
 rows = terms.conceptmap("ICD10CM", ["E11.9"])
 ```
 
@@ -428,6 +433,9 @@ For streaming export:
 ```python
 from medterm4ds.outputs import write_jsonl
 from medterm4ds.services.conceptmap import iter_concept_map
+
+codes = [("ICD10CM", "E11.9"), ("ICD10CM", "E11.40")]
+engine = terms.engine
 
 write_jsonl(
     iter_concept_map(codes, engine=engine, batch_size=5000),
@@ -441,24 +449,24 @@ patient-friendly services and write JSONL or CSV with checkpoint sidecars:
 
 ```bash
 medterm4ds bulk lookup \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM,CVX \
   --output lookup.jsonl
 
 medterm4ds bulk map \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM,LNC,CPT,HCPCS \
   --target-sources SNOMEDCT_US \
   --output source_to_snomed.jsonl
 
 medterm4ds bulk hierarchy \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM \
   --direction parents \
   --output icd10_parents.jsonl
 
 medterm4ds bulk patient-friendly \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM,RXNORM,LNC,CVX \
   --output friendly_names.csv
 ```
@@ -469,7 +477,7 @@ For exact active atom lookup:
 
 ```bash
 medterm4ds lookup \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --source ICD10CM \
   --code E11.9
 ```
@@ -481,7 +489,7 @@ For source-to-source mapping:
 
 ```bash
 medterm4ds map \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --source ICD10CM \
   --code E11.9 \
   --target-source SNOMEDCT_US
@@ -497,7 +505,7 @@ For a bulk mapping ConceptMap:
 
 ```bash
 medterm4ds conceptmap mapping \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM,LNC,CPT,HCPCS \
   --target-sources SNOMEDCT_US \
   --output source_to_snomed_conceptmap.jsonl \
@@ -509,7 +517,7 @@ Mapping ConceptMaps can be written as JSONL, CSV, or FHIR R4 JSON:
 
 ```bash
 medterm4ds conceptmap mapping \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM \
   --target-sources SNOMEDCT_US \
   --output icd10_to_snomed_conceptmap.json \
@@ -520,7 +528,7 @@ For historical/obsolete input resolution:
 
 ```bash
 medterm4ds resolve \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --source NDC \
   --code 0002-0821-01 \
   --format table
@@ -530,7 +538,7 @@ For valueset optimization:
 
 ```bash
 medterm4ds optimize \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --source ICD10CM \
   --code E11.40 \
   --code E11.41 \
@@ -544,21 +552,21 @@ For terminology discovery:
 
 ```bash
 medterm4ds sources \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM,LNC,SNOMEDCT_US
 
 medterm4ds sample-codes \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM,CVX \
   --per-source 10
 
 medterm4ds code-ttys \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --source ICD10CM \
   --code E11.9
 
 medterm4ds search-names \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --query diabetes \
   --sources ICD10CM,SNOMEDCT_US \
   --tty PT \
@@ -619,7 +627,7 @@ For hierarchy traversal:
 
 ```bash
 medterm4ds hierarchy ancestors \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --source ICD10CM \
   --code E11.9 \
   --max-depth 3
@@ -633,7 +641,7 @@ DuckDB UMLS database:
 
 ```bash
 medterm4ds conceptmap patient-friendly \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM,ICD10PCS,SNOMEDCT_US,RXNORM,LNC,CVX,CPT,HCPCS \
   --output patient_friendly_conceptmap.jsonl \
   --memory-profile balanced \
@@ -644,7 +652,7 @@ Output can be JSONL or CSV:
 
 ```bash
 medterm4ds conceptmap patient-friendly \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM,RXNORM,LNC \
   --output patient_friendly_conceptmap.csv \
   --format csv
@@ -654,7 +662,7 @@ For a FHIR R4 ConceptMap JSON resource:
 
 ```bash
 medterm4ds conceptmap patient-friendly \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM,RXNORM,LNC \
   --output patient_friendly_conceptmap.json \
   --format fhir-json
@@ -669,7 +677,8 @@ bulk runs.
 
 Named memory profiles:
 
-- `fast`: `4GB`, default DuckDB threads, 5,000-code internal chunks.
+- `fast`: about half of system memory (at least `4GB`), default DuckDB threads,
+  5,000-code internal chunks.
 - `balanced`: `1GB`, default DuckDB threads, 5,000-code internal chunks.
 - `low`: `512MB`, one DuckDB thread, 1,000-code internal chunks.
 
@@ -687,7 +696,7 @@ To resume an interrupted run, rerun the same command with `--resume`:
 
 ```bash
 medterm4ds conceptmap patient-friendly \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM,ICD10PCS,SNOMEDCT_US,RXNORM,LNC,CVX,CPT,HCPCS \
   --output patient_friendly_conceptmap.jsonl \
   --memory-profile low \
@@ -715,7 +724,7 @@ To smoke-test the CLI workflow end to end:
 
 ```bash
 python3 scripts/run_cli_acceptance.py \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --sources ICD10CM,CVX \
   --limit 20 \
   --work-dir acceptance_outputs \
@@ -728,7 +737,7 @@ To smoke-test lookup, mapping, and hierarchy against a real UMLS DuckDB file:
 
 ```bash
 python3 scripts/run_real_data_smoke.py \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --source ICD10CM \
   --target-source SNOMEDCT_US \
   --output-json real_data_smoke.json
@@ -738,7 +747,7 @@ To run bounded real-data bulk workflow validation:
 
 ```bash
 python3 scripts/run_bulk_validation.py \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --work-dir validation_outputs \
   --output-json bulk_validation_report.json \
   --limit 1000 \
@@ -756,7 +765,7 @@ To sample crosswalk quality and flag rows for review:
 
 ```bash
 python3 scripts/review_mapping_quality.py \
-  --db ~/src/medterm4ds/data/umls_current.duckdb \
+  --db /path/to/umls.duckdb \
   --pairs ICD10CM:SNOMEDCT_US,LNC:SNOMEDCT_US,CPT:SNOMEDCT_US,HCPCS:SNOMEDCT_US \
   --per-source 250 \
   --output-json reports/quality/mapping_quality_report.json \
@@ -849,7 +858,7 @@ as one DuckDB database per process, so the engine can be opened once and reused
 across requests.
 
 ```bash
-export MEDTERM4DS_DB=~/src/medterm4ds/data/umls_current.duckdb
+export MEDTERM4DS_DB=/path/to/umls.duckdb
 export MEDTERM4DS_SOURCES=ICD10CM,ICD10PCS,SNOMEDCT_US,RXNORM,LNC,CVX,CPT,HCPCS
 export MEDTERM4DS_MEMORY_PROFILE=balanced
 export MEDTERM4DS_PREPARE_CACHE=true
@@ -957,7 +966,7 @@ API environment variables:
 The MCP server uses the same single-database process model as the API:
 
 ```bash
-export MEDTERM4DS_DB=~/src/medterm4ds/data/umls_current.duckdb
+export MEDTERM4DS_DB=/path/to/umls.duckdb
 export MEDTERM4DS_SOURCES=ICD10CM,ICD10PCS,SNOMEDCT_US,RXNORM,LNC,CVX,CPT,HCPCS
 export MEDTERM4DS_MEMORY_PROFILE=balanced
 export MEDTERM4DS_PREPARE_CACHE=true
@@ -1045,7 +1054,7 @@ For ad-hoc measurement, use `time` against a representative lookup batch
 via the CLI:
 
 ```bash
-time python3 -m medterm4ds.apps.cli --db ~/src/medterm4ds/data/umls_current.duckdb \
+time python3 -m medterm4ds.apps.cli --db /path/to/umls.duckdb \
   patient-friendly --source SNOMEDCT_US --codes 44054006
 ```
 

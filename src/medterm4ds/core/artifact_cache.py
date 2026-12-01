@@ -13,6 +13,9 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from medterm4ds.core.env import env_str
+from medterm4ds.core.staging import STALE_PREFIX, recover_parked_dir, sweep_staging
+
 ARTIFACT_FAMILIES = ("canonical", "semantic", "lexical")
 
 PROVENANCE_FILENAME = "artifact_provenance.json"
@@ -96,7 +99,7 @@ def _split_layout_summary() -> dict[str, Any]:
     summary["serving_space"] = effective_space
     summary["serving_space_source"] = (
         "pinned (MEDTERM4DS_EMBEDDING_SPACE)"
-        if os.getenv("MEDTERM4DS_EMBEDDING_SPACE") is not None
+        if env_str("MEDTERM4DS_EMBEDDING_SPACE") is not None
         else f"default ({DEFAULT_SERVING_EMBEDDING_SPACE})"
     )
     models_dir = _search._SPLIT_ROOT / _search.MODELS_DIRNAME
@@ -181,7 +184,7 @@ def _terminology_summary() -> dict[str, Any]:
         else f"default ({_term.DEFAULT_TERMINOLOGY_RELEASE})"
     )
     summary["embedding_model_dir_pinned"] = bool(
-        os.getenv("MEDTERM4DS_EMBEDDING_MODEL_DIR")
+        env_str("MEDTERM4DS_EMBEDDING_MODEL_DIR")
     )
     if summary["present"]:
         summary["manifest"] = read_manifest_summary(expected)
@@ -293,9 +296,12 @@ def cache_refresh(
     from medterm4ds.core import terminology as _term
 
     if terminology is None:
+        term_base = _term.base_dir(_search._terminology_root())
+        # A refresh killed mid-download leaves the release in .stale-*: put
+        # it back before deciding whether this layout exists at all.
+        _term.recover_interrupted_refresh(term_base)
         terminology = _search._LAYOUT_ENV == "terminology" or (
-            _search._LAYOUT_TERMINOLOGY
-            and _term.is_present(_term.base_dir(_search._terminology_root()))
+            _search._LAYOUT_TERMINOLOGY and _term.is_present(term_base)
         )
     if (associations or athena) and not terminology:
         # An associations/athena-only refresh must not silently also
@@ -325,23 +331,27 @@ def cache_refresh(
             )
         root = _search._terminology_root()
         base = _term.base_dir(root)
+        _term.recover_interrupted_refresh(base)
         # EV07-QA-01 (HIGH): never delete before the download succeeds —
         # rename the existing release aside, restore it if the download
         # fails, and only remove it once the fresh download has landed
         # (download() itself is atomic via tmp+rename).
         stale: Path | None = None
         if base.exists():
-            stale = base.parent / f".stale-{base.name}-{os.getpid()}"
+            stale = _term.stale_release_dir(base)
             base.rename(stale)
         try:
             resolved = _term.download(root)
-        except Exception:
+        except BaseException:
             # EV03-QA-04 (HIGH): restore UNCONDITIONALLY. download()
             # renames tmp→base BEFORE its own resolve check — when that
             # resolve fails, base holds the failed download's output
             # (junk), not operator data. Clear it so the good release
             # stranded in .stale-* comes back; the restore must not
             # depend on base's existence.
+            # BaseException, not Exception: a Ctrl-C or SystemExit during
+            # the download must put the release back too, or nothing is
+            # active afterwards.
             if stale is not None:
                 shutil.rmtree(base, ignore_errors=True)
                 stale.rename(base)
@@ -394,6 +404,11 @@ def cache_refresh(
     # remain untouched.
     staging = cache_root.parent / f".refresh-{cache_root.name}-{os.getpid()}"
     cache_root.mkdir(parents=True, exist_ok=True)  # rename(2) needs the dst parent
+    # A killed refresh cannot clean its staging dir up: sweep the dead ones.
+    sweep_staging(cache_root.parent, f".refresh-{cache_root.name}-")
+    # A swap killed after a family was parked left that family missing.
+    for fam in families:
+        recover_parked_dir(cache_root / fam)
     staging.mkdir(parents=True, exist_ok=True)
     try:
         snapshot_download(
@@ -402,7 +417,7 @@ def cache_refresh(
             repo_type="model",
             local_dir=str(staging),
             allow_patterns=patterns,
-            token=os.getenv("HF_TOKEN"),
+            token=env_str("HF_TOKEN"),
         )
         missing = [fam for fam in families if not (staging / fam).is_dir()]
         if missing:
@@ -417,11 +432,29 @@ def cache_refresh(
         # incomplete") instead of silently serving a stale revision tag.
         provenance = cache_root / PROVENANCE_FILENAME
         provenance.unlink(missing_ok=True)
-        for fam in families:
-            target = cache_root / fam
-            if target.exists():
-                shutil.rmtree(target)
-            os.replace(staging / fam, target)
+        # Each family's previous copy is parked until its new one has
+        # landed, and a family whose swap did not land gets its old copy
+        # back: deleting first left that family missing until the next
+        # successful refresh.
+        parked: list[tuple[Path, Path]] = []
+        try:
+            for fam in families:
+                target = cache_root / fam
+                if target.exists():
+                    park = cache_root / f"{STALE_PREFIX}{fam}-{os.getpid()}"
+                    target.rename(park)
+                    parked.append((park, target))
+                os.replace(staging / fam, target)
+        except BaseException:
+            for park, target in reversed(parked):
+                if not target.exists():
+                    park.rename(target)
+            raise
+        finally:
+            # A park that was put back is gone; one whose new copy landed
+            # is no longer needed.
+            for park, _target in parked:
+                shutil.rmtree(park, ignore_errors=True)
         provenance.write_text(json.dumps({
             "repo_id": repo_id,
             "revision": rev,
@@ -473,9 +506,7 @@ def cache_list_remote() -> dict[str, Any]:
             "huggingface_hub is required for cache-list. "
             "Install with: pip install huggingface_hub"
         ) from None
-    import os
-
-    api = HfApi(token=os.getenv("HF_TOKEN"))
+    api = HfApi(token=env_str("HF_TOKEN"))
     refs = api.list_repo_refs(_search._HF_REPO_ID, repo_type="model")
     return {
         "repo_id": _search._HF_REPO_ID,

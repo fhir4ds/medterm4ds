@@ -49,16 +49,16 @@ mappings = terms.map("SNOMEDCT_US", "44054006", target_sources=["ICD10CM"])
 ## 4. Search by text
 
 ```python
-# Lexical: fast BM25 token matching (~1ms)
+# Lexical: fast BM25 token matching (~50ms warm; a few ms for short queries)
 results = mt.search("diabetes", mode="lexical")
 
-# Semantic: catches novel phrasings (~70ms warm)
+# Semantic: catches novel phrasings (~80ms warm)
 results = mt.search("high blood sugar", mode="semantic")
-# → Hyperglycemia (0.80, probable)
+# → Blood Sugar Level (0.91, probable); Hyperglycemia ranks fifth (0.80)
 
-# Hybrid: best accuracy (~80ms warm)
+# Hybrid: best accuracy (~140ms warm)
 results = mt.search("metformin pill", mode="hybrid")
-# → Metformin Pill (1.00, certain)
+# → Metformin Pill (0.97, certain)
 ```
 
 ## 5. Extract concepts from text
@@ -72,8 +72,8 @@ concepts = mt.extract(
 )
 for c in concepts:
     print(f"  {c.code:12s} {c.display:35s} matched='{c.matched_text}' status={c.status}")
-# → 44054006     Type 2 Diabetes                      matched='T2DM'      status=affirmed
-# → 6809         Metformin                            matched='metformin' status=affirmed
+# → 44054006     Type 2 Diabetes                     matched='T2DM' status=affirmed
+# → 6809         Metformin                           matched='metformin' status=affirmed
 # CKD excluded — negated by ConText
 ```
 

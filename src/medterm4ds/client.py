@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
-from medterm4ds.core.env import env_int, env_str
+from medterm4ds.core.env import env_bool, env_int, env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.engines.api import RemoteApiEngine
 from medterm4ds.engines.api.engine import DEFAULT_REMOTE_TIMEOUT
@@ -29,7 +28,6 @@ from medterm4ds.services.hierarchy import (
     get_descendants,
     get_parents,
 )
-from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.optimize import optimize_codes
@@ -39,6 +37,22 @@ from medterm4ds.services.resolution import resolve_codes
 CodeInput = CodeRef | tuple[str, str]
 CodeArg = CodeInput | Sequence[CodeInput]
 CodeValueArg = str | Sequence[str]
+
+
+def _as_source_list(sources):
+    """One name as a one-element list, any other iterable copied into a list.
+
+    An empty iterable stays empty (the service refuses it) and a value that
+    is not iterable is left as it is, for the service's own error to name it.
+    """
+    if isinstance(sources, str):
+        return [sources]
+    if sources is None or isinstance(sources, (bytes, bytearray)):
+        return sources
+    try:
+        return list(sources)
+    except TypeError:
+        return sources
 
 
 class Terminology:
@@ -242,8 +256,12 @@ class Terminology:
         code: CodeValueArg | None = None,
         *,
         direction: str,
-        max_depth: int = 1,
+        # One traversal in two shapes: the DataFrame form walks the depth
+        # `hierarchy` walks (5, the QC-426 default every other surface uses)
+        # and accepts the same flags.
+        max_depth: int = 5,
         limit: int | None = None,
+        include_retired: bool = False,
         backend: str = "pandas",
     ):
         """Traverse hierarchy and return a DataFrame."""
@@ -258,6 +276,7 @@ class Terminology:
                 direction=direction,
                 max_depth=max_depth,
                 limit=limit,
+                include_retired=include_retired,
             )
         )
         if not records:
@@ -484,13 +503,28 @@ class Terminology:
     ):
         """Search active terminology names.
 
-        If ``mode`` is specified ('lexical', 'semantic', or 'hybrid'), uses
-        the intelligent text-to-code search service (BM25 + SapBERT).
-        If ``mode`` is None (default), uses the legacy LIKE-based search.
+        If ``mode`` is specified ('lexical', 'semantic', 'hybrid', or
+        'canonical'), uses the intelligent text-to-code search service
+        (BM25 + SapBERT, or the canonical artifacts). If ``mode`` is None
+        (default), uses the legacy LIKE-based search.
+
+        ``tty_filters`` applies to that legacy search only: it matches atoms,
+        while the intelligent modes match codes, so passing it with a
+        ``mode`` raises ``ValueError`` instead of silently ignoring it.
+        ``sources`` may be one name or any iterable of names; the search
+        service rejects an explicitly empty value rather than widening it to
+        every vocabulary.
         """
         if mode:
             from medterm4ds.services.search import search as search_service
-            src_list = [sources] if isinstance(sources, str) else list(sources) if sources else None
+
+            if tty_filters:
+                raise ValueError(
+                    "tty_filters applies only to the default name search (mode=None); "
+                    "the lexical, semantic, hybrid and canonical modes match codes, "
+                    "not atoms."
+                )
+            src_list = _as_source_list(sources)
             # QC-400: pass the engine so result displays are canonicalized to
             # the engine preferred term — same convention FHIR $search emits.
             return search_service(query, mode=mode, sources=src_list, count=limit, engine=self.engine)
@@ -734,7 +768,25 @@ def open_duckdb_engine(
 
     if config is None:
         config = local_duckdb_config("balanced")
-    con = duckdb.connect(str(path), read_only=read_only)
+    # When the caller did not choose a thread count and the operator
+    # opted into MEDTERM4DS_NATIVE_THREADS, size the engine connection
+    # to it; an explicit config.threads stays authoritative.
+    if config.threads is None:
+        from dataclasses import replace
+
+        from medterm4ds.core.runtime import native_thread_count
+
+        pinned = native_thread_count()
+        if pinned is not None:
+            config = replace(config, threads=pinned)
+    # A configured thread count is handed to duckdb.connect itself, not
+    # only to the post-connect PRAGMA the engine mixin issues: the PRAGMA
+    # alone would let the connection start its pool at DuckDB's default
+    # and resize it afterwards.
+    connect_kwargs: dict[str, Any] = {"read_only": read_only}
+    if config.threads is not None:
+        connect_kwargs["config"] = {"threads": int(config.threads)}
+    con = duckdb.connect(str(path), **connect_kwargs)
     engine = LocalDuckDBEngine(con, config=config, progress=progress)
     return con, engine
 
@@ -791,12 +843,15 @@ def connect(
         version: UMLS release tag (default ``2026AA``).
         cache_dir: Override cache root (default ``~/.medterm4ds/``).
         offline: Skip all network calls. Use existing cache only.
-            Defaults to ``MEDTERM4DS_OFFLINE`` env var if set.
+            Defaults to the ``MEDTERM4DS_OFFLINE`` env var (1/true/yes/on;
+            any other value, including 0 and false, means online).
         prepare_cache: Prepare the low-memory temp tables at connect time.
             The prepared scope is ``DEFAULT_INVENTORY_SOURCES`` (9 sources,
             including ATC) — the same scope the CLI/api/mcp/fhir servers
             use — so a prepared Python engine answers ATC lookups the same
             way every other surface does (QC-469).
+        cache_sources: Narrow the prepared scope to these sources; None
+            (the default) is ``DEFAULT_INVENTORY_SOURCES``.
         cache_indexes: Create temp indexes during prepare_cache. Defaults
             to False, matching the server surfaces; index creation adds
             ~28s and ~0.8GB to a production prepare for little gain on
@@ -833,8 +888,8 @@ def connect(
     if db_path is None:
         from medterm4ds.core.provision import provision
 
-        resolved_offline = offline if offline is not None else bool(
-            os.getenv("MEDTERM4DS_OFFLINE")
+        resolved_offline = offline if offline is not None else env_bool(
+            "MEDTERM4DS_OFFLINE", False
         )
         db_path = provision(
             version=version,
@@ -853,14 +908,12 @@ def connect(
     )
     con, engine = open_duckdb_engine(db_path, read_only=read_only, config=config)
     if prepare_cache:
-        # QC-469 (HIGH): use the 9-source DEFAULT_INVENTORY_SOURCES (with
-        # ATC), not the engine's 8-source default. Pre-fix,
-        # connect(prepare_cache=True) shadowed mrconso without ATC, so
-        # t.lookup('ATC', ...) silently returned None on the ONLY surface
-        # that prepares by explicit opt-in while CLI (unprepared), MCP, api,
-        # and FHIR all answered it.
-        sources = DEFAULT_INVENTORY_SOURCES if cache_sources is None else cache_sources
-        engine.prepare_cache(sources, create_indexes=cache_indexes)
+        # QC-469 (HIGH): the cache must cover the default inventory (with
+        # ATC). Pre-fix, connect(prepare_cache=True) shadowed mrconso with
+        # the engine's shorter default, so t.lookup('ATC', ...) silently
+        # returned None on the only surface that prepares by explicit
+        # opt-in. None now resolves to the one default, in the engine.
+        engine.prepare_cache(cache_sources, create_indexes=cache_indexes)
     return Terminology(engine, connection=con)
 
 
@@ -924,11 +977,18 @@ def _code_refs_from_args(
         # iterables the facade accepted pre-QC-005. Guard on "iterable, not
         # a string" instead; the int/float case still fails the per-item
         # string check below.
-        if isinstance(code, Iterable) and not isinstance(code, str):
+        # EV1501-2:: bytes/bytearray are Iterables of
+        # ints, so they passed as "a sequence of codes" and were answered
+        # with one not-found row per byte.
+        if isinstance(code, Iterable) and not isinstance(code, (str, bytes, bytearray)):
             return [CodeRef(source=source_or_codes, code=value) for value in code], False
+        if isinstance(code, (bytes, bytearray)):
+            hint = "; decode bytes to str before passing them"
+        else:
+            hint = f'; pass code="{code}" instead'
         raise TypeError(
             f"code must be a string or a sequence of strings, got "
-            f"{type(code).__name__} ({code!r}); pass code=\"{code}\" instead"
+            f"{type(code).__name__} ({code!r}){hint}"
         )
 
     if isinstance(source_or_codes, str):

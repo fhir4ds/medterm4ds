@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import duckdb
+
 from medterm4ds.core.models import CodeRef, OptimizeResult
 from medterm4ds.engines.duckdb._engine_base import *  # noqa: F401,F403
 
@@ -69,6 +71,21 @@ class _OptimizeOps:
             raise ValueError(
                 f"source {source!r} has no codes in this database "
                 f"(check the SAB spelling, e.g. ICD10CM / SNOMEDCT_US)"
+            )
+        if not _is_isa_relationship(rel) and not self._relationship_exists(source, rel):
+            raise ValueError(
+                f"relationship {rel!r} matches no UMLS relationship of source "
+                f"{source!r} in this database; use 'isa' (the FHIR spelling "
+                "'is-a' is accepted)"
+            )
+        unknown = self._optimize_unknown_codes(source, {ref.code for ref in refs})
+        if unknown:
+            logger.warning(
+                "optimize: %d input code(s) are not in source %s in this database "
+                "and are emitted as their own include rules: %s%s",
+                len(unknown), source,
+                ", ".join(repr(code) for code in unknown[:10]),
+                " …" if len(unknown) > 10 else "",
             )
 
         leaves = self._normalize_optimize_input(refs, rel)
@@ -221,16 +238,98 @@ class _OptimizeOps:
             ).fetchone()
             if row is not None:
                 return True
-        if self._table_exists("mrconso"):
+        mrconso = self._raw_table("mrconso")
+        if mrconso is not None:
             return (
                 self.con.execute(
-                    "SELECT 1 FROM mrconso WHERE SAB = ? LIMIT 1",
+                    f"SELECT 1 FROM {mrconso} WHERE SAB = ? LIMIT 1",
                     [source],
                 ).fetchone()
                 is not None
             )
         return True
 
+    def _raw_table(self, name: str) -> str | None:
+        """A raw UMLS table by its qualified name, or None without the table.
+
+        The unqualified names ``mrconso`` and ``mrrel`` are the active-only
+        shadow ``prepare_cache`` builds for its own sources on every server.
+        The optimizer's checks ask what the database holds, so they read the
+        raw tables, as resolution does.
+        """
+        from medterm4ds.engines.duckdb.prepared import _raw_ref
+
+        ref = _raw_ref(name, con=self.con)
+        try:
+            self.con.execute(f"SELECT 1 FROM {ref} LIMIT 0")
+        except duckdb.CatalogException:
+            return None
+        return ref
+
+
+
+    def _optimize_unknown_codes(self, source: str, codes: set[str]) -> list[str]:
+        """Input codes that have no active atom in ``source`` here.
+
+        They are kept as their own include rules (an optimizer must not drop
+        a code), so without this report a typo or a padded code enters the
+        value set with no signal.
+        """
+        if not codes:
+            return []
+        mrconso = self._raw_table("mrconso")
+        if mrconso is not None:
+            known = {
+                str(row[0])
+                for row in self.con.execute(
+                    f"SELECT DISTINCT CODE FROM {mrconso} "
+                    "WHERE SAB = ? AND SUPPRESS = 'N' AND CODE IS NOT NULL AND CODE != ''",
+                    [source],
+                ).fetchall()
+            }
+        elif self._table_exists("atoms"):
+            known = {
+                str(row[0])
+                for row in self.con.execute(
+                    "SELECT DISTINCT code FROM mt4ds.atoms "
+                    "WHERE source = ? AND is_active AND code IS NOT NULL AND code != ''",
+                    [source],
+                ).fetchall()
+            }
+        else:
+            # A database that carries only the prepared walk tables has no
+            # atom table to check against; the report is skipped, not an error.
+            return []
+        return sorted(codes - known)
+
+    def _relationship_exists(self, source: str, relationship: str) -> bool:
+        """True when ``source`` carries this UMLS RELA/REL value in mrrel.
+
+        The same predicate the non-isa walk uses, so a False answer means
+        the walk can never match: without this check every input code came
+        back as its own rule, indistinguishable from an input without a
+        hierarchy, with the unmatched value echoed as ``relationship``.
+        """
+        mrrel = self._raw_table("mrrel")
+        mrconso = self._raw_table("mrconso")
+        if mrrel is None or mrconso is None:
+            # No relationship table, so no non-isa relationship can match
+            # (the walk itself would fail on the same missing table).
+            return False
+        return (
+            self.con.execute(
+                f"""
+                SELECT 1
+                FROM {mrrel} r
+                JOIN {mrconso} c ON c.AUI = r.AUI1
+                WHERE c.SAB = ?
+                  AND (r.RELA IN (?) OR r.REL IN (?))
+                LIMIT 1
+                """,
+                [source, relationship, relationship],
+            ).fetchone()
+            is not None
+        )
 
 
     def _leaf_descendants_for_candidates(

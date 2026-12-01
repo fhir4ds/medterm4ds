@@ -42,7 +42,7 @@ mt.CodeInfo(
 
 `to_dict()` fields:
 
-```python
+```text
 source, code, name, cui, aui, tty, suppress
 ```
 

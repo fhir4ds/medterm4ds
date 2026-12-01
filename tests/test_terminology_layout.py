@@ -13,6 +13,8 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import faiss
@@ -262,6 +264,92 @@ class TestResolve:
         monkeypatch.setenv("MEDTERM4DS_RENDER_POLICY_VERSION", "rp_other")
         with pytest.raises(term.TerminologyLayoutError, match="fingerprints"):
             term.resolve(tmp_path, space_id=built["space"])
+
+
+def _dead_pid() -> int:
+    """A pid that no longer exists: a child that has already been reaped."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
+
+
+class TestInterruptedRefreshRecovery:
+    """``data cache-refresh --terminology`` renames the active release to
+    ``.stale-<release>-<pid>`` before its multi-GB download and renames it
+    back afterwards. A refresh that dies in between (kill, power loss)
+    leaves nothing active, and readers then fell back to the legacy layout
+    or downloaded the release again. Readers now put such a leftover back
+    first; one owned by a refresh that is still running is left alone."""
+
+    @staticmethod
+    def _release_at_default_root(tmp_path: Path) -> tuple[Path, dict]:
+        cache_root = tmp_path / "cache"
+        built = _build_release(
+            cache_root / "terminology" / term.DEFAULT_TERMINOLOGY_RELEASE
+        )
+        return cache_root, built
+
+    @staticmethod
+    def _leave_as_a_killed_refresh_would(built: dict, pid: int) -> Path:
+        base = built["base"]
+        stale = base.parent / f".stale-{base.name}-{pid}"
+        base.rename(stale)
+        partial = base.parent / f".tmp-{base.name}-{pid}"
+        partial.mkdir()
+        (partial / "partial.bin").write_bytes(b"half a download")
+        return stale
+
+    def test_resolve_puts_the_release_back(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("MEDTERM4DS_TERMINOLOGY_DIR", raising=False)
+        root, built = self._release_at_default_root(tmp_path)
+        self._leave_as_a_killed_refresh_would(built, _dead_pid())
+
+        paths = term.resolve(root, space_id=built["space"])
+
+        assert paths is not None
+        assert paths.base == built["base"]
+        assert (paths.canonical / "value_sets.json").is_file()
+        assert not [
+            p for p in built["base"].parent.iterdir()
+            if p.name.startswith((".stale-", ".tmp-"))
+        ]
+
+    def test_a_leftover_name_that_only_looks_numeric_does_not_break_resolve(self, tmp_path, monkeypatch):
+        """A leftover whose "pid" passes ``str.isdigit()`` but is not a
+        decimal digit must be ignored, not crash every later ``resolve()``."""
+        monkeypatch.delenv("MEDTERM4DS_TERMINOLOGY_DIR", raising=False)
+        root, built = self._release_at_default_root(tmp_path)
+        base = built["base"]
+        odd = base.parent / f".stale-{base.name}-\u00b2"
+        base.rename(odd)
+
+        assert term.resolve(root, space_id=built["space"]) is None
+        assert odd.is_dir()
+
+    def test_download_reuses_it_instead_of_fetching(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("MEDTERM4DS_TERMINOLOGY_DIR", raising=False)
+        root, built = self._release_at_default_root(tmp_path)
+        self._leave_as_a_killed_refresh_would(built, _dead_pid())
+
+        import huggingface_hub
+
+        def must_not_fetch(**_kwargs):
+            raise AssertionError("the release is on disk; nothing may be fetched")
+
+        monkeypatch.setattr(huggingface_hub, "snapshot_download", must_not_fetch)
+        paths = term.download(root, space_id=built["space"])
+
+        assert paths is not None
+        assert paths.base == built["base"]
+
+    def test_refresh_still_running_is_left_alone(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("MEDTERM4DS_TERMINOLOGY_DIR", raising=False)
+        root, built = self._release_at_default_root(tmp_path)
+        stale = self._leave_as_a_killed_refresh_would(built, os.getpid())
+
+        assert term.resolve(root, space_id=built["space"]) is None
+        assert stale.is_dir()
+        assert not built["base"].exists()
 
 
 class TestServiceIntegration:

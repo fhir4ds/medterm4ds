@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import duckdb
@@ -28,12 +29,18 @@ if TYPE_CHECKING:
 
 from medterm4ds import __version__
 from medterm4ds.apps._asyncutil import run_db as _run_db
+from medterm4ds.apps._request_limits import (
+    MAX_BATCH_ENTRIES,
+    MAX_REQUEST_BODY_BYTES,
+    RequestBodyGuard,
+)
 from medterm4ds.core.config import local_duckdb_config
-from medterm4ds.core.env import env_bool, env_int, env_str
+from medterm4ds.core.env import env_bool, env_int, env_port, env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.core.paths import DEFAULT_FHIR4PX_BASELINE_DIR, cache_dir, env_pin
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.engines.fhir import (
+    PSEUDO_SYSTEM_SOURCES,
     SYSTEM_TO_FHIR_URI,
     canonical_system_uri,
     fhir_uri_to_system,
@@ -75,7 +82,7 @@ from medterm4ds.services.extraction import (
     DEFAULT_SEARCH_MODE as DEFAULT_EXTRACT_MODE,
 )
 from medterm4ds.services.hierarchy import get_descendants_bfs, is_descendant
-from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, normalize_sources
+from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, sources_from_env
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.search import MAX_QUERY_CHARS as MAX_SEARCH_QUERY_CHARS
@@ -93,7 +100,7 @@ DEFAULT_PORT = 8001
 # crash zone while staying far above real clinical-note sizes. Root cause is
 # upstream (PyFastNER C code); this cap is the mitigation. Operators can still
 # override via MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS but should stay below 70K.
-MAX_EXTRACT_TEXT_CHARS = int(os.getenv("MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS", "50000"))
+MAX_EXTRACT_TEXT_CHARS = int(env_str("MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS", "50000"))
 # Cap on rendered length of user-supplied strings in error messages. Defends
 # against reflected XSS in EHR clients that render OperationOutcome.diagnostics
 # as HTML, and against log-injection via control chars.
@@ -405,6 +412,21 @@ def expand_url_pattern(
     )
 
 
+def implicit_value_set_system(url: str) -> str | None:
+    """The source named by the implicit whole-system value set URL.
+
+    FHIR R4 defines the value set of all codes of a code system as the
+    system URL with ``/vs`` appended. ``$expand`` resolves that form for
+    every advertised system; ``$validate-code`` resolves it to the same
+    whole-system gate (it read ``/vs`` as a root concept, or called the
+    url unresolvable). ``None`` for any other URL.
+    """
+    stripped = url.rstrip("/")
+    if not stripped.endswith("/vs"):
+        return None
+    return fhir_uri_to_system(stripped[:-3])
+
+
 def resolve_implicit_vs_gate(
     url: str, engine: LocalDuckDBEngine
 ) -> tuple[str, str]:
@@ -436,6 +458,11 @@ def resolve_implicit_vs_gate(
     path_parts = parsed.path.strip("/").split("/")
     query_params = parse_qs(parsed.query)
     fhir_vs_raw = query_params.get("fhir_vs", [""])[0]
+
+    if not fhir_vs_raw:
+        whole_system = implicit_value_set_system(url)
+        if whole_system is not None:
+            return whole_system, ""
 
     query_code: str | None = None
     fhir_vs = fhir_vs_raw
@@ -615,11 +642,11 @@ class FhirApiSettings:
             raise RuntimeError("MEDTERM4DS_DB is required for the FHIR API.")
         return cls(
             db_path=Path(db_path),
-            memory_profile=os.getenv("MEDTERM4DS_MEMORY_PROFILE", "fast"),
+            memory_profile=env_str("MEDTERM4DS_MEMORY_PROFILE", "fast"),
             search_index_dir=env_pin("MEDTERM4DS_SEARCH_INDEX_DIR"),
             # QC-390: same env contract as the MCP server (apps/mcp.py
             # McpSettings.from_env) so operators tune both surfaces once.
-            sources=normalize_sources(os.getenv("MEDTERM4DS_SOURCES")),
+            sources=sources_from_env(os.getenv("MEDTERM4DS_SOURCES")),
             # CR-044 (review-5 finding 6): env_str treats whitespace-only as
             # unset like the facade/CLI; the old ``or None`` idiom passed
             # " " through to validate_memory_limit and crashed at startup.
@@ -778,6 +805,73 @@ _EXTRACT_KNOWN_PARAMS = frozenset(
 )
 
 
+def subsumption_sources_of(engine: LocalDuckDBEngine) -> frozenset[str]:
+    """Sources whose hierarchy rows the served database holds.
+
+    Decides which code systems ``/fhir/metadata?mode=terminology`` promises
+    ``$subsumes`` for. Computed at startup, while the engine has no other
+    user: under a small memory profile one probe of the raw relationship
+    table takes seconds, and no request should wait behind that.
+    """
+    return frozenset(
+        source
+        for source in SYSTEM_TO_FHIR_URI
+        if source not in PSEUDO_SYSTEM_SOURCES and engine.has_hierarchy(source)
+    )
+
+
+def _body_diagnostic(error: dict[str, Any]) -> str:
+    """Diagnostics for a request body FastAPI could not read as the body model.
+
+    ``error`` is one ``RequestValidationError`` entry whose ``loc`` starts
+    with ``body``: a missing body, bytes that are not JSON, a JSON value of
+    the wrong shape, or a member that failed its own validation.
+    """
+    location = [str(part) for part in error.get("loc", [])]
+    message = error.get("msg", "Invalid request")
+    kind = error.get("type", "")
+    # The parser's position is not a path into the body: say why it stopped.
+    if kind == "json_invalid":
+        detail = (error.get("ctx") or {}).get("error") or message
+        return f"Request body is not valid JSON: {detail}"
+    if kind == "missing":
+        return (
+            "Request body is required for this POST request "
+            "(a FHIR resource in JSON form)."
+        )
+    if kind in ("dict_type", "model_attributes_type"):
+        return "Request body must be a JSON object (a FHIR resource)."
+    if len(location) > 1:
+        return f"Request body {'.'.join(location[1:])}: {message}"
+    return f"Request body: {message}"
+
+
+def fhir_parameter_entries(body: dict[str, Any]) -> list[Any]:
+    """``parameter`` entries of a FHIR Parameters body, read defensively.
+
+    The one iteration boundary for every reader of a Parameters body (the
+    nested ``_parameter_entries`` inside ``create_fhir_app`` delegates here).
+    Absent, JSON null, and non-array ``parameter`` values all read as "no
+    entries": iterating them raised TypeError that reached the client as a
+    bare 500. Per-entry shape guards stay with each reader.
+    """
+    if not isinstance(body, dict):
+        return []
+    raw = body.get("parameter")
+    return raw if isinstance(raw, list) else []
+
+
+def _coding_array(codeable_concept: dict[str, Any]) -> list[Any]:
+    """``coding`` entries of a client-supplied CodeableConcept, read defensively.
+
+    Absent, JSON null, and non-array ``coding`` values read as "no codings"
+    for the same reason as ``fhir_parameter_entries``: iterating a non-array
+    raised TypeError that reached the client as a bare 500.
+    """
+    raw = codeable_concept.get("coding")
+    return raw if isinstance(raw, list) else []
+
+
 def _parameter_names_present(body: dict[str, Any]) -> set[str]:
     """Names of every parameter entry in a FHIR Parameters body.
 
@@ -788,10 +882,7 @@ def _parameter_names_present(body: dict[str, Any]) -> set[str]:
     type.
     """
     names: set[str] = set()
-    # QC-245 family: a JSON null ``parameter`` value means absent —
-    # iterate nothing rather than crash on None.
-    entries = body.get("parameter") or []
-    for param in entries if isinstance(body, dict) else []:
+    for param in fhir_parameter_entries(body):
         if isinstance(param, dict) and "name" in param:
             names.add(str(param["name"]))
     return names
@@ -799,7 +890,7 @@ def _parameter_names_present(body: dict[str, Any]) -> set[str]:
 
 def _raw_parameter_value(body: dict[str, Any], name: str) -> Any:
     """First raw value[x] of a named parameter in a FHIR Parameters body."""
-    for param in body.get("parameter", []) if isinstance(body, dict) else []:
+    for param in fhir_parameter_entries(body):
         if (
             isinstance(param, dict)
             and param.get("name") == name
@@ -977,9 +1068,8 @@ class _PatientFriendlyCache:
             if json_path.exists():
                 try:
                     with json_path.open() as f:
-                        self._data[source_lower] = json.load(f)
-                    loaded.append(source_lower)
-                except (json.JSONDecodeError, OSError) as exc:
+                        data = json.load(f)
+                except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
                     # CR-004/CR-015: this failure degrades $lookup output
                     # (no patient-friendly custom properties for this source).
                     # GLOBAL_RULES "Silent Fallbacks" requires WARNING+ for
@@ -992,13 +1082,52 @@ class _PatientFriendlyCache:
                         json_path, type(exc).__name__, exc, source_lower,
                     )
                     missing.append(source_lower)
+                    continue
+                if not isinstance(data, dict):
+                    # EV1510-1: valid JSON that is not a code -> entry object.
+                    # Stored anyway, the source was reported as loaded and
+                    # then every $lookup for it failed in get().
+                    logger.warning(
+                        "Patient-friendly JSON %s is not an object mapping "
+                        "codes to entries (got %s) — patient-friendly custom "
+                        "properties will be skipped for %s. Re-generate the "
+                        "artifact to restore enrichment.",
+                        json_path, type(data).__name__, source_lower,
+                    )
+                    missing.append(source_lower)
+                    continue
+                self._data[source_lower] = data
+                loaded.append(source_lower)
             else:
                 missing.append(source_lower)
         return {"loaded": loaded, "missing": missing, "dir": str(baseline)}
 
+
+
     def get(self, source: str, code: str) -> dict[str, Any] | None:
         """Look up pre-computed patient-friendly data for a code."""
         return self._data.get(source.lower(), {}).get(code)
+
+
+_PF_STRING_FIELDS = ("name", "match_type", "canonical_code", "canonical_system", "tty")
+
+
+def _malformed_patient_friendly_entry(entry: object) -> str | None:
+    """Say why a patient-friendly cache entry cannot enrich a ``$lookup``.
+
+    An entry is an object whose consumed fields are strings or null. Returns
+    a description of the first violation, or ``None`` when the entry is
+    usable (``None`` itself means "no entry").
+    """
+    if entry is None:
+        return None
+    if not isinstance(entry, dict):
+        return f"expected an object, got {type(entry).__name__}"
+    for field in _PF_STRING_FIELDS:
+        value = entry.get(field)
+        if value is not None and not isinstance(value, str):
+            return f"{field} must be a string, got {type(value).__name__}"
+    return None
 
 
 def _log_startup_banner(
@@ -1098,8 +1227,8 @@ def _log_startup_banner(
             len(pf_missing), tuple(pf_missing), pf_summary.get("dir"),
         )
 
-    _ready_host = os.getenv("MEDTERM4DS_API_HOST", "127.0.0.1")
-    _ready_port = int(os.getenv("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT)))
+    _ready_host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
+    _ready_port = fhir_api_port()
     logger.info("FHIR API ready on %s:%d", _ready_host, _ready_port)
     logger.info("  Tunable env vars (set before startup):")
     logger.info("    FHIR_VS_MAX_DEPTH=%s   (cap on $expand?fhir_vs=isa descendant depth)", os.getenv("FHIR_VS_MAX_DEPTH", "5"))
@@ -1120,6 +1249,138 @@ try:
     from starlette.exceptions import HTTPException as StarletteHTTPException
 except ImportError:
     FastAPI = None  # type: ignore[assignment,misc]
+
+
+def coding_pair(coding: dict[str, Any]) -> tuple[str, str] | None:
+    """``(system, code)`` of a Coding whose system and code are strings.
+
+    FHIR R4 types both as ``string``. A value of any other type is not a
+    coding the client sent; it used to be ``str()``-coerced and looked up as
+    a code nobody wrote (``"['E11.9']"``).
+    """
+    system = coding.get("system")
+    code = coding.get("code")
+    if isinstance(system, str) and isinstance(code, str) and system.strip() and code.strip():
+        return system, code
+    return None
+
+
+def _compose_system(block: dict[str, Any]) -> str:
+    """``system`` of a ValueSet compose include/exclude block.
+
+    An absent or JSON null ``system`` reads as "" (a system-less block).
+    Any other non-string is refused: forwarded as a URI it reached the
+    canonical-URI resolver as a number or a list and failed with a bare 500.
+    A ``ValueError`` here is rendered as a 400 OperationOutcome by the
+    ``$expand`` callers (the QC-252 contract for unresolvable systems).
+    """
+    system = block.get("system")
+    if system is None:
+        return ""
+    if not isinstance(system, str):
+        raise ValueError(
+            "ValueSet.compose include/exclude system must be a string URI; "
+            f"got {type(system).__name__}."
+        )
+    return system
+
+
+def fhir_api_port() -> int:
+    """The port the FHIR API listens on: MEDTERM4DS_FHIR_API_PORT, 1-65535.
+
+    One reader for the startup banner, the advertised address and the
+    server's bind call, so an unusable value is the same named error at
+    startup and never a raw ValueError or a 500 at /fhir/metadata.
+    """
+    return env_port("MEDTERM4DS_FHIR_API_PORT", DEFAULT_PORT)
+
+
+def deployment_base_url() -> str:
+    """The address configured for this deployment, without the FHIR path.
+
+    ``MEDTERM4DS_API_HOST`` is the address clients call: a host, a host with
+    a port, or a URL that may carry a path prefix. A host without a scheme
+    takes ``MEDTERM4DS_API_SCHEME`` (http by default) and, unless it names a
+    port itself, ``MEDTERM4DS_FHIR_API_PORT``. A URL that names no port takes
+    that variable too, with one exception: an https URL is used as written
+    when the variable is not set, because the server's default port is not
+    one a client would reach with TLS.
+
+    Anything a client could not call raises a ValueError that names the
+    variable. The value is not repeated in the message: a URL may carry a
+    userinfo, and that may hold a secret.
+    """
+    host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
+    scheme = env_str("MEDTERM4DS_API_SCHEME", "http").lower()
+
+    def unusable() -> ValueError:
+        return ValueError(
+            "MEDTERM4DS_API_HOST must be an http or https server address, "
+            "such as fhir.example.org, fhir.example.org:8443 or "
+            "https://fhir.example.org/prefix, without userinfo, query or "
+            "fragment."
+        )
+
+    try:
+        parts = urlsplit(host if "://" in host else f"{scheme}://{host}")
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        raise unusable() from None
+    if (
+        parts.scheme not in ("http", "https")
+        or not hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+        or any(character.isspace() for character in host)
+    ):
+        raise unusable()
+    netloc = f"[{hostname}]" if ":" in hostname else hostname
+    path = parts.path.rstrip("/")
+    if port is not None:
+        return f"{parts.scheme}://{netloc}:{port}{path}"
+    if "://" in host and parts.scheme == "https" and env_str("MEDTERM4DS_FHIR_API_PORT") is None:
+        return f"{parts.scheme}://{netloc}{path}"
+    return f"{parts.scheme}://{netloc}:{fhir_api_port()}{path}"
+
+
+def _authority(value: str) -> str | None:
+    """``host`` or ``host:port`` as a URL authority, or None.
+
+    The forwarded host a proxy writes should be an authority. Anything else
+    (a scheme, a path, a userinfo, a port that is not a number) is not an
+    address and is ignored rather than advertised.
+    """
+    try:
+        parts = urlsplit(f"//{value}")
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        not hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path
+        or parts.query
+        or parts.fragment
+        or any(character.isspace() for character in value)
+    ):
+        return None
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{host}:{port}" if port is not None else host
+
+
+def _is_wildcard_host(host: str) -> bool:
+    """True for a bind-all address (0.0.0.0, ::): nobody can call it."""
+    try:
+        hostname = urlsplit(host if "://" in host else f"//{host}").hostname
+    except ValueError:
+        # Not an address at all; deployment_base_url() reports it.
+        return False
+    return hostname in ("", "0.0.0.0", "::")
 
 
 def expand_intensional_value_set(
@@ -1192,7 +1453,7 @@ def expand_intensional_value_set(
     for include in compose_includes:
         if not isinstance(include, dict):
             continue
-        inc_system = include.get("system", "")
+        inc_system = _compose_system(include)
         # QC-252 validation applies only when the block DECLARES a system.
         # A system-less include is the FHIR R4 §4.9.9 ``valueSet`` import
         # form (or a version-only include) — unimplemented here (CF-
@@ -1218,14 +1479,22 @@ def expand_intensional_value_set(
                 # ``str(None) == 'None'`` / '' and passed through as a
                 # fabricated contains entry. Coding.code is 1..1 — reject.
                 raw_code = concept.get("code")
-                if raw_code is None or not str(raw_code).strip():
+                if not isinstance(raw_code, str) or not raw_code.strip():
+                    # A value of another type is not a code: str() made a
+                    # contains entry out of "{'a': 1}".
                     raise ValueError(
                         "compose.include[].concept[].code must be a non-empty "
                         "string (FHIR R4 Coding.code is 1..1); got "
                         f"{raw_code!r}."
                     )
-                code_str = str(raw_code)
+                code_str = raw_code
                 display = concept.get("display") or ""
+                if not isinstance(display, str):
+                    raise ValueError(
+                        "compose.include[].concept[].display must be a string "
+                        f"when present (FHIR R4 Coding.display is a string); "
+                        f"got {type(display).__name__}."
+                    )
                 if not display and code_str:
                     concept_infos = get_code_infos(
                         [CodeRef(source, code_str)], engine=engine,
@@ -1344,7 +1613,7 @@ def expand_intensional_value_set(
     for exclude in compose_excludes:
         if not isinstance(exclude, dict):
             continue
-        exc_system = exclude.get("system", "")
+        exc_system = _compose_system(exclude)
         # See the include loop: system-less blocks (valueSet imports) are
         # silently ignored, not rejected (QC-252 covers declared systems).
         exc_source = _resolve_compose_system(exc_system) if exc_system else ""
@@ -1358,9 +1627,17 @@ def expand_intensional_value_set(
                 raw = c.get("code")
                 # Void entry (null/empty code): excludes nothing — skip
                 # rather than fabricate a 'None' exclusion key.
-                if raw is None or not str(raw).strip():
+                if raw is None or (isinstance(raw, str) and not raw.strip()):
                     continue
-                excluded.add((canonical_exc, str(raw)))
+                if not isinstance(raw, str):
+                    # str() made an exclusion key out of a value that is not
+                    # a code; an exclusion nobody wrote must not stand.
+                    raise ValueError(
+                        "compose.exclude[].concept[].code must be a non-empty "
+                        "string when present (FHIR R4 Coding.code is a string); "
+                        f"got {raw!r}."
+                    )
+                excluded.add((canonical_exc, raw))
         # EV06-SKEPTIC-3: non-list ``filter`` container guard (mirror of
         # the include loop).
         exc_filters = exclude.get("filter")
@@ -1450,6 +1727,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         app.state.engine = engine
         app.state.db_executor = db_executor
         app.state.ner_executor = ner_executor
+        app.state.subsumption_sources = subsumption_sources_of(engine)
         app.state.ready = True
         # Load optional search + patient-friendly caches and print a startup banner.
         bm25_summary = _load_bm25_indexes(app_settings.search_index_dir)
@@ -1513,9 +1791,15 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             # was stripped from its own diagnostic and rendered as
             # "Parameter 'unknown'".
             loc_parts = [str(p) for p in first.get("loc", [])]
-            loc = ".".join(loc_parts[1:])
-            msg = first.get("msg", "Invalid request")
-            diagnostics = f"Parameter '{loc or 'unknown'}': {msg}"
+            if loc_parts[:1] == ["body"]:
+                # The body itself failed: name the body, not a parameter
+                # the request never had ("Parameter '42': JSON decode
+                # error" was the JSON parser's position).
+                diagnostics = _body_diagnostic(first)
+            else:
+                loc = ".".join(loc_parts[1:])
+                msg = first.get("msg", "Invalid request")
+                diagnostics = f"Parameter '{loc or 'unknown'}': {msg}"
             if len(errors) > 1:
                 diagnostics += f" (and {len(errors) - 1} more validation error(s))"
         else:
@@ -1561,7 +1845,17 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
     async def _fhir_http_exception_handler(
         request: Request, exc: StarletteHTTPException
     ):
-        if isinstance(exc.detail, str):
+        if isinstance(exc.detail, str) and exc.status_code == 405:
+            # The router's own 405: say which methods the path serves.
+            allowed = (getattr(exc, "headers", None) or {}).get("Allow", "")
+            response = _fhir_error_response(
+                request,
+                405,
+                f"{request.method} is not allowed on {request.url.path}; "
+                f"served methods: {allowed or 'none'}.",
+                issue_code="not-supported",
+            )
+        elif isinstance(exc.detail, str):
             response = _fhir_error_response(request, exc.status_code, exc.detail)
         else:
             response = JSONResponse(
@@ -1619,7 +1913,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         )
 
     def _fhir_error_response(
-        request: Request, status: int, message: str
+        request: Request, status: int, message: str, issue_code: str = "processing"
     ) -> Response:
         """Accept-aware error response builder.
 
@@ -1644,9 +1938,24 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             clean = clean[:MAX_ERROR_FIELD_CHARS] + "…"
         return _fhir_response(
             request,
-            build_operation_outcome("error", "processing", clean),
+            build_operation_outcome("error", issue_code, clean),
             status=status,
         )
+
+    async def _unreadable_body(scope, receive, send, status: int, message: str) -> None:
+        """Answer a body the server will not read, in the negotiated format."""
+        outcome = _fhir_error_response(Request(scope, receive), status, message)
+        await outcome(scope, receive, send)
+
+    # FHIR R4 http.html §3.1.0.1.9: a body in a format the server does not
+    # read is answered 415, before any handler parses it. The same guard
+    # bounds the body at MAX_REQUEST_BODY_BYTES (413), declared or measured:
+    # the FHIR surface had no limit, so a 20 MB Bundle was parsed on request.
+    app.add_middleware(
+        RequestBodyGuard,
+        max_bytes=MAX_REQUEST_BODY_BYTES,
+        on_unreadable=_unreadable_body,
+    )
 
     def _wants_xml(request: Request) -> bool:
         """Negotiate XML vs JSON from the Accept header OR the _format query param.
@@ -1673,6 +1982,11 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         """
         # _format takes precedence over Accept per §3.1.0.1.11.
         fmt = request.query_params.get("_format", "").lower().strip()
+        # A media type may carry parameters (charset, fhirVersion). They say
+        # nothing about the format and are ignored here, as they are in the
+        # Accept header below: 'application/fhir+xml; fhirVersion=4.0' asked
+        # for XML and was answered JSON.
+        fmt = fmt.split(";", 1)[0].strip()
         # QC-318 (MEDIUM): query-string form decoding turns a literal '+' into
         # a space, so the spec-documented full-MIME value
         # ``_format=application/fhir+xml`` arrives as 'application/fhir xml'
@@ -1845,108 +2159,43 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         )
 
     # -- CapabilityStatement / TerminologyCapabilities --
-    def _deployment_base_url() -> str:
-        """Construct the deployment base URL from env vars.
+    def _advertised_root(request: Request) -> str:
+        """Scheme, host, port and path prefix of the address clients call.
 
-        Per GLOBAL_RULES.md "FHIR API Specifics": CapabilityStatement endpoint
-        URLs MUST reflect MEDTERM4DS_API_HOST and MEDTERM4DS_FHIR_API_PORT.
-
-        Scheme handling (found by SKEPTIC iteration TS-04, QA-037):
-        The prior `f"http://{host}:{port}"` literal produced a malformed
-        `http://https://host:port` URL when the operator set
-        MEDTERM4DS_API_HOST=https://fhir.example.com to advertise an HTTPS
-        deployment behind a reverse proxy. Per §4.7.2 'Servers SHOULD ensure
-        that all interactions occur over a secure connection' — the
-        advertisement MUST NOT silently downgrade an HTTPS deployment to
-        plain HTTP.
-
-        Resolution rules:
-        1. If MEDTERM4DS_API_HOST carries an explicit scheme (e.g.
-           `https://host`), honor it as-is and append port only when the
-           scheme's default port isn't already present.
-        2. Else use `http://` as the default scheme (localhost dev / behind
-           an HTTP reverse proxy). Operators wanting HTTPS MUST set the
-           host env var with a scheme OR set MEDTERM4DS_API_SCHEME=https.
+        ``MEDTERM4DS_API_HOST`` naming a server makes that the advertised
+        address. A wildcard such as 0.0.0.0 only says where the server
+        listens (HF Spaces binds one), so the request's own address is
+        advertised instead. ``MEDTERM4DS_FHIR_API_PORT`` alone advertises
+        the loopback address on that port. With neither set the address is
+        the request's, read through ``X-Forwarded-Proto`` and
+        ``X-Forwarded-Host`` when a reverse proxy set them. Raises the
+        operator error from ``deployment_base_url()``.
         """
-        host = os.getenv("MEDTERM4DS_API_HOST", "127.0.0.1")
-        # QC-336 (EC-15 LOW): an invalid MEDTERM4DS_FHIR_API_PORT ('' / 'abc')
-        # raised an unhandled ValueError -> bare 500 text/plain. Validate on
-        # both axes (parse + range 1-65535) and raise a ValueError with an
-        # operator-actionable message; the metadata handler converts it into
-        # a FHIR OperationOutcome per §3.1.0.1.9.
-        port_raw = os.getenv("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT))
-        try:
-            port = int(port_raw)
-        except ValueError:
-            raise ValueError(
-                f"MEDTERM4DS_FHIR_API_PORT must be an integer between 1 and "
-                f"65535; got {port_raw!r}."
-            ) from None
-        if not 1 <= port <= 65535:
-            raise ValueError(
-                f"MEDTERM4DS_FHIR_API_PORT must be an integer between 1 and "
-                f"65535; got {port!r}."
-            )
-        # Honor an explicit scheme-on-host (e.g. "https://fhir.example.com")
-        # or a separate scheme env var. The prior behavior hardcoded "http://"
-        # which silently downgraded HTTPS deployments (QA-037).
-        #
-        # Edge cases (found by HISTORIAN TS-04 QA-040):
-        # - IPv6 host (e.g. "https://[::1]"): the previous port-stripping
-        #   check `":" not in stripped.split("://", 1)[1]` evaluated False
-        #   for IPv6 (brackets contain `:`), causing the port to be dropped.
-        # - Trailing slash on host without scheme (e.g. "example.com/"):
-        #   the previous strip-trailing-slash logic only ran when the host
-        #   had a scheme, so the slash ended up between host and port
-        #   ("http://example.com/:8000").
-        # Fix: normalize host by stripping trailing slashes unconditionally
-        # and detect IPv6 by bracket presence rather than colon presence.
-        #
-        # QC-335 (EC-15 LOW): the scheme-less branch appended the env port
-        # unconditionally, producing a double port for a scheme-less host
-        # that already carries one ('[::1]:9001' -> 'http://[::1]:9001:8001');
-        # and neither branch normalized scheme/host case
-        # ('HTTPS://FHIR.EXAMPLE.COM' passed through verbatim). Scheme and
-        # host are case-insensitive per RFC 3986 §3.1/§3.2.2 — lowercase both.
-        if "://" in host:
-            # Host already carries scheme — strip trailing slash and use as-is.
-            # Append port only if the host string doesn't already include one
-            # (excluding IPv6 brackets which always contain `:`).
-            stripped = host.rstrip("/")
-            scheme_part, rest = stripped.split("://", 1)
-            normalized = f"{scheme_part.lower()}://{rest.lower()}"
-            # IPv6 hosts are bracketed: [::1]:port or [::1]. If the host
-            # already has a port (form [::1]:port OR hostname:port), don't
-            # append another.
-            # Detect existing port by checking for `]:NNN` (IPv6) or `:NNN`
-            # at the end (regular host) — must come after the host portion.
-            if rest.startswith("["):
-                # IPv6 form. Look for `]:` to find a port.
-                if "]" in rest and rest.rfind("]:") != -1:
-                    return normalized  # already has port
-                return f"{normalized}:{port}"
-            # Regular host: a colon AFTER the first character indicates port.
-            # (hostname cannot contain `:`.)
-            if ":" in rest:
-                return normalized  # already has port
-            return f"{normalized}:{port}"
-        # Strip trailing slash from host portion (defends against operator
-        # typos like "example.com/" producing malformed "host/:port").
-        host = host.rstrip("/")
-        # QC-335: a scheme-less host may already carry an explicit port
-        # ('[::1]:9001' or 'fhir.example.com:9001') — honor it instead of
-        # appending a second one. Bracket-aware port detection: look for
-        # ']:' (IPv6) or a single ':' (regular host).
-        already_ported = (
-            (host.startswith("[") and "]:" in host)
-            or (not host.startswith("[") and ":" in host)
-        )
-        scheme = os.getenv("MEDTERM4DS_API_SCHEME", "http")
-        if already_ported:
-            # Still a URL: prefix the (lowercased) scheme so implementation.url
-            # is never scheme-less ('[::1]:9001' -> 'http://[::1]:9001').
-            return f"{scheme.lower()}://{host.lower()}"
-        return f"{scheme.lower()}://{host.lower()}:{port}"
+        host = env_str("MEDTERM4DS_API_HOST")
+        if (host is not None and not _is_wildcard_host(host)) or (
+            host is None and env_str("MEDTERM4DS_FHIR_API_PORT") is not None
+        ):
+            return deployment_base_url()
+        scheme = request.url.scheme
+        forwarded_proto = request.headers.get("x-forwarded-proto", "")
+        first_proto = forwarded_proto.split(",", 1)[0].strip().lower()
+        if first_proto in ("http", "https"):
+            scheme = first_proto
+        netloc = request.url.netloc
+        forwarded_host = request.headers.get("x-forwarded-host", "")
+        first_host = _authority(forwarded_host.split(",", 1)[0].strip())
+        if first_host is not None:
+            netloc = first_host
+        return f"{scheme}://{netloc}"
+
+    def _subsumption_sources(request: Request) -> frozenset[str] | None:
+        """Sources whose hierarchy rows the served database holds, or None.
+
+        The set is computed at startup (see ``subsumption_sources_of``).
+        Before the app is ready there is none, and the builder keeps the
+        strategy registry's answer.
+        """
+        return getattr(request.app.state, "subsumption_sources", None)
 
     @app.get("/fhir/metadata")
     async def metadata(request: Request, mode: str | None = Query(None)):
@@ -1969,21 +2218,22 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # server started on a non-default uvicorn port no longer advertises
         # the DEFAULT_PORT endpoint. Explicit env configuration still wins
         # (GLOBAL_RULES.md "FHIR API Specifics").
-        if (
-            os.getenv("MEDTERM4DS_API_HOST") is None
-            and os.getenv("MEDTERM4DS_FHIR_API_PORT") is None
-        ):
-            base_url = f"{request.url.scheme}://{request.url.netloc}"
-        else:
-            try:
-                base_url = _deployment_base_url()
-            except ValueError as exc:
-                return _fhir_error_response(request, 500, str(exc))
+        try:
+            root = _advertised_root(request)
+        except ValueError as exc:
+            return _fhir_error_response(request, 500, str(exc))
+        # The REST interfaces of this server live under /fhir: the service
+        # base URL a client can call ends with that path.
+        base_url = f"{root.rstrip('/')}/fhir"
 
         if mode is None or mode in ("full", "normative"):
             payload = build_capability_statement(base_url)
         elif mode == "terminology":
-            payload = build_terminology_capabilities(base_url)
+            # Promise $subsumes for a code system only when the served
+            # database holds its hierarchy.
+            payload = build_terminology_capabilities(
+                base_url, subsumption_sources=_subsumption_sources(request)
+            )
         else:
             # Input validation per FHIR conformance — only None/full/normative/
             # terminology are valid mode values per §3.1.0.10. Returning the
@@ -2058,6 +2308,12 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             return _fhir_error_response(
                 request, 400,
                 "Bundle.entry must be a list (or omitted for an empty batch).",
+            )
+        if len(request_entries) > MAX_BATCH_ENTRIES:
+            return _fhir_error_response(
+                request, 413,
+                f"Bundle carries {len(request_entries)} entries; at most "
+                f"{MAX_BATCH_ENTRIES} are processed in one request.",
             )
 
         response_entries: list[dict[str, Any]] = []
@@ -3226,20 +3482,31 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         code_info = results[0] if results else None
 
         # Enrich with patient_friendly custom properties.
-        # Per CS-02 HISTORIAN QA-046: defensively guard against malformed
-        # pf_cache entries (per-code value that is not a dict). The TS-04
-        # HISTORIAN QA-038 "silent-wrong-answer at error-isolation boundary"
-        # class applies — without this guard, ``pf.get('name')`` raises
-        # ``AttributeError`` (e.g. when ``pf`` is a list), which propagates
-        # past the route handler (which only checks ``isinstance(payload,
-        # Response)``) to FastAPI's default 500 with text/plain body. FHIR R4
-        # §3.1.0.1.5 + §3.1.0.1.9 require an OperationOutcome body with
-        # ``application/fhir+json`` Content-Type on every error response.
-        # Skip silently when the entry is malformed (consistent with "no PF
-        # data found" — the custom properties are optional Out parameters
-        # whose absence is spec-conformant per §4.8.21.1 0..* cardinality).
+        # Per CS-02 HISTORIAN QA-046 + QC-04 EV1510-1: guard against
+        # malformed pf_cache entries (a value that is not a dict, or a
+        # consumed field that is not a string). The TS-04 HISTORIAN QA-038
+        # "silent-wrong-answer at error-isolation boundary" class applies:
+        # ``pf.get('name')`` on a list, or ``.lower()`` on a non-string
+        # canonical_system inside ``sab_label_to_fhir_uri``, raises
+        # ``AttributeError`` past the route handler to FastAPI's default
+        # 500 with text/plain body. FHIR R4 §3.1.0.1.5 + §3.1.0.1.9 require
+        # an OperationOutcome body with ``application/fhir+json``
+        # Content-Type on every error response. Skip with a WARNING when the
+        # entry is malformed (consistent with "no PF data found" — the
+        # custom properties are optional Out parameters whose absence is
+        # spec-conformant per §4.8.21.1 0..* cardinality).
         custom_props: dict[str, Any] = {}
         pf = pf_cache.get(source, code)
+        malformed = _malformed_patient_friendly_entry(pf)
+        if malformed is not None:
+            logger.warning(
+                "Malformed patient-friendly cache entry for source=%r "
+                "code=%r (%s) — skipping custom-property enrichment. "
+                "Re-generate the patient_friendly_%s.json artifact to "
+                "silence this warning.",
+                source, code, malformed, source.lower(),
+            )
+            pf = None
         if isinstance(pf, dict):
             custom_props["patient-friendly"] = pf.get("name")
             custom_props["match-type"] = pf.get("match_type")
@@ -3270,18 +3537,6 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     custom_props["canonical-system"] = raw_sab
             if pf.get("tty"):
                 custom_props["tty"] = pf.get("tty")
-        elif pf is not None:
-            # Malformed entry — log at WARNING (operator signal) and skip
-            # custom-property enrichment. The Out `property` group is 0..*
-            # per FHIR R4 §4.8.21.1, so absence is spec-conformant; the
-            # lookup still succeeds with the engine's canonical data.
-            logger.warning(
-                "Malformed patient-friendly cache entry for source=%r "
-                "code=%r (expected dict, got %s) — skipping custom-property "
-                "enrichment. Re-generate the patient_friendly_%s.json "
-                "artifact to silence this warning.",
-                source, code, type(pf).__name__, source.lower(),
-            )
 
         return build_parameters_lookup(
             code_info,
@@ -4177,6 +4432,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             [mapping],
             source_system_uri=source_uri,
             source_code=code,
+            target_system_uri="urn:athena:concept-id",
         )
 
     def _do_translate_associations(
@@ -4750,6 +5006,14 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 continue
             system_uri = coding.get("system", "")
             code = coding.get("code", "")
+            # A system or code that is not a string (a number, a list) names
+            # no concept: read it as missing, like an absent one. Forwarded
+            # to the closure table it failed inside DuckDB and reached the
+            # client as a bare 500.
+            if not isinstance(system_uri, str):
+                system_uri = ""
+            if not isinstance(code, str):
+                code = ""
             if code and system_uri:
                 # QC-271 (HIGH): the prior ``fhir_uri_to_system(x) or x``
                 # fallback accepted unresolvable system URIs (uppercase
@@ -5453,18 +5717,10 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         parsed = urlparse(url)
         path = parsed.path.rstrip("/")
 
-        # Form (a): URL ends with /vs and the prefix (scheme://host[:port]/path)
-        # is a known code system URI. Strip the trailing /vs from the full URL
-        # to reconstruct the system URI (the path alone loses scheme+host).
-        if path.endswith("/vs"):
-            # Reconstruct the prefix URL by removing the trailing "/vs" from
-            # the original URL string. urlparse + path manipulation alone
-            # would lose the scheme://host portion.
-            stripped = url.rstrip("/")
-            if stripped.endswith("/vs"):
-                prefix = stripped[:-3]
-                if fhir_uri_to_system(prefix) is not None:
-                    return True
+        # Form (a): the URL ends with /vs and the prefix is a known code
+        # system URI. One reader for $expand, $validate-code and this check.
+        if implicit_value_set_system(url) is not None:
+            return True
 
         # Form (b): SNOMED all-codes — base SNOMED URI with ?fhir_vs (no =isa)
         # and no code in the path. The intensional form with a code (e.g.
@@ -5523,17 +5779,16 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
 
         # Determine the source name from the URL form.
         if path.endswith("/vs"):
-            # Form (a): <system-uri>/vs — reconstruct the system URI by
-            # stripping the trailing /vs from the full URL (path alone loses
-            # scheme+host).
-            stripped = url.rstrip("/")
-            prefix = stripped[:-3] if stripped.endswith("/vs") else ""
-            source = fhir_uri_to_system(prefix)
+            # Form (a): <system-uri>/vs. implicit_value_set_system reads the
+            # system URI for $expand, $validate-code and the URL check alike.
+            source = implicit_value_set_system(url)
             if source is None:
                 return _fhir_error(
                     400,
                     f"Unrecognized code system URI in implicit value set URL: {url!r}",
                 )
+            # The system URI is the URL without its /vs suffix.
+            prefix = url.rstrip("/")[:-3]
             # CF-HISTORIAN-VS02-02 RESOLVED (TS-03 SKEPTIC resweep QA-001):
             # re-resolve the client-supplied prefix through
             # ``canonical_system_uri`` so ``contains[].system`` echoes the
@@ -6172,8 +6427,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         the conformant fix at the iteration boundary. Found by QC-001
         (EDGE_CASE) — regression of the 10th PROMOTED pattern's intent.
         """
-        raw = body.get("parameter")
-        return raw if isinstance(raw, list) else []
+        return fhir_parameter_entries(body)
 
     def _wrong_typed_parameter(
         body: dict[str, Any], names: set[str], *, boolean_names: set[str] = frozenset()
@@ -6254,6 +6508,13 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             if not isinstance(param, dict):
                 continue
             name = param.get("name", "")
+            # A parameter is addressed by its name: an entry whose ``name``
+            # is not a string (a list, an object, a number) names nothing
+            # and is skipped here. Keying ``out`` on it raised TypeError
+            # (unhashable) for a list or object, which reached the client as
+            # a bare 500; the unknown-name check reports it as a 400.
+            if not isinstance(name, str):
+                continue
             # QC-046/QC-056 (HIGH): the previous iteration included
             # ``valueBoolean`` and called ``str(value)`` on it. Python's
             # ``str(True) == 'True'`` (capital T) silently coerces a wrong-
@@ -6297,8 +6558,9 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             if not isinstance(param, dict):
                 continue
             value = param.get("valueBoolean")
-            if isinstance(value, bool):
-                out[str(param.get("name", ""))] = value
+            name = param.get("name", "")
+            if isinstance(value, bool) and isinstance(name, str):
+                out[name] = value
         return out
 
     def _extract_coding_from_parameters(body: dict[str, Any]) -> tuple[str, str] | None:
@@ -6339,10 +6601,9 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             coding = param.get("valueCoding")
             if not isinstance(coding, dict):
                 continue
-            system = coding.get("system")
-            code = coding.get("code")
-            if system and code:
-                return str(system), str(code)
+            pair = coding_pair(coding)
+            if pair is not None:
+                return pair
         return None
 
     def _extract_codeable_concept_from_parameters(body: dict[str, Any]) -> tuple[str, str] | None:
@@ -6378,13 +6639,12 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             cc = param.get("valueCodeableConcept")
             if not isinstance(cc, dict):
                 continue
-            for coding in (cc.get("coding") or []):  # QC-245: explicit null ≠ absent
+            for coding in _coding_array(cc):
                 if not isinstance(coding, dict):
                     continue
-                system = coding.get("system")
-                code = coding.get("code")
-                if system and code:
-                    return str(system), str(code)
+                pair = coding_pair(coding)
+                if pair is not None:
+                    return pair
         return None
 
     def _extract_all_coding_pairs_from_codeable_concept(
@@ -6418,13 +6678,12 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             if not isinstance(cc, dict):
                 continue
             pairs: list[tuple[str, str]] = []
-            for coding in (cc.get("coding") or []):  # QC-245: explicit null ≠ absent
+            for coding in _coding_array(cc):
                 if not isinstance(coding, dict):
                     continue
-                system = coding.get("system")
-                code = coding.get("code")
-                if system and code:
-                    pairs.append((str(system), str(code)))
+                pair = coding_pair(coding)
+                if pair is not None:
+                    pairs.append(pair)
             if pairs:
                 return pairs
         return None
@@ -6752,6 +7011,37 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
     _register_conformance_routes()
 
     # -- Catch-all for unknown FHIR resource types --
+    def _unsupported_path(resource_type: str) -> str:
+        """Diagnostics for a request path no route matches.
+
+        The resource type is client-supplied and is echoed in bounded form
+        (MAX_ERROR_FIELD_CHARS elsewhere). A supported type name, or
+        "metadata", reaches these routes only through a path the server
+        does not serve (a trailing slash, an operation it lacks): the
+        client is told where the type is served instead of being told the
+        type is unsupported.
+        """
+        clean = "".join(ch for ch in resource_type if ch >= " " or ch == " ")
+        shown = clean if len(clean) <= 64 else f"{clean[:64]}... ({len(clean)} characters)"
+        if clean in ("CodeSystem", "ValueSet", "ConceptMap"):
+            return (
+                f"Nothing is served at this path for {clean}: this terminology "
+                "server is read-only and stores no resources. Its operations "
+                f"are invoked at /fhir/{clean}/$<operation>; the list is at "
+                "GET /fhir/metadata."
+            )
+        if clean == "metadata":
+            return (
+                "Nothing is served below this path: the capability statement "
+                "is at GET /fhir/metadata."
+            )
+        return (
+            f"Resource type {shown!r} is not supported by this "
+            "terminology server. medterm4ds exposes CodeSystem, ValueSet, "
+            "and ConceptMap (per FHIR R4 §4.7.1.1) plus the terminology "
+            "operations listed in /fhir/metadata."
+        )
+
     # Registered LAST so all explicit routes (operations + CodeSystem/ValueSet/
     # ConceptMap READ+SEARCH) match first. Without this, requests for any other
     # FHIR resource type (Patient, Observation, etc.) get Starlette's default
@@ -6769,10 +7059,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             build_operation_outcome(
                 "error",
                 "not-found",
-                f"Resource type {resource_type!r} is not supported by this "
-                "terminology server. medterm4ds exposes CodeSystem, ValueSet, "
-                "and ConceptMap (per FHIR R4 §4.7.1.1) plus the terminology "
-                "operations listed in /fhir/metadata.",
+                _unsupported_path(resource_type),
             ),
             status=404,
         )
@@ -6787,10 +7074,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             build_operation_outcome(
                 "error",
                 "not-found",
-                f"Resource type {resource_type!r} is not supported by this "
-                "terminology server. medterm4ds exposes CodeSystem, ValueSet, "
-                "and ConceptMap (per FHIR R4 §4.7.1.1) plus the terminology "
-                "operations listed in /fhir/metadata.",
+                _unsupported_path(resource_type),
             ),
             status=404,
         )
@@ -6820,10 +7104,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             build_operation_outcome(
                 "error",
                 "not-supported",
-                f"Resource type {resource_type!r} is not supported by this "
-                "terminology server. medterm4ds is read-only and exposes "
-                "CodeSystem, ValueSet, and ConceptMap (per FHIR R4 §4.7.1.1) "
-                "plus the terminology operations listed in /fhir/metadata.",
+                _unsupported_path(resource_type),
             ),
             status=405,
         )
@@ -6838,10 +7119,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             build_operation_outcome(
                 "error",
                 "not-supported",
-                f"Resource type {resource_type!r} is not supported by this "
-                "terminology server. medterm4ds is read-only and exposes "
-                "CodeSystem, ValueSet, and ConceptMap (per FHIR R4 §4.7.1.1) "
-                "plus the terminology operations listed in /fhir/metadata.",
+                _unsupported_path(resource_type),
             ),
             status=405,
         )
@@ -6854,7 +7132,7 @@ def main() -> int:
     """Run the FHIR API server, bound to localhost."""
     import uvicorn
 
-    host = os.getenv("MEDTERM4DS_API_HOST", "127.0.0.1")
+    host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
     # QC-344 (EC-15 LOW): MEDTERM4DS_API_HOST is documented as optionally
     # scheme-carrying ('https://fhir.example.com') for the advertised base
     # URL, but uvicorn's bind address must be a bare host — feeding the
@@ -6868,7 +7146,7 @@ def main() -> int:
         host = host.split("]", 1)[0] + "]"
     elif ":" in host:
         host = host.split(":", 1)[0]
-    port = int(os.getenv("MEDTERM4DS_FHIR_API_PORT", str(DEFAULT_PORT)))
+    port = fhir_api_port()
     if host not in {"127.0.0.1", "::1", "localhost"}:
         logger.warning(
             "Binding to %s — this exposes the FHIR API to external networks.", host

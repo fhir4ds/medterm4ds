@@ -94,15 +94,19 @@ class TestR2PostSearchEndpoint:
     """R2 — POST _search SHALL be supported (§3.1.0.13)."""
 
     def test_r20_form_encoded_search(self, fhir_client):
-        """POST /fhir/CodeSystem/_search with form body → currently
-        405. WHEN the endpoint lands, flip to 200 searchset."""
+        """POST /fhir/CodeSystem/_search with a form body. The endpoint does
+        not exist: the JSON control in test_r21 answers 405. A body in a
+        media type the server does not read is refused as 415 before any
+        route is matched. WHEN the endpoint lands, flip both pins to a 200
+        searchset expectation."""
         r = fhir_client.post(
             "/fhir/CodeSystem/_search", data={"url": SNOMED_URI}
         )
-        assert r.status_code == 405, (
-            f"POST _search now {r.status_code} — flip this pin to a "
-            "200 searchset expectation."
+        assert r.status_code == 415, (
+            f"POST _search now {r.status_code} — flip this pin (and r21) "
+            "to a 200 searchset expectation."
         )
+        assert r.json()["resourceType"] == "OperationOutcome"
 
     def test_r21_parameters_body_search(self, fhir_client):
         """Parameters-body variant of the same endpoint."""

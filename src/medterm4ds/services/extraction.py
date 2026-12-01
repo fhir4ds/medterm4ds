@@ -29,7 +29,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from medterm4ds.core.env import env_int
+from medterm4ds.core.env import env_int, env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.core.normalize import expand_source_aliases, source_label
 from medterm4ds.services.extraction_cues import (
@@ -75,7 +75,7 @@ from medterm4ds.services.extraction_cues import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_NER_MODEL = os.getenv("MEDTERM4DS_NER_MODEL", "knowledgator/gliner-bi-small-v2.0")
+DEFAULT_NER_MODEL = env_str("MEDTERM4DS_NER_MODEL", "knowledgator/gliner-bi-small-v2.0")
 # Pinned revision (commit SHA) of DEFAULT_NER_MODEL so Hugging Face weight
 # drift can't silently change extraction recall — drift observed 2026-08-14.
 # Override (or disable with an empty value) via MEDTERM4DS_NER_MODEL_REVISION.
@@ -109,8 +109,8 @@ DEFAULT_NER_CALIBRATION_ID: str = ""
 # Canonical mode is the default — it searches canonical anchor names directly
 # via the FAISS concept index, with a 0.70 confidence floor that filters weak
 # matches. Hybrid/lexical modes still available for callers who want raw UMLS.
-DEFAULT_SEARCH_MODE = os.getenv("MEDTERM4DS_EXTRACTION_MODE", "canonical")
-DEFAULT_MIN_GRADE = os.getenv("MEDTERM4DS_EXTRACTION_MIN_GRADE", "certain")
+DEFAULT_SEARCH_MODE = env_str("MEDTERM4DS_EXTRACTION_MODE", "canonical")
+DEFAULT_MIN_GRADE = env_str("MEDTERM4DS_EXTRACTION_MIN_GRADE", "certain")
 
 
 def _env_min_grade_override() -> str | None:
@@ -120,7 +120,7 @@ def _env_min_grade_override() -> str | None:
     default-floor resolution below honors operator overrides without a
     module reload, and stays testable.
     """
-    return os.getenv("MEDTERM4DS_EXTRACTION_MIN_GRADE")
+    return env_str("MEDTERM4DS_EXTRACTION_MIN_GRADE")
 
 DEFAULT_SECTIONS = tuple(
     s.strip()
@@ -145,7 +145,7 @@ DEFAULT_LABELS = [
 
 # NER confidence threshold. Lower = more recall, more false positives.
 # 0.15 calibrated by the model team for the knowledgator model + 9-label set.
-DEFAULT_THRESHOLD = float(os.getenv("MEDTERM4DS_NER_THRESHOLD", "0.15"))
+DEFAULT_THRESHOLD = float(env_str("MEDTERM4DS_NER_THRESHOLD", "0.15"))
 
 # Bind the default calibration id now that the calibrated pair is defined.
 DEFAULT_NER_CALIBRATION_ID = _calibration_id(DEFAULT_LABELS, DEFAULT_THRESHOLD)
@@ -1267,7 +1267,14 @@ class NlpPipeline:
         # DEFAULT_NER_MODEL_REVISION) so weight drift can't silently change
         # extraction recall; None (explicit constructor override or empty
         # env var) loads the repo head / local path unpinned.
+        # Opt-in pool sizing (MEDTERM4DS_NATIVE_THREADS): applied before
+        # GLiNER is imported, because importing it loads torch. A no-op
+        # when the operator did not opt in.
+        from medterm4ds.core.runtime import apply_thread_pinning
+
+        apply_thread_pinning()
         from gliner import GLiNER
+
         self._ner_model = GLiNER.from_pretrained(
             self._ner_model_name, revision=self._ner_model_revision,
         )
@@ -1675,6 +1682,55 @@ def _validate_min_grade(grade: str) -> None:
     if grade not in _GRADE_ORDER:
         valid = ", ".join(sorted(_GRADE_ORDER))
         raise ValueError(f"Unknown min_grade: {grade!r}. Valid: {valid}.")
+
+
+def _validate_ner_labels(ner_labels: list[str] | str | None) -> list[str] | None:
+    """Validate a per-call NER label override (EV1519-2).
+
+    ``None`` keeps the pipeline defaults and a bare ``str`` is the
+    single-label form. Anything else must be a list of non-blank strings:
+    an empty list reached GLiNER as its own ``IndexError``, and a blank
+    label ('', ' ') was accepted and left the mention's vocabulary
+    unconstrained at resolve time.
+    """
+    if ner_labels is None:
+        return None
+    if isinstance(ner_labels, str):
+        ner_labels = [ner_labels]
+    if not isinstance(ner_labels, (list, tuple)):
+        raise TypeError(
+            "ner_labels must be a list of label strings, a single label "
+            f"string, or None; got {type(ner_labels).__name__}."
+        )
+    labels = list(ner_labels)
+    if not labels:
+        raise ValueError(
+            "ner_labels must not be empty: pass None to detect with the "
+            "default labels."
+        )
+    for index, label in enumerate(labels):
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError(
+                "ner_labels must be non-blank label strings "
+                f"(index {index} is {label!r})."
+            )
+    return labels
+
+
+def _drop_unsearchable(spans: list[FilteredSpan]) -> list[FilteredSpan]:
+    """Drop spans no search mode can resolve (EV1519-1).
+
+    ``SearchService`` rejects a query longer than ``MAX_QUERY_CHARS``. One
+    such mention — a pasted URL or blob that the NER model typed as an
+    entity — failed ``extract()`` for its WHOLE document with that
+    search-layer error, in every mode and format. Every candidate text the
+    resolvers derive from a span is a substring of the span text, so an
+    over-long span can never resolve: it is dropped like any other
+    unresolved mention instead of failing its document.
+    """
+    from medterm4ds.services.search import MAX_QUERY_CHARS
+
+    return [s for s in spans if len(s.text.strip()) <= MAX_QUERY_CHARS]
 
 
 def _annotation_marker_values(
@@ -2342,6 +2398,7 @@ class ExtractionService:
             call; QC-175: each rebuild reloaded GLiNER+medspaCy, ~2.1s CPU
             and ~0.7GB transient RSS per flip).
         """
+        ner_labels = _validate_ner_labels(ner_labels)
         with self._lock:
             return self._find_terms_locked(
                 text,
@@ -2413,6 +2470,12 @@ class ExtractionService:
             Filter resolved concepts by anchor type. None uses the per-label
             default (e.g., medication label searches medication + drug_class).
             When set, overrides the per-label default.
+
+            In the lexical, semantic and hybrid modes the names must be
+            ones the category indexes serve (``SEARCH_CATEGORIES``): a
+            canonical-only name (``drug_class``, ``symptom``, ``vital``)
+            raises ``ValueError`` instead of silently disabling the filter
+            (EV1521-1).
         """
         from medterm4ds.services.search import (
             _result_types_to_prefixes,
@@ -2420,6 +2483,7 @@ class ExtractionService:
         )
 
         search = get_search_service()
+        spans = _drop_unsearchable(spans)
         search_mode = mode or self._search_mode
         # EV05-EXPLORER-1: the canonical-mode default floor is 'probable'
         # (v0.0.3 doctrine — anchors grade exact/probable at best, so
@@ -2564,20 +2628,25 @@ class ExtractionService:
             return _dedup_concepts(concepts)
 
         # --- Legacy path: per-span search (single span or non-canonical mode) ---
-        # QC-153: result_types must filter here too. Canonical mode forwards
-        # to search.canonical (prefix filter). Legacy modes use BM25 category
-        # (SEARCH_CATEGORIES vocabulary — a subset of result_type values);
-        # categories that don't exist in the BM25 index can never match, so
-        # filtering on the intersection preserves caller intent.
-        from medterm4ds.services.search import SEARCH_CATEGORIES
+        # QC-153: result_types is a hard filter here too. This path also
+        # serves a SINGLE span in canonical mode, where result_types goes to
+        # search.canonical's prefix filter and every canonical name is
+        # valid. The lexical, semantic and hybrid modes instead use BM25
+        # category (SEARCH_CATEGORIES vocabulary — a subset of result_type
+        # values), so there a name must be one the category indexes serve:
+        # an explicit filter made only of canonical-only names (drug_class,
+        # symptom, vital) used to intersect away to an empty set and be
+        # silently skipped (EV1521-1 — the same posture as SearchService
+        # since EV1516-3).
+        from medterm4ds.services.search import _validate_legacy_result_types
 
-        requested_types = (
-            {result_types.lower().strip()}
-            if isinstance(result_types, str)
-            else {t.lower().strip() for t in result_types}
-            if result_types
-            else None
-        )
+        requested_types = None
+        if result_types and search_mode != "canonical":
+            requested_types = _validate_legacy_result_types(
+                [result_types]
+                if isinstance(result_types, str)
+                else list(result_types)
+            )
         concepts = []
         # QC-172: legacy modes ran one full search PER SPAN with zero dedup —
         # a 10K-char note with 310 spans / 26 distinct texts did 11.9x
@@ -2598,11 +2667,17 @@ class ExtractionService:
             if search_mode == "canonical":
                 r = search.canonical(text, result_types=rt, sources=ss, count=5)
             else:
-                r = search.search(text, mode=search_mode, sources=ss, count=5)
-                if requested_types is not None:
-                    cat_filter = requested_types.intersection(SEARCH_CATEGORIES)
-                    if cat_filter:
-                        r = [x for x in r if x.category in cat_filter]
+                # The category restriction belongs to the search: applied
+                # after the list was cut to its best five rows over every
+                # category, it returned nothing whenever the matching rows
+                # ranked sixth or later.
+                r = search.search(
+                    text,
+                    mode=search_mode,
+                    sources=ss,
+                    count=5,
+                    result_types=sorted(requested_types) if requested_types is not None else None,
+                )
             _search_cache[cache_key] = r
             return r
 
@@ -2776,6 +2851,7 @@ class ExtractionService:
                 )
                 for s in spans_lists
             ]
+        spans_lists = [_drop_unsearchable(s) for s in spans_lists]
 
         from medterm4ds.services.search import (
             _result_types_to_prefixes,
@@ -2978,6 +3054,8 @@ class ExtractionService:
         # used to fall through the == "annotated"/== "terms" branches and
         # silently return codes-shaped results (CLI/FHIR reject the same
         # input; the Python surface was the lenient one).
+        # EV1519-2: validate the label override before the model sees it.
+        ner_labels = _validate_ner_labels(ner_labels)
         if format not in ("codes", "terms", "annotated"):
             raise ValueError(
                 f"Unknown format: {format!r}. "
@@ -2986,8 +3064,20 @@ class ExtractionService:
         if format == "annotated":
             _normalize_annotation_fields(annotation_fields)
         if format != "terms":
-            from medterm4ds.services.search import _result_types_to_prefixes
+            from medterm4ds.services.search import (
+                _result_types_to_prefixes,
+                _validate_legacy_result_types,
+            )
             _result_types_to_prefixes(result_types)
+            if result_types and (mode or self._search_mode) != "canonical":
+                # The lexical, semantic and hybrid modes refuse names that
+                # only the canonical vocabulary serves; refuse them here
+                # too, before the model runs, not after it.
+                _validate_legacy_result_types(
+                    [result_types]
+                    if isinstance(result_types, str)
+                    else list(result_types)
+                )
             if min_grade is not None:
                 _validate_min_grade(min_grade)
 

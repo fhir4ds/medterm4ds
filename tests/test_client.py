@@ -548,6 +548,18 @@ def test_lookup_rejects_non_string_code_with_helpful_message():
         terms.lookup("SNOMEDCT_US", 44054006)
 
 
+def test_lookup_rejects_bytes_code_instead_of_iterating_per_byte():
+    """EV1501-2 (QC-01 SKEPTIC, LOW): a bytes code was accepted as "a
+    sequence of strings" and iterated per byte, so ``lookup("SNOMEDCT_US",
+    b"44054006")`` answered with eight not-found rows instead of an error."""
+    terms = mt.Terminology(StaticTerminologyEngine())
+
+    with pytest.raises(TypeError, match="code must be a string or a sequence of strings, got bytes"):
+        terms.lookup("SNOMEDCT_US", b"44054006")
+    with pytest.raises(TypeError, match="code must be a string or a sequence of strings, got bytearray"):
+        terms.lookup("SNOMEDCT_US", bytearray(b"44054006"))
+
+
 def test_parents_rejects_int_code_in_tuple():
     """Regression for QC-054 (EDGE_CASE LOW): int code silently coerced.
 
@@ -623,3 +635,53 @@ def test_connect_opens_local_duckdb_database(tmp_path):
         row = terms.lookup("ICD10CM", "E11.9")
 
     assert row.name == "Type 2 diabetes mellitus"
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [("0", False), ("false", False), ("no", False), ("off", False), ("", False), ("1", True), ("true", True), ("YES", True)],
+)
+def test_connect_reads_the_offline_variable_as_a_boolean(monkeypatch, value, expected):
+    """MEDTERM4DS_OFFLINE=0 asked for the network and got the opposite: the
+    variable was read as "any non-empty string is true"."""
+    import medterm4ds.core.provision as provision_mod
+
+    seen = {}
+
+    def fake_provision(**kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("stop before opening a database")
+
+    monkeypatch.setattr(provision_mod, "provision", fake_provision)
+    monkeypatch.delenv("MEDTERM4DS_DB", raising=False)
+    monkeypatch.setenv("MEDTERM4DS_OFFLINE", value)
+    with pytest.raises(RuntimeError, match="stop before opening a database"):
+        mt.connect()
+    assert seen["offline"] is expected
+
+
+def test_hierarchy_forms_walk_the_same_depth_and_honour_the_same_flags():
+    """`hierarchy` and `hierarchy_df` are one traversal in two shapes.
+
+    QC-426 moved the list form's default depth from 1 to 5, to match every
+    other surface, and left the DataFrame form at 1: for the same call one
+    shape returned a third of the ancestors and the other all of them. The
+    DataFrame form also could not ask for retired concepts.
+    """
+    seen = []
+
+    class _RecordingEngine(StaticTerminologyEngine):
+        def get_code_relations(self, codes, **kwargs):
+            seen.append(dict(kwargs))
+            return []
+
+    terms = mt.Terminology(_RecordingEngine())
+    terms.hierarchy(("SNOMEDCT_US", "44054006"), direction="ancestors")
+    terms.hierarchy_df(("SNOMEDCT_US", "44054006"), direction="ancestors")
+    assert [call["max_depth"] for call in seen] == [5, 5]
+    assert [call["include_retired"] for call in seen] == [False, False]
+
+    terms.hierarchy_df(
+        ("SNOMEDCT_US", "44054006"), direction="ancestors", max_depth=2, include_retired=True
+    )
+    assert seen[-1]["max_depth"] == 2 and seen[-1]["include_retired"] is True

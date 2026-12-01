@@ -33,6 +33,7 @@ from types import MappingProxyType
 from typing import Any
 
 from medterm4ds.core import paths as _paths
+from medterm4ds.core.env import env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.core.normalize import SOURCE_LABELS, expand_source_aliases
 from medterm4ds.core.paths import env_pin, terminology_root
@@ -106,7 +107,7 @@ GRADE_PROBABLE_COSINE = 0.75
 # selects the resolution mode: 'auto' (default) prefers split artifacts
 # when present and falls back to the legacy revision-keyed layout;
 # 'legacy' forces the legacy layout (instant rollback kill-switch).
-_LAYOUT_ENV = os.getenv("MEDTERM4DS_LAYOUT", "auto").strip().lower()
+_LAYOUT_ENV = env_str("MEDTERM4DS_LAYOUT", "auto").strip().lower()
 # 'auto' (default): terminology release → split → legacy.
 # 'terminology' / 'split' / 'legacy' pin one layout (explicit operator
 # contracts never silently fall through).
@@ -369,7 +370,7 @@ def _hf_download(allow_patterns: list[str]) -> None:
         repo_type="model",
         local_dir=str(_CACHE_DIR),
         allow_patterns=allow_patterns,
-        token=os.getenv("HF_TOKEN"),
+        token=env_str("HF_TOKEN"),
     )
     # Provenance marker so cache-info/refresh can report WHAT the cache
     # holds without trusting mtimes or file contents.
@@ -420,36 +421,47 @@ def _hf_download_atomic(
             f"Or manually download from https://huggingface.co/{_HF_REPO_ID}"
         ) from None
     from medterm4ds.core.artifact_manifest import atomic_rename_dir
+    from medterm4ds.core.staging import recover_parked_dir, sweep_staging
 
     os_pid = os.getpid()
     tmp_root = target_root.parent / f".tmp-{family}-{os_pid}"
+    # A killed download cannot clean its staging dir up: sweep the dead ones.
+    sweep_staging(target_root.parent, f".tmp-{family}-")
+    # A swap killed after the previous unit was parked (and before the new
+    # one landed) left no unit in its place: put that unit back first.
+    target = target_root / family if unit_subpath is None else target_root / family / unit_subpath
+    recover_parked_dir(target)
     if tmp_root.exists():
         shutil.rmtree(tmp_root)
     tmp_root.mkdir(parents=True, exist_ok=True)
-    logger.info(
-        "Downloading artifacts from Hugging Face (%s, revision=%s) → %s/%s ...",
-        _HF_REPO_ID, revision, target_root, family,
-    )
-    snapshot_download(
-        repo_id=_HF_REPO_ID,
-        revision=revision,
-        repo_type="model",
-        local_dir=str(tmp_root),
-        allow_patterns=allow_patterns,
-        token=os.getenv("HF_TOKEN"),
-    )
-    if unit_subpath is None:
-        atomic_rename_dir(tmp_root / family, target_root / family)
-    else:
-        atomic_rename_dir(tmp_root / family / unit_subpath,
-                          target_root / family / unit_subpath)
+    try:
+        logger.info(
+            "Downloading artifacts from Hugging Face (%s, revision=%s) → %s/%s ...",
+            _HF_REPO_ID, revision, target_root, family,
+        )
+        snapshot_download(
+            repo_id=_HF_REPO_ID,
+            revision=revision,
+            repo_type="model",
+            local_dir=str(tmp_root),
+            allow_patterns=allow_patterns,
+            token=env_str("HF_TOKEN"),
+        )
+        if unit_subpath is None:
+            atomic_rename_dir(tmp_root / family, target_root / family)
+        else:
+            atomic_rename_dir(tmp_root / family / unit_subpath,
+                              target_root / family / unit_subpath)
+    except BaseException:
+        # A failed or interrupted fetch must not leave its partial download
+        # behind (the other downloaders clean up the same way).
+        shutil.rmtree(tmp_root, ignore_errors=True)
+        raise
     shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def _remote_latest_data_revision() -> str:
     """Latest data revision published on the HF repo's main branch."""
-    import os as _os
-
     try:
         from huggingface_hub import HfApi
     except ImportError:
@@ -457,7 +469,7 @@ def _remote_latest_data_revision() -> str:
             "huggingface_hub is required to resolve the latest data "
             "revision. Install with: pip install huggingface_hub"
         ) from None
-    api = HfApi(token=_os.getenv("HF_TOKEN"))
+    api = HfApi(token=env_str("HF_TOKEN"))
     files = api.list_repo_files(_HF_REPO_ID, repo_type="model", revision="main")
     revs = [
         m.group(1)
@@ -722,7 +734,9 @@ def _result_types_to_prefixes(result_types: str | list[str] | None) -> set[str]:
     types = [result_types] if isinstance(result_types, str) else list(result_types)
     prefixes: set[str] = set()
     for t in types:
-        key = t.lower().strip()
+        # EV1521 (QC-07): a non-string entry is a value no mode knows —
+        # name it instead of failing on t.lower() with an AttributeError.
+        key = t.lower().strip() if isinstance(t, str) else None
         if key not in _RESULT_TYPE_TO_PREFIXES:
             valid = ", ".join(sorted(_RESULT_TYPE_TO_PREFIXES))
             raise ValueError(
@@ -730,6 +744,46 @@ def _result_types_to_prefixes(result_types: str | list[str] | None) -> set[str]:
             )
         prefixes.update(_RESULT_TYPE_TO_PREFIXES[key])
     return prefixes
+
+
+def _validate_legacy_result_types(result_types: list[Any]) -> set[str]:
+    """Validate ``result_types`` for the lexical, semantic and hybrid modes.
+
+    Returns the normalised (lower-cased, stripped) names, as
+    ``_result_types_to_prefixes`` does for canonical mode. Raises
+    ``ValueError`` for a name that no mode knows and for a canonical-only
+    name (``drug_class``, ``symptom``, ``vital``) that the category indexes
+    cannot serve. Those used to be intersected away, so a typo returned an
+    empty result indistinguishable from "no match" (EV1516-3 / TS-70 RQ1-RQ2).
+    """
+    wanted: set[str] = set()
+    unknown: list[Any] = []
+    canonical_only: list[Any] = []
+    for value in result_types:
+        key = value.lower().strip() if isinstance(value, str) else value
+        if isinstance(key, str) and key in SEARCH_CATEGORIES:
+            wanted.add(key)
+        elif isinstance(key, str) and key in CANONICAL_RESULT_TYPES:
+            canonical_only.append(value)
+        else:
+            unknown.append(value)
+    if not unknown and not canonical_only:
+        return wanted
+    problems = []
+    if unknown:
+        names = unknown[0] if len(unknown) == 1 else list(unknown)
+        problems.append(f"Unknown result type{'s' if len(unknown) > 1 else ''}: {names!r}.")
+    if canonical_only:
+        names = canonical_only[0] if len(canonical_only) == 1 else list(canonical_only)
+        problems.append(
+            f"Result type{'s' if len(canonical_only) > 1 else ''} {names!r} "
+            f"{'are' if len(canonical_only) > 1 else 'is'} served in canonical "
+            "mode (mode='canonical') only."
+        )
+    raise ValueError(
+        " ".join(problems)
+        + f" Lexical, semantic and hybrid search accept: {', '.join(SEARCH_CATEGORIES)}."
+    )
 
 
 # Reverse map for deriving the result_type from a canonical_id prefix.
@@ -1271,20 +1325,27 @@ class SearchService:
         return str(self._model_dir), None
 
     def _ensure_semantic(self):
+        # Double-checked under the same lock as the BM25 and canonical loads:
+        # a plain check-then-set let callers that arrive together each build
+        # an engine (and each load SapBERT into it), with the last writer's
+        # engine surviving.
         if self._semantic_engine is not None:
             return self._semantic_engine
-        model_dir, index_dir = self._resolve_semantic_layouts()
-        from medterm4ds.engines.fhir.semantic import SemanticSearchEngine
-        # Terminology model units carry no manifest.json; the release
-        # manifest's space (already fingerprint-verified in the resolver)
-        # is handed to the engine so space cross-checks stay live.
-        term = _resolve_terminology()
-        self._semantic_engine = SemanticSearchEngine(
-            model_dir,
-            index_dir=index_dir,
-            space_id=term.space_id if term is not None else None,
-        )
-        return self._semantic_engine
+        with self._ensure_lock:
+            if self._semantic_engine is not None:
+                return self._semantic_engine
+            model_dir, index_dir = self._resolve_semantic_layouts()
+            from medterm4ds.engines.fhir.semantic import SemanticSearchEngine
+            # Terminology model units carry no manifest.json; the release
+            # manifest's space (already fingerprint-verified in the resolver)
+            # is handed to the engine so space cross-checks stay live.
+            term = _resolve_terminology()
+            self._semantic_engine = SemanticSearchEngine(
+                model_dir,
+                index_dir=index_dir,
+                space_id=term.space_id if term is not None else None,
+            )
+            return self._semantic_engine
 
     def _resolve_split_data_dir(self) -> Path | None:
         """Resolve the split data/<revision> dir; None means use legacy.
@@ -1634,15 +1695,16 @@ class SearchService:
         client-side filter drops non-matching rows (``search
         --result-types lab --limit 1`` returned 0 results pre-fix).
 
-        Values that are not SEARCH_CATEGORIES (e.g. canonical-only types
-        like "symptom") intersect away; an empty intersection means the
-        request can match nothing, which callers turn into an empty result.
+        Every name is validated by ``_validate_legacy_result_types`` (the
+        same posture as canonical mode): a name outside SEARCH_CATEGORIES
+        raises ``ValueError`` instead of intersecting away to a silent empty
+        result (EV1516-3).
         """
         if not result_types:
             return categories
         if isinstance(result_types, str):
             result_types = [result_types]
-        wanted = set(result_types)
+        wanted = _validate_legacy_result_types(list(result_types))
         return [c for c in categories if c in wanted]
 
     @staticmethod
@@ -1733,6 +1795,12 @@ class SearchService:
         if not index_path.exists() or not meta_path.exists():
             self._concepts_loaded = True  # mark as checked; concept search unavailable
             return
+        # Opt-in pool sizing (MEDTERM4DS_NATIVE_THREADS): applied before
+        # faiss loads; a no-op when unset, once-latched if the semantic
+        # engine already applied it.
+        from medterm4ds.core.runtime import apply_thread_pinning
+
+        apply_thread_pinning()
         import faiss
         self._concepts_faiss = faiss.read_index(str(index_path))
         with meta_path.open() as f:
@@ -2080,7 +2148,13 @@ class SearchService:
             )
             return []
         try:
-            con = duckdb.connect(db_path, read_only=True)
+            # Size the pool this library opens when the operator opted in
+            # (MEDTERM4DS_NATIVE_THREADS); None leaves DuckDB's default.
+            from medterm4ds.core.runtime import duckdb_thread_config
+
+            con = duckdb.connect(
+                db_path, read_only=True, config=duckdb_thread_config()
+            )
         except Exception as exc:
             logger.warning(
                 "Ancestor fallback disabled: cannot open UMLS DB at %s "
@@ -3073,8 +3147,8 @@ class SearchService:
         legacy modes restrict the category indexes searched
         (``_restrict_categories``). In both cases ``count`` caps the
         FILTERED result set — callers must not truncate before filtering.
-        Legacy modes accept only SEARCH_CATEGORIES values; values outside
-        that set (e.g. canonical-only "symptom") match nothing.
+        Legacy modes accept only SEARCH_CATEGORIES values; any other name,
+        including a canonical-only one such as "symptom", raises ``ValueError``.
         """
         if mode == "canonical":
             # Canonical results carry the anchor's patient_friendly_name by
@@ -3128,9 +3202,9 @@ def get_search_service() -> SearchService:
         _service = SearchService(
             search_index_dir=env_pin("MEDTERM4DS_SEARCH_INDEX_DIR"),
             embedding_model_dir=env_pin("MEDTERM4DS_EMBEDDING_MODEL_DIR"),
-            canonical_path=os.getenv("MEDTERM4DS_CANONICAL_PATH", DEFAULT_CANONICAL_VALUE_SETS_PATH),
-            canonical_concepts_index=os.getenv("MEDTERM4DS_CANONICAL_INDEX", DEFAULT_CANONICAL_CONCEPTS_INDEX),
-            canonical_concepts_meta=os.getenv("MEDTERM4DS_CANONICAL_META", DEFAULT_CANONICAL_CONCEPTS_META),
+            canonical_path=env_str("MEDTERM4DS_CANONICAL_PATH", DEFAULT_CANONICAL_VALUE_SETS_PATH),
+            canonical_concepts_index=env_str("MEDTERM4DS_CANONICAL_INDEX", DEFAULT_CANONICAL_CONCEPTS_INDEX),
+            canonical_concepts_meta=env_str("MEDTERM4DS_CANONICAL_META", DEFAULT_CANONICAL_CONCEPTS_META),
         )
     return _service
 
@@ -3156,9 +3230,9 @@ def configure_search_service(
         # index (consumed by the associations source-resolution accessor)
         # served the default path in a server that honors the pin
         # everywhere else (get_search_service parity).
-        canonical_path=os.getenv("MEDTERM4DS_CANONICAL_PATH", DEFAULT_CANONICAL_VALUE_SETS_PATH),
-        canonical_concepts_index=os.getenv("MEDTERM4DS_CANONICAL_INDEX", DEFAULT_CANONICAL_CONCEPTS_INDEX),
-        canonical_concepts_meta=os.getenv("MEDTERM4DS_CANONICAL_META", DEFAULT_CANONICAL_CONCEPTS_META),
+        canonical_path=env_str("MEDTERM4DS_CANONICAL_PATH", DEFAULT_CANONICAL_VALUE_SETS_PATH),
+        canonical_concepts_index=env_str("MEDTERM4DS_CANONICAL_INDEX", DEFAULT_CANONICAL_CONCEPTS_INDEX),
+        canonical_concepts_meta=env_str("MEDTERM4DS_CANONICAL_META", DEFAULT_CANONICAL_CONCEPTS_META),
     )
     return _service
 
@@ -3193,7 +3267,8 @@ def search(
     result_types : Filter by clinical result type, applied SERVICE-SIDE so
         ``count`` caps the filtered set (canonical mode filters by
         canonical_id prefix; legacy modes restrict the category indexes
-        searched). Legacy modes accept only SEARCH_CATEGORIES values.
+        searched). Legacy modes accept only SEARCH_CATEGORIES values and
+        raise ``ValueError`` for any other name.
 
     Returns
     -------

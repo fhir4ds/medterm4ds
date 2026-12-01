@@ -44,6 +44,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from medterm4ds.core.env import env_str
+from medterm4ds.core.staging import STALE_PREFIX
+
 logger = logging.getLogger(__name__)
 
 MANIFEST_FILENAME = "manifest.json"
@@ -225,7 +228,7 @@ def serving_embedding_space() -> str:
     Read per-call (not at import) so tests and operators can rotate
     via MEDTERM4DS_EMBEDDING_SPACE without module reloads.
     """
-    return os.getenv(
+    return env_str(
         "MEDTERM4DS_EMBEDDING_SPACE",
         DEFAULT_SERVING_EMBEDDING_SPACE,
     )
@@ -244,7 +247,7 @@ def effective_embedding_space() -> str:
     last-resort lexicographic scan only when the EFFECTIVE space's
     unit is absent locally (k33), never to swallow a bad pin.
     """
-    explicit = os.getenv("MEDTERM4DS_EMBEDDING_SPACE")
+    explicit = env_str("MEDTERM4DS_EMBEDDING_SPACE")
     effective = (
         explicit if explicit is not None
         else DEFAULT_SERVING_EMBEDDING_SPACE
@@ -456,9 +459,20 @@ def atomic_rename_dir(tmp_dir: str | Path, target_dir: str | Path) -> None:
             f"atomic_rename_dir: target {target} is a symlink — refusing to "
             "rmtree through it. Remove the symlink and re-provision."
         )
-    if target.exists():
-        # rename(2) onto a non-empty dir is ENOTEMPTY (seen live when the
-        # legacy fallback re-provisioned over an existing family dir,
-        # 2026-11-05). Same replace semantics as terminology.download.
-        shutil.rmtree(target)
-    tmp.rename(target)
+    if not target.exists():
+        tmp.rename(target)
+        return
+    # rename(2) onto a non-empty dir is ENOTEMPTY (seen live when the
+    # legacy fallback re-provisioned over an existing family dir,
+    # 2026-11-05). The previous unit is parked, not deleted, until the
+    # staged one has landed: a process killed in between leaves a unit the
+    # next reader puts back (recover_parked_dir) instead of neither.
+    parked = target.parent / f"{STALE_PREFIX}{target.name}-{os.getpid()}"
+    target.rename(parked)
+    try:
+        tmp.rename(target)
+    except BaseException:
+        if not target.exists():
+            parked.rename(target)
+        raise
+    shutil.rmtree(parked, ignore_errors=True)

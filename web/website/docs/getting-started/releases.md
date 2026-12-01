@@ -4,6 +4,44 @@ title: Releases
 
 This page tracks Medical Terminology for Data Science package releases.
 
+## 0.0.15
+
+Validation and robustness release across lookup, mapping, search,
+extraction, discovery, the FHIR API and the cache. No breaking API
+changes; an invalid argument that used to return an empty or widened
+result now raises an error that names it.
+
+- **Thread pinning (opt-in)**: `MEDTERM4DS_NATIVE_THREADS=N` bounds the
+  torch, faiss and DuckDB thread pools when several processes share a
+  machine. Unset or `0` pins nothing; it is not a stability measure.
+- **`transformers` 5.x is allowed** (was `<5`), after the full suite ran
+  on 5.15.0 and 5.20.2.
+- **Search and extraction**: `Terminology.search` refuses `tty_filters`
+  with a mode and keeps an empty `sources` empty; an unknown
+  `result_types` name raises in every mode; name search keeps LOINC
+  surrogate codes out; `medterm4ds search` shows
+  canonical displays; `extract` drops a mention that is too long to
+  search instead of failing, validates `ner_labels`, and applies
+  `result_types` before the list is cut.
+- **FHIR API**: an unreadable request body answers 400, never 500; a body
+  over 10 MB answers 413 and a non-JSON media type 415;
+  `/fhir/metadata` advertises the address clients can call, behind a
+  proxy too; `$subsumes` is promised only where the database holds the
+  hierarchy; `ValueSet/$validate-code` resolves the implicit value set of
+  every code system; a method a path does not serve is reported as
+  `not-supported`.
+- **Discovery and `optimize`**: sources, TTY filters and argument types
+  are validated; `sample_codes()` works on a database that lacks a source
+  of the default inventory; `optimize` checks its `relationship` and
+  names input codes that are not in the source.
+- **Hierarchy**: `hierarchy_df()` walks the same default depth as
+  `hierarchy()` (five levels; it was one) and accepts `include_retired`.
+- **Cache and engine**: an interrupted `prepare-derived` or
+  `cache-refresh` leaves the previous complete copy in place; staging
+  directories of killed downloads are swept away; a blank
+  `MEDTERM4DS_*` pin means unset; extraction installs on Python 3.10 and
+  3.11 (NumPy stays below 2 there).
+
 ## 0.0.14
 
 Athena-serving and associations release: OMOP concept_id translation

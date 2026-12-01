@@ -1,8 +1,9 @@
-# Native memory-corruption crashes in the search path (WSL2) — open finding
+# Native memory-corruption crashes in the search path (WSL2) — host-level execution fault
 
 Date: 2026-11-04. Found while benchmarking AMUX-63 (fusion depth sweep).
-Board is off for this repo, so this file is the task record. Not yet
-root-caused; needs gdb/valgrind (not installed) or repro on another host.
+Board is off for this repo, so this file is the task record. The original
+investigation follows as written; see "Resolution (2026-11-28)" at the end
+for what the fault turned out to be.
 
 ## Symptom
 
@@ -71,3 +72,57 @@ reproduce on another host / native Linux box to split machine vs code.
 Benchmark/sweep runs must be checkpointed and retried in subprocesses
 (see `benchmarks/depth_sweep.py`). Long-lived servers may be affected
 too — possibly relevant to flakiness seen by the fhir4ds lane.
+
+## Resolution (2026-11-28)
+
+The symptom above is the same fault as fhir4ds's FHIR4-51, and it is not
+in medterm4ds. A core dump of a minimal reproduction shows the
+interpreter executing one bytecode instruction twice with memory intact.
+
+- **Reproduction**: a loop running this module's `_surface_distance` and
+  `_strip_accents` verbatim plus one small faiss call per batch, with
+  numpy + faiss-cpu only (no torch, transformers, duckdb or medterm4ds
+  code; 31 idle OpenBLAS threads from `import numpy` present). Fault
+  after 2 h 07 min.
+- **Fault-time registers** (decoded from the core): `rip = 0`; the
+  instruction being executed is the inner `FOR_ITER`; `TOP()` is a `str`;
+  the stack pointer is one slot above the real iterator, so the loop
+  called a string's null `tp_iternext`.
+- **The frame is fully consistent**: every local, both DP rows and both
+  iterators match an exact recomputation at (i=4, j=10). The value stack
+  is exactly what one `LOAD_FAST a` executed twice produces, and the
+  string's refcount carries exactly the one orphaned push.
+- **Reading**: no user-space mechanism executes a straight-line
+  instruction twice while memory stays sane, and the same bytecode had
+  run about a billion times cleanly in the bare loop. The fault is below
+  the interpreter: the CPU, the interrupt/VM-exit register save-restore
+  path, or the hypervisor. Which of those it is, and what triggers it, is
+  not identified.
+
+Every item under "What was ruled out" above holds, and so do these:
+thread-pool pinning, the number of OpenMP runtimes (the pip stack loads
+three), heap corruption, and torch/faiss/DuckDB. None is needed for the
+fault.
+
+Occurrence is bursty and varies by orders of magnitude across days on
+this host: 2026-11-04, 30-70% of processes after more than 10 calls;
+2026-11-25, 7 of 55 fhir4ds legs, all inside three clock hours;
+2026-11-27, one fault in 2.1 worker-hours of the reproduction;
+2026-11-28, none in more than 125 worker-hours of the same reproduction.
+A clean run on this host bounds the rate for its own window only.
+
+Consequences:
+
+- "Impossible" TypeErrors in pure Python, `segfault at 0 ip 0`, or
+  `Executing a cache` on this host are this fault. Rerun in a fresh
+  process; do not debug them as code.
+- The practical consequence above stands and is the only mitigation:
+  checkpoint, subprocess isolation, retry, and never a silent failure. A
+  fault that lands on a tolerating instruction shows up as a swallowed
+  error, so count swallowed failures and treat a nonzero count as a
+  fault.
+- `MEDTERM4DS_NATIVE_THREADS` (opt-in) sizes thread pools. It is not a
+  fix for this.
+- Evidence and tools (core, decoder, simulator, farm logs) are kept at
+  `~/.local/share/medterm4ds-f51-evidence/` on the dev box; the
+  consumer-side record is fhir4ds card FHIR4-51.

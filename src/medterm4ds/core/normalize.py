@@ -50,8 +50,10 @@ SOURCE_MAP = {
     "LNC": "LNC",
     "ICD10CM": "ICD10CM",
     "ICD10-CM": "ICD10CM",
+    "ICD-10-CM": "ICD10CM",  # official spelling of the code system name (EV1503-1)
     "ICD10PCS": "ICD10PCS",
     "ICD10-PCS": "ICD10PCS",
+    "ICD-10-PCS": "ICD10PCS",
     "SNOMED": "SNOMEDCT_US",
     "SNOMEDCT": "SNOMEDCT_US",
     "SNOMEDCT_US": "SNOMEDCT_US",
@@ -88,6 +90,27 @@ def normalize_source(source: str) -> str:
     if not source.strip():
         return source
     return SOURCE_MAP.get(source.strip().upper(), source.strip().upper())
+
+
+# The inventory every bundled surface prepares and advertises by default. It
+# lives beside normalize_source because the engine layer needs it (the
+# default scope of prepare_cache) and an engine must not import the service
+# layer for a constant.
+DEFAULT_INVENTORY_SOURCES = (
+    "ICD10CM",
+    "ICD10PCS",
+    "HCPCS",
+    "SNOMEDCT_US",
+    "RXNORM",
+    "LNC",
+    "CVX",
+    "CPT",
+    # QC-341 (EC-15 LOW): ATC was added to SYSTEM_TO_FHIR_URI (QC-006)
+    # without extending this default, so MCP prepare_cache scope / health()
+    # 'sources' and CLI data-setup defaults silently excluded ATC while the
+    # FHIR CapabilityStatement advertised it.
+    "ATC",
+)
 
 
 def validate_source_sab(source: str) -> None:

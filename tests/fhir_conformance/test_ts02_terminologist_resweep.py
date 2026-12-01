@@ -841,8 +841,9 @@ class TestLens6CapabilityStatementClinical:
         """Superseded by EC-15 QC-333: ``content`` is NOT an R4
         TerminologyCapabilities.codeSystem child (R5-only on this backbone,
         verified against the R4 definitions page). The R4-correct probe:
-        the element MUST be absent, and hierarchical systems MUST declare
-        subsumption=true so clients can rely on $subsumes for real systems.
+        the element MUST be absent, and a system MUST declare subsumption
+        exactly when the served database holds its hierarchy, so a client
+        can rely on the declaration for what $subsumes answers here.
         """
         resp = fhir_client.get("/fhir/metadata", params={"mode": "terminology"})
         body = resp.json()
@@ -855,19 +856,26 @@ class TestLens6CapabilityStatementClinical:
                 f"Real code system {uri!r} carries the R5-only 'content' "
                 f"element on the R4 TC backbone (EC-15 QC-333)."
             )
-        # Real hierarchical systems (SNOMED/RxNorm/ICD10CM/LNC) declare
-        # subsumption support — the clinically load-bearing R4 declaration.
+        # SNOMED CT is the one system whose hierarchy rows this fixture
+        # seeds (one isa row): it is promised. RxNorm, ICD-10-CM and LOINC
+        # are real hierarchies, but this database holds none of their rows
+        # and $subsumes answers not-subsumed for every pair, so they are
+        # not promised here (test_ev1528_fhir_surface.py shows each of them
+        # promised once its rows are present).
         by_uri = {cs.get("uri"): cs for cs in code_systems}
+        assert by_uri["http://snomed.info/sct"].get("subsumption") is True, (
+            "SNOMED CT missing subsumption=true — clients would conclude "
+            "$subsumes is unsupported for a real hierarchical system "
+            "(EC-15 QC-339)."
+        )
         for uri in (
-            "http://snomed.info/sct",
             "http://www.nlm.nih.gov/research/umls/rxnorm",
             "http://hl7.org/fhir/sid/icd-10-cm",
             "http://loinc.org",
         ):
-            assert by_uri.get(uri, {}).get("subsumption") is True, (
-                f"{uri!r} missing subsumption=true — clients would conclude "
-                f"$subsumes is unsupported for a real hierarchical system "
-                f"(EC-15 QC-339)."
+            assert "subsumption" not in by_uri[uri], (
+                f"{uri!r} promises subsumption without hierarchy rows in "
+                f"this database."
             )
 
     def test_t62_capability_statement_uses_canonical_uris_only(

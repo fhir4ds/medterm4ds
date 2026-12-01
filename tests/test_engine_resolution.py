@@ -253,3 +253,24 @@ class TestActiveOnlyBatchIndependenceEV04QA02:
         assert resolve_current is not None and resolve_current.name == "Replacement term"
         assert resolve_current.code.code == "NEW_CODE"
         assert active_only is None
+
+    def test_historical_lookup_keeps_the_atom_tty_ev1502(self, engine):
+        """EV1502-1 (QC-01 HISTORIAN, LOW): a historical lookup returned
+        tty=None for an obsolete atom although the atom has a TTY (live:
+        RxNorm brand 128793 -> Vicodin, TTY BN). CodeResolution carried
+        cui/aui/suppress for the input atom but not its TTY."""
+        from medterm4ds.services.lookup import get_code_infos
+
+        historical = get_code_infos(
+            [("ICD10CM", "OLD_CODE")], engine=engine, resolve_mode="historical"
+        )[0]
+        assert historical is not None and historical.name == "Deprecated term"
+        assert historical.tty == "PT"
+
+        # The resolved atom's TTY rides on the same record (no active-only
+        # fetch needed for the replacement).
+        resolve_current = get_code_infos(
+            [("ICD10CM", "OLD_CODE")], engine=engine, resolve_mode="resolve_current"
+        )[0]
+        assert resolve_current is not None and resolve_current.code.code == "NEW_CODE"
+        assert resolve_current.tty == "PT"

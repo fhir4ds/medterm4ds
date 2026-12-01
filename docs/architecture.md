@@ -7,11 +7,15 @@ call the same service layer.
 ## Layers
 
 ```text
-core/       Typed records, normalization, and configuration.
+core/       Typed records, normalization, configuration, and cache staging.
 sources/    Source-specific preparation rules and policy metadata.
 engines/
-  duckdb/   Local DuckDB execution, split into focused modules:
-    engine.py            Dispatcher + remaining helpers (~2100 lines)
+  duckdb/   Local DuckDB execution: a base plus focused mixins
+    _engine_base.py      Shared constants and helpers
+    _mixins/             Connection state and one mixin per domain: lookup,
+                         discovery, hierarchy, mapping, resolution, optimize,
+                         patient-friendly, indications
+    engine.py            Composes the mixins into LocalDuckDBEngine
     hierarchy.py         Parent/child/ancestor/descendant traversal
     mappings.py          Source-to-target code mappings (same-CUI + ancestors)
     resolution.py        Active/historical/obsolete/NDC code resolution
@@ -19,11 +23,14 @@ engines/
     indications.py       Condition->medication may_treat/may_prevent traversal
     prepared.py          mt4ds prepared-schema builders
   api/     Remote API engine (HTTP client for a terminology server)
+  fhir/    FHIR URI mapping, response builders, closure, semantic search
 services/   Batch-first lookup, walk, crosswalk, selection, and workflows.
-outputs/    Serialization, FHIR ConceptMap, checkpoint/resume.
+outputs/    Serialization, FHIR ConceptMap, checkpoint/resume, rendering.
 ds.py       Notebook/DataFrame-friendly wrappers over services.
-domains/    Diagnosis, lab, procedure, drug, vaccine, and evidence wrappers.
-apps/       CLI, API, and MCP adapters (thin; delegate to services).
+domains/    Terminology workflows (diagnosis, lab, procedure, drug, vaccine)
+            and evidence wrappers.
+apps/       CLI, API, MCP, and FHIR R4 server adapters (thin; delegate to
+            services).
 scripts/    fhir4px build pipeline, validation, and acceptance checks.
 tests/
   regression/  Tier 1-4 regression suite against real DB + golden baseline.
@@ -59,12 +66,15 @@ the schema version.
 
 ## Execution Model
 
-`LocalDuckDBEngine` is the default local engine. It delegates to focused
-sub-modules (`hierarchy.py`, `mappings.py`, `resolution.py`,
-`patient_friendly.py`, `indications.py`) that were extracted during the Tier C
-refactor (2026-06-26) from a single 5,362-line `engine.py` into a
-~2,100-line dispatcher plus five focused modules. Each module exposes
-module-level functions that take the engine instance as their first parameter.
+`LocalDuckDBEngine` is the default local engine. It is composed from
+per-domain mixins in `engines/duckdb/_mixins/`: `_EngineState` holds the
+constructor and the cache lifecycle, and lookup, discovery, hierarchy, mapping,
+resolution, optimize, patient-friendly and indications each have their own
+mixin. The shared constants and helpers live in `_engine_base.py`, and
+`engine.py` composes the class and re-exports those helpers for the per-domain
+query modules (`hierarchy.py`, `mappings.py`, `resolution.py`,
+`patient_friendly.py`, `indications.py`), whose module-level functions take
+the engine instance as their first parameter.
 
 The engine keeps large terminology data inside DuckDB and resolves codes in
 batches. The target runtime path queries prepared `mt4ds` tables rather than
@@ -326,7 +336,8 @@ version.
 
 ## Interfaces
 
-`apps/cli.py`, `apps/api.py`, and `apps/mcp.py` are intentionally thin:
+`apps/cli.py`, `apps/api.py`, `apps/mcp.py`, and `apps/fhir_api.py` are
+intentionally thin:
 
 - CLI handles arguments, inventory, output format, and resume.
 - API owns one configured DuckDB engine per process and exposes service
@@ -334,6 +345,10 @@ version.
   sidecar); see `SECURITY.md` for the exposure model.
 - MCP owns one configured DuckDB engine per process and registers structured
   tools with optional compact ASCII output. Same local-only assumption.
+- The FHIR R4 server owns one configured engine per app and serves every
+  operation that reaches the engine on a single-worker executor, so one
+  request at a time uses the connection; native NER inference runs beside it
+  on its own executor. Binds to `127.0.0.1` by default as well.
 
 None of these adapters should implement terminology rules.
 
@@ -348,7 +363,7 @@ features:
    specific behavior is required.
 4. Implement the engine method in `LocalDuckDBEngine` or a new engine.
 5. Add output helpers only if there is a new export shape.
-6. Expose the behavior through CLI/API/MCP as adapters.
+6. Expose the behavior through CLI, API, MCP, or the FHIR server as adapters.
 
 Avoid duplicating terminology logic in `apps/`, `outputs/`, or scripts.
 

@@ -8,6 +8,7 @@ from medterm4ds.core.models import CodeMapping, CodeRef
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.services.crosswalk import get_same_cui_mappings
 from medterm4ds.services.crosswalk_prepared import get_crosswalk_mappings
+from medterm4ds.services.prepared_primitives import same_cui_edge_rows, temp_codes
 
 # ---------------------------------------------------------------------------
 # Fixture: DuckDB with prepared mt4ds tables
@@ -509,3 +510,177 @@ class TestLocalEnginePreparedCrosswalk:
         ]
         assert len(target_ancestors) == 1
         assert target_ancestors[0].target == CodeRef(source="SNOMEDCT_US", code="999001")
+
+
+class TestEv1505OneRowPerTargetCode:
+    """EV1505-1 (QC-02 HISTORIAN): the prepared edge tables hold one row per
+    TARGET ATOM, so a reader that maps rows 1:1 reports the same target once
+    per atom. Live on UMLS 2026AA: ICD-10-CM E11 -> SNOMEDCT_US returned six
+    identical mappings to 44054006 (SY, PT, SY, SY, SY, FN) and $translate
+    emitted six identical matches."""
+
+    @staticmethod
+    def _add_target_atoms(con: duckdb.DuckDBPyConnection) -> None:
+        # Extra active atoms for two target codes; the rank-1 (PT) atom of
+        # 777001 is inserted LAST on purpose (row order must not decide).
+        con.executemany(
+            "INSERT INTO mt4ds.best_atoms VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("SNOMEDCT_US", "4834000", "AUI_SNO_TYPHOID_SY", "C_TYPHOID", "SY", "Typhoid infection", "N", True, 2),
+                ("SNOMEDCT_US", "4834000", "AUI_SNO_TYPHOID_FN", "C_TYPHOID", "FN", "Typhoid fever (whole name)", "N", True, 3),
+                ("SNOMEDCT_US", "4834001", "AUI_SNO_T2_SY", "C_TYPHOID_GRP", "SY", "Typhoid and paratyphoid fevers", "N", True, 2),
+                ("RXNORM", "777000", "AUI_RX_META_SY", "C_METFORMIN", "SY", "Metformin (synonym)", "N", True, 2),
+                ("SNOMEDCT_US", "777001", "AUI_SNO_META_SY", "C_METFORMIN", "SY", "Metformin product", "N", True, 2),
+                ("SNOMEDCT_US", "777001", "AUI_SNO_META_PT", "C_METFORMIN", "PT", "Metformin-containing product", "N", True, 1),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO mt4ds.same_cui_edges VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("ICD10CM", "A01.0", "C_TYPHOID", "SNOMEDCT_US", "4834000", "AUI_SNO_TYPHOID_SY", "C_TYPHOID", "SY"),
+                ("ICD10CM", "A01.0", "C_TYPHOID", "SNOMEDCT_US", "4834000", "AUI_SNO_TYPHOID_FN", "C_TYPHOID", "FN"),
+                ("ICD10CM", "A01", "C_TYPHOID_GRP", "SNOMEDCT_US", "4834001", "AUI_SNO_T2_SY", "C_TYPHOID_GRP", "SY"),
+                ("RXNORM", "777000", "C_METFORMIN", "SNOMEDCT_US", "777001", "AUI_SNO_META_SY", "C_METFORMIN", "SY"),
+                ("RXNORM", "777000", "C_METFORMIN", "SNOMEDCT_US", "777001", "AUI_SNO_META_PT", "C_METFORMIN", "PT"),
+            ],
+        )
+
+    def test_exact_mapping_reports_each_target_code_once(self, prepared_db):
+        self._add_target_atoms(prepared_db)
+
+        results = get_crosswalk_mappings(
+            [CodeRef(source="ICD10CM", code="A01.0")],
+            prepared_db,
+            target_sources=["SNOMEDCT_US"],
+        )
+
+        assert [(m.target.code, m.target_aui, m.target_tty) for m in results] == [
+            ("4834000", "AUI_SNO_TYPHOID", "PT")
+        ]
+
+    def test_exact_mapping_reports_each_target_code_once_on_crosswalk_edges(self, prepared_db):
+        self._add_target_atoms(prepared_db)
+        _promote_same_cui_to_crosswalk_edges(prepared_db)
+
+        results = get_crosswalk_mappings(
+            [CodeRef(source="ICD10CM", code="A01.0")],
+            prepared_db,
+            target_sources=["SNOMEDCT_US"],
+        )
+
+        assert [(m.target.code, m.target_aui, m.target_tty) for m in results] == [
+            ("4834000", "AUI_SNO_TYPHOID", "PT")
+        ]
+
+    def test_collapsed_row_keeps_the_rank_1_atom_whatever_the_row_order(self, prepared_db):
+        self._add_target_atoms(prepared_db)
+
+        results = get_same_cui_mappings(
+            [CodeRef(source="RXNORM", code="777000")],
+            prepared_db,
+            target_sources=["SNOMEDCT_US"],
+        )
+
+        assert [(m.target.code, m.target_aui, m.target_tty) for m in results] == [
+            ("777001", "AUI_SNO_META_PT", "PT")
+        ]
+
+    def test_edge_filter_runs_before_the_rank_join(self, prepared_db):
+        """The filter on the edge table sits in a CTE that the rank join reads.
+
+        With the join in the same query block as the filter, DuckDB built its
+        hash table over the whole of ``mt4ds.best_atoms`` on every call:
+        about 150 ms per `$translate` on UMLS 2026AA (18 million atoms).
+        """
+        self._add_target_atoms(prepared_db)
+        seen: list[str] = []
+
+        class _Spy:
+            def __getattr__(self, name):
+                return getattr(prepared_db, name)
+
+            def execute(self, sql, params=None):
+                seen.append(" ".join(sql.split()))
+                return prepared_db.execute(sql, params) if params is not None else prepared_db.execute(sql)
+
+        with temp_codes(prepared_db, ["A01.0"]) as table:
+            same_cui_edge_rows(_Spy(), "ICD10CM", table, target_sources=["SNOMEDCT_US"])
+
+        ranking = [sql for sql in seen if "ROW_NUMBER() OVER" in sql]
+        assert len(ranking) == 1
+        sql = ranking[0]
+        cte = sql.index("WITH edges AS (")
+        edge_filter = sql.index("WHERE sce.source = ?")
+        rank_join = sql.index("LEFT JOIN mt4ds.best_atoms ba")
+        assert cte < edge_filter < rank_join
+
+    def test_same_cui_primitive_reports_each_target_code_once(self, prepared_db):
+        self._add_target_atoms(prepared_db)
+
+        results = get_same_cui_mappings(
+            [CodeRef(source="ICD10CM", code="A01.0")],
+            prepared_db,
+            target_sources=["SNOMEDCT_US"],
+        )
+
+        assert [(r.target.code, r.target_aui, r.target_tty) for r in results] == [
+            ("4834000", "AUI_SNO_TYPHOID", "PT")
+        ]
+
+    def test_ancestor_mapping_reports_each_target_code_once(self, prepared_db):
+        self._add_target_atoms(prepared_db)
+
+        results = get_crosswalk_mappings(
+            [CodeRef(source="ICD10CM", code="A01.0")],
+            prepared_db,
+            target_sources=["SNOMEDCT_US"],
+            max_depth=1,
+        )
+
+        assert sorted((m.match_type, m.target.code) for m in results) == [
+            ("same_cui", "4834000"),
+            ("source_ancestor_same_cui", "4834001"),
+        ]
+
+    def test_engine_reports_each_target_code_once(self, prepared_db):
+        self._add_target_atoms(prepared_db)
+        engine = LocalDuckDBEngine(prepared_db)
+
+        results = engine.get_code_mappings(
+            [CodeRef(source="ICD10CM", code="A01.0")],
+            target_sources=["SNOMEDCT_US"],
+        )
+
+        assert [(m.target.code, m.target_aui, m.target_tty) for m in results] == [
+            ("4834000", "AUI_SNO_TYPHOID", "PT")
+        ]
+
+    def test_two_cuis_linking_the_same_pair_report_once(self, prepared_db):
+        # RXNORM 86097 carries a second active atom on C_CVX, and so does one
+        # target code: two CUI links join the same pair, still ONE mapping.
+        con = prepared_db
+        con.executemany(
+            "INSERT INTO mt4ds.best_atoms VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("RXNORM", "86097", "AUI_RX_MET_ALT", "C_CVX", "SY", "Metformin product", "N", True, 2),
+                ("SNOMEDCT_US", "777002", "AUI_SNO_TWO_PT", "C_METFORMIN", "PT", "Metformin-containing product", "N", True, 1),
+                ("SNOMEDCT_US", "777002", "AUI_SNO_TWO_SY", "C_CVX", "SY", "Metformin product", "N", True, 2),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO mt4ds.same_cui_edges VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("RXNORM", "86097", "C_CVX", "SNOMEDCT_US", "777002", "AUI_SNO_TWO_SY", "C_CVX", "SY"),
+                ("RXNORM", "86097", "C_METFORMIN", "SNOMEDCT_US", "777002", "AUI_SNO_TWO_PT", "C_METFORMIN", "PT"),
+            ],
+        )
+
+        results = get_same_cui_mappings(
+            [CodeRef(source="RXNORM", code="86097")],
+            con,
+            target_sources=["SNOMEDCT_US"],
+        )
+
+        assert [(r.target.code, r.target_aui, r.target_tty) for r in results] == [
+            ("777002", "AUI_SNO_TWO_PT", "PT")
+        ]

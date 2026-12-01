@@ -119,30 +119,31 @@ class TestOP1RulesForNonexistentCodes:
         assert "99999999" in includes
 
 
-class TestOP2RelationshipUnvalidated:
-    """OP2 — free-string relationship echoed at 200."""
+class TestOP2RelationshipValidated:
+    """OP2 — a relationship the source does not carry is a named 400.
 
-    def test_o20_rest_bogus_relationship(self, rest_client):
-        """relationship='bogus' → 200, echoed verbatim in the result;
-        the hierarchy walk silently matched nothing (degenerate echo
-        rules). Flip when enum-gated (400 naming valid values)."""
+    Was a carry-forward pin ("bogus → 200, echoed verbatim; flip when
+    enum-gated"). The gate landed in the QC-08 optimize pass (EV1522-4):
+    'is-a' is accepted for isa, any other value must exist as a RELA/REL
+    of the source, otherwise the request is rejected."""
+
+    def test_o20_rest_bogus_relationship_rejected(self, rest_client):
         r = rest_client.post(
             "/optimize",
             json={"codes": [_code(T2DM)], "relationship": "bogus"},
         )
-        assert r.status_code == 200
-        assert r.json()["results"][0]["relationship"] == "bogus"
+        assert r.status_code == 400
+        assert "bogus" in r.text
+        assert "isa" in r.text
 
-    def test_o21_prefix_still_rejected(self, rest_client):
-        """Premise control: the ONE special-cased value ('prefix')
-        400s — validation infrastructure exists, the enum just never
-        extended."""
+    def test_o20b_rest_is_a_is_the_isa_relationship(self, rest_client):
         r = rest_client.post(
             "/optimize",
-            json={"codes": [_code(T2DM)], "relationship": "prefix"},
+            json={"codes": [_code(T2DM)], "relationship": "is-a"},
         )
-        assert r.status_code == 400
-
+        assert r.status_code == 200
+        rec = r.json()["results"][0]
+        assert rec["rules"][0]["include"] == T2DM
 
 class TestOP3ConceptMapLabelsSuccessNotTranslated:
     """OP3 — success path emits not-translated."""

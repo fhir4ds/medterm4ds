@@ -11,8 +11,9 @@ from typing import Annotated, Any, Literal
 
 from medterm4ds import __version__
 from medterm4ds.apps._asyncutil import run_db
+from medterm4ds.apps._request_limits import MAX_REQUEST_BODY_BYTES, RequestBodyGuard
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
-from medterm4ds.core.env import env_bool, env_int, env_str
+from medterm4ds.core.env import env_bool, env_int, env_port, env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.services.conceptmap import get_concept_map
@@ -23,7 +24,7 @@ from medterm4ds.services.discovery import (
     search_names,
 )
 from medterm4ds.services.hierarchy import get_code_relations
-from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, normalize_sources
+from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, sources_from_env
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.optimize import optimize_codes
@@ -60,8 +61,8 @@ class ApiSettings:
             raise RuntimeError("MEDTERM4DS_DB is required for the API app.")
         return cls(
             db_path=Path(db_path),
-            sources=normalize_sources(os.getenv("MEDTERM4DS_SOURCES")),
-            memory_profile=os.getenv("MEDTERM4DS_MEMORY_PROFILE", "fast"),  # type: ignore[arg-type]
+            sources=sources_from_env(os.getenv("MEDTERM4DS_SOURCES")),
+            memory_profile=env_str("MEDTERM4DS_MEMORY_PROFILE", "fast"),  # type: ignore[arg-type]
             # CR-044 (review-5 finding 6): env_str treats whitespace-only as
             # unset like the facade/CLI; the old ``or None`` idiom passed
             # " " through to validate_memory_limit and crashed at startup.
@@ -120,12 +121,12 @@ class CodeInput(BaseModel):
 # 10k is generous; downstream notebooks typically batch in chunks of 100-1000.
 MAX_CODES_PER_REQUEST = 10_000
 
-# QC-474 (MEDIUM): request-body byte cap enforced on Content-Length before
-# parsing. 10k codes at the 256-char per-code cap plus JSON overhead is
+# Request-body byte cap, enforced on Content-Length before parsing (QC-474,
+# MEDIUM). 10k codes at the 256-char per-code cap plus JSON overhead is
 # ~3.7MB; 10MB leaves generous headroom for lists of sources/ttys while
 # stopping transport+pydantic cost from scaling with attacker-supplied
-# bytes (uvicorn/h11 impose no default limit).
-MAX_REQUEST_BODY_BYTES = 10_000_000
+# bytes (uvicorn/h11 impose no default limit). One value for both HTTP
+# surfaces: the FHIR API reads a body past it the same way.
 
 
 class PatientFriendlyRequest(BaseModel):
@@ -201,9 +202,17 @@ class ResolveRequest(BaseModel):
 
 class OptimizeRequest(BaseModel):
     codes: list[CodeInput] = Field(default_factory=list, max_length=MAX_CODES_PER_REQUEST)
-    relationship: str | None = None
+    relationship: str | None = Field(
+        default=None,
+        description=(
+            "UMLS hierarchy relationship (default: isa). 'is-a' is accepted for isa; any "
+            "other value must be a RELA/REL the source carries in this database."
+        ),
+    )
     output_format: Literal["compact", "flat"] = "compact"
-    include_codes: bool = False
+    include_codes: bool = Field(
+        default=False, description="Add each rule's covered and excluded codes to the result."
+    )
 
 
 def create_app(settings: ApiSettings | None = None) -> FastAPI:
@@ -274,24 +283,22 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     async def _not_implemented_handler(request: Request, exc: NotImplementedError) -> JSONResponse:
         return JSONResponse(status_code=501, content={"detail": str(exc)})
 
-    @app.middleware("http")
-    async def cap_request_body(request: Request, call_next):
-        # QC-474 (MEDIUM): reject oversized bodies on Content-Length BEFORE
-        # parsing. The per-request code-count cap alone measured bytes only
-        # after pydantic had materialized them (a 1GB count-legal POST cost
-        # +1.8GB RSS and still returned 200).
-        length = request.headers.get("content-length")
-        if length is not None and length.isdigit() and int(length) > MAX_REQUEST_BODY_BYTES:
-            return JSONResponse(
-                status_code=413,
-                content={
-                    "detail": (
-                        f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes. "
-                        f"Batch fewer codes or shorten values."
-                    ),
-                },
-            )
-        return await call_next(request)
+    # QC-474 (MEDIUM): bound the request body before it is parsed. The
+    # per-request code-count cap alone measured bytes only after pydantic had
+    # materialized them (a 1GB count-legal POST cost +1.8GB RSS and still
+    # returned 200). The Content-Length check this replaced let a streamed
+    # body (no length) through; the shared guard measures what arrives and
+    # refuses a body in a format the facade does not read (415).
+    async def _unreadable_body(scope, receive, send, status: int, message: str) -> None:
+        await JSONResponse(status_code=status, content={"detail": message})(scope, receive, send)
+
+    app.add_middleware(
+        RequestBodyGuard,
+        max_bytes=MAX_REQUEST_BODY_BYTES,
+        on_unreadable=_unreadable_body,
+        json_hint="application/json",
+        too_large_hint="Batch fewer codes or shorten values.",
+    )
 
     @app.get("/health")
     async def health(request: Request) -> dict[str, Any]:
@@ -537,7 +544,7 @@ def main() -> int:
 
     import uvicorn
 
-    host = os.getenv("MEDTERM4DS_API_HOST", "127.0.0.1")
+    host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
     # QC-344 (EC-15 LOW): MEDTERM4DS_API_HOST may carry a scheme/port for
     # advertisement purposes (see fhir_api._deployment_base_url); uvicorn's
     # bind address must be a bare host. Strip both before binding.
@@ -547,7 +554,7 @@ def main() -> int:
         host = host.split("]", 1)[0] + "]"
     elif ":" in host:
         host = host.split(":", 1)[0]
-    port = int(os.getenv("MEDTERM4DS_API_PORT", "8000"))
+    port = env_port("MEDTERM4DS_API_PORT", 8000)
     if host not in {"127.0.0.1", "::1", "localhost"}:
         logging.getLogger("medterm4ds.apps.api").warning(
             "Binding to %s -- this exposes the API to external networks. "
