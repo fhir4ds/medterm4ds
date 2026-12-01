@@ -592,6 +592,59 @@ class TestStaging:
             )
         assert sorted(p.name for p in tmp_path.iterdir()) == ["split"]
 
+    def test_a_swap_that_cannot_land_puts_the_previous_unit_back(self, tmp_path, monkeypatch):
+        """The previous unit was deleted before the staged one was renamed
+        into its place. When that rename failed (or the process was killed
+        in between) neither unit was left."""
+        from medterm4ds.core.artifact_manifest import atomic_rename_dir
+
+        root = tmp_path / "cache"
+        (root / "canonical").mkdir(parents=True)
+        (root / "canonical" / "manifest.json").write_text('{"unit": "previous"}')
+        staged = tmp_path / ".tmp-canonical-1" / "canonical"
+        staged.mkdir(parents=True)
+        (staged / "manifest.json").write_text('{"unit": "staged"}')
+        real_rename = Path.rename
+
+        def failing_rename(self, target):
+            if self == staged:
+                raise OSError("disk error: the staged unit cannot land")
+            return real_rename(self, target)
+
+        monkeypatch.setattr(Path, "rename", failing_rename)
+        with pytest.raises(OSError, match="cannot land"):
+            atomic_rename_dir(staged, root / "canonical")
+        assert (root / "canonical" / "manifest.json").read_text() == '{"unit": "previous"}'
+        assert sorted(p.name for p in root.iterdir()) == ["canonical"]
+
+    def test_a_unit_a_killed_swap_parked_is_put_back_before_the_next_download(
+        self, tmp_path, monkeypatch
+    ):
+        """A process killed between parking the previous unit and landing
+        the new one left no unit in its place and a dead-pid ``.stale-``
+        directory beside it; the next download swept its own staging
+        directory and downloaded everything again."""
+        import huggingface_hub
+
+        root = tmp_path / "cache"
+        dead = _dead_pid()
+        # What the killed swap left: the previous unit parked, its place empty.
+        parked = root / f".stale-canonical-{dead}"
+        parked.mkdir(parents=True)
+        (parked / "manifest.json").write_text('{"unit": "previous"}')
+        (root / f".tmp-canonical-{dead}").mkdir()
+
+        def failing_snapshot(**kwargs):
+            raise RuntimeError("no network")
+
+        monkeypatch.setattr(huggingface_hub, "snapshot_download", failing_snapshot)
+        with pytest.raises(RuntimeError, match="no network"):
+            search_mod._hf_download_atomic(
+                ["canonical/*"], target_root=root, family="canonical", revision="r"
+            )
+        assert (root / "canonical" / "manifest.json").read_text() == '{"unit": "previous"}'
+        assert sorted(p.name for p in root.iterdir()) == ["canonical"]
+
     def test_terminology_download_sweeps_dead_pid_staging_dirs(self, tmp_path, monkeypatch):
         def failing_download(**kwargs):
             raise RuntimeError("network down")

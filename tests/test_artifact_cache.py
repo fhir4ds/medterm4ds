@@ -193,6 +193,60 @@ class TestProvenanceAndRefresh:
         ]
 
 
+    def test_refresh_mid_swap_failure_leaves_no_family_missing(
+        self, monkeypatch, tmp_path
+    ):
+        """Each family's previous copy was deleted just before its new copy
+        was moved into place. A failure at that move left the family
+        missing until the next successful refresh; the family now gets its
+        previous copy back."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        _reload_search(monkeypatch, revision="vM-keep")
+        import medterm4ds.core.artifact_cache as ac
+
+        root = tmp_path / ".cache" / "medterm4ds" / "vM-keep"
+        import huggingface_hub
+
+        generation = ["old"]
+
+        def fake_snapshot(*, local_dir, allow_patterns, **kw):
+            for pattern in allow_patterns:
+                sub = Path(local_dir) / pattern.rstrip("/*")
+                sub.mkdir(parents=True, exist_ok=True)
+                (sub / f"{generation[0]}.bin").write_bytes(b"x")
+            return local_dir
+
+        monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot)
+
+        ac.cache_refresh(revision=None)  # a complete cache to refresh over
+        families = sorted(
+            name for name in os.listdir(root)
+            if (root / name).is_dir() and not name.startswith(".")
+        )
+        generation[0] = "new"
+        real_replace = os.replace
+        calls = []
+
+        def flaky_replace(src, dst):
+            calls.append(dst)
+            if len(calls) == 2:
+                raise OSError("simulated kill mid-swap")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(ac.os, "replace", flaky_replace)
+        with pytest.raises(OSError, match="simulated kill mid-swap"):
+            ac.cache_refresh(revision=None)
+        assert len(families) >= 2
+        swapped, kept = [], []
+        for name in families:
+            files = sorted(p.name for p in (root / name).iterdir())
+            assert files in (["new.bin"], ["old.bin"]), (name, files)
+            (swapped if files == ["new.bin"] else kept).append(name)
+        # The first family landed; the one whose move failed and every
+        # family after it keep their previous copy.
+        assert len(swapped) == 1 and len(kept) == len(families) - 1
+        assert not [p for p in root.iterdir() if p.name.startswith(".stale-")]
+
     def test_refresh_download_failure_preserves_cache(self, monkeypatch, tmp_path):
         """EV07-QA-01: a failing snapshot_download must leave the existing
         families and provenance marker untouched (delete-first was the

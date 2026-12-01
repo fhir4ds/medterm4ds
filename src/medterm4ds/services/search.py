@@ -421,12 +421,16 @@ def _hf_download_atomic(
             f"Or manually download from https://huggingface.co/{_HF_REPO_ID}"
         ) from None
     from medterm4ds.core.artifact_manifest import atomic_rename_dir
-    from medterm4ds.core.staging import sweep_staging
+    from medterm4ds.core.staging import recover_parked_dir, sweep_staging
 
     os_pid = os.getpid()
     tmp_root = target_root.parent / f".tmp-{family}-{os_pid}"
     # A killed download cannot clean its staging dir up: sweep the dead ones.
     sweep_staging(target_root.parent, f".tmp-{family}-")
+    # A swap killed after the previous unit was parked (and before the new
+    # one landed) left no unit in its place: put that unit back first.
+    target = target_root / family if unit_subpath is None else target_root / family / unit_subpath
+    recover_parked_dir(target)
     if tmp_root.exists():
         shutil.rmtree(tmp_root)
     tmp_root.mkdir(parents=True, exist_ok=True)

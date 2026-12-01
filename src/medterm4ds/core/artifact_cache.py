@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from medterm4ds.core.env import env_str
-from medterm4ds.core.staging import sweep_staging
+from medterm4ds.core.staging import STALE_PREFIX, recover_parked_dir, sweep_staging
 
 ARTIFACT_FAMILIES = ("canonical", "semantic", "lexical")
 
@@ -406,6 +406,9 @@ def cache_refresh(
     cache_root.mkdir(parents=True, exist_ok=True)  # rename(2) needs the dst parent
     # A killed refresh cannot clean its staging dir up: sweep the dead ones.
     sweep_staging(cache_root.parent, f".refresh-{cache_root.name}-")
+    # A swap killed after a family was parked left that family missing.
+    for fam in families:
+        recover_parked_dir(cache_root / fam)
     staging.mkdir(parents=True, exist_ok=True)
     try:
         snapshot_download(
@@ -429,11 +432,29 @@ def cache_refresh(
         # incomplete") instead of silently serving a stale revision tag.
         provenance = cache_root / PROVENANCE_FILENAME
         provenance.unlink(missing_ok=True)
-        for fam in families:
-            target = cache_root / fam
-            if target.exists():
-                shutil.rmtree(target)
-            os.replace(staging / fam, target)
+        # Each family's previous copy is parked until its new one has
+        # landed, and a family whose swap did not land gets its old copy
+        # back: deleting first left that family missing until the next
+        # successful refresh.
+        parked: list[tuple[Path, Path]] = []
+        try:
+            for fam in families:
+                target = cache_root / fam
+                if target.exists():
+                    park = cache_root / f"{STALE_PREFIX}{fam}-{os.getpid()}"
+                    target.rename(park)
+                    parked.append((park, target))
+                os.replace(staging / fam, target)
+        except BaseException:
+            for park, target in reversed(parked):
+                if not target.exists():
+                    park.rename(target)
+            raise
+        finally:
+            # A park that was put back is gone; one whose new copy landed
+            # is no longer needed.
+            for park, _target in parked:
+                shutil.rmtree(park, ignore_errors=True)
         provenance.write_text(json.dumps({
             "repo_id": repo_id,
             "revision": rev,
