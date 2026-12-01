@@ -129,6 +129,28 @@ class TestParametersBodyBoundary:
         assert (status, resource_type) == (400, "OperationOutcome")
         assert "concept entries present" in text
 
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/fhir/CodeSystem/$validate-code",
+            "/fhir/ValueSet/$validate-code",
+            "/fhir/ConceptMap/$translate",
+            "/fhir/CodeSystem/$subsumes",
+        ],
+    )
+    def test_coding_fields_that_are_not_strings_are_not_a_coding(
+        self, fhir_client, path: str
+    ) -> None:
+        """Coding.system and Coding.code are strings. A list in their place
+        was str()-coerced and looked up as a code nobody sent."""
+        name = "codingA" if path.endswith("$subsumes") else "coding"
+        body = _parameters(
+            {"name": "system", "valueUri": SCT},
+            {"name": name, "valueCoding": {"system": SCT, "code": ["73211009"]}},
+        )
+        status, resource_type, _ = _outcome(_post(fhir_client, path, body))
+        assert (status, resource_type) == (400, "OperationOutcome")
+
     def test_mixed_closure_body_keeps_the_well_formed_concepts(self, fhir_client) -> None:
         body = _parameters(
             {"name": "name", "valueString": "ev1528-mixed"},
@@ -180,6 +202,43 @@ class TestComposeSystemBoundary:
         expansion = response.json()["expansion"]
         assert expansion["total"] == 1
         assert expansion["contains"][0]["code"] == "73211009"
+
+    @pytest.mark.parametrize(
+        "concept",
+        [
+            {"code": {"a": 1}},
+            {"code": ["73211009"]},
+            {"code": "73211009", "display": ["Type 2 diabetes mellitus"]},
+        ],
+    )
+    def test_wrong_typed_concept_code_or_display_is_refused(
+        self, fhir_client, concept: dict
+    ) -> None:
+        """A code of the wrong type was str()-coerced into a contains entry
+        ("{'a': 1}") and answered 200."""
+        body = {
+            "resourceType": "ValueSet",
+            "compose": {"include": [{"system": SCT, "concept": [concept]}]},
+        }
+        status, resource_type, text = _outcome(
+            _post(fhir_client, "/fhir/ValueSet/$expand", body)
+        )
+        assert (status, resource_type) == (400, "OperationOutcome")
+        assert "must be a non-empty string" in text or "must be a string" in text
+
+    def test_wrong_typed_excluded_code_is_refused(self, fhir_client) -> None:
+        body = {
+            "resourceType": "ValueSet",
+            "compose": {
+                "include": [{"system": SCT, "concept": [{"code": "73211009"}]}],
+                "exclude": [{"system": SCT, "concept": [{"code": 73211009}]}],
+            },
+        }
+        status, resource_type, text = _outcome(
+            _post(fhir_client, "/fhir/ValueSet/$expand", body)
+        )
+        assert (status, resource_type) == (400, "OperationOutcome")
+        assert "must be a non-empty string" in text
 
     def test_exclude_system_of_the_wrong_type_is_refused(self, fhir_client) -> None:
         body = {

@@ -1251,6 +1251,20 @@ except ImportError:
     FastAPI = None  # type: ignore[assignment,misc]
 
 
+def coding_pair(coding: dict[str, Any]) -> tuple[str, str] | None:
+    """``(system, code)`` of a Coding whose system and code are strings.
+
+    FHIR R4 types both as ``string``. A value of any other type is not a
+    coding the client sent; it used to be ``str()``-coerced and looked up as
+    a code nobody wrote (``"['E11.9']"``).
+    """
+    system = coding.get("system")
+    code = coding.get("code")
+    if isinstance(system, str) and isinstance(code, str) and system.strip() and code.strip():
+        return system, code
+    return None
+
+
 def _compose_system(block: dict[str, Any]) -> str:
     """``system`` of a ValueSet compose include/exclude block.
 
@@ -1477,14 +1491,22 @@ def expand_intensional_value_set(
                 # ``str(None) == 'None'`` / '' and passed through as a
                 # fabricated contains entry. Coding.code is 1..1 — reject.
                 raw_code = concept.get("code")
-                if raw_code is None or not str(raw_code).strip():
+                if not isinstance(raw_code, str) or not raw_code.strip():
+                    # A value of another type is not a code: str() made a
+                    # contains entry out of "{'a': 1}".
                     raise ValueError(
                         "compose.include[].concept[].code must be a non-empty "
                         "string (FHIR R4 Coding.code is 1..1); got "
                         f"{raw_code!r}."
                     )
-                code_str = str(raw_code)
+                code_str = raw_code
                 display = concept.get("display") or ""
+                if not isinstance(display, str):
+                    raise ValueError(
+                        "compose.include[].concept[].display must be a string "
+                        f"when present (FHIR R4 Coding.display is a string); "
+                        f"got {type(display).__name__}."
+                    )
                 if not display and code_str:
                     concept_infos = get_code_infos(
                         [CodeRef(source, code_str)], engine=engine,
@@ -1617,9 +1639,17 @@ def expand_intensional_value_set(
                 raw = c.get("code")
                 # Void entry (null/empty code): excludes nothing — skip
                 # rather than fabricate a 'None' exclusion key.
-                if raw is None or not str(raw).strip():
+                if raw is None or (isinstance(raw, str) and not raw.strip()):
                     continue
-                excluded.add((canonical_exc, str(raw)))
+                if not isinstance(raw, str):
+                    # str() made an exclusion key out of a value that is not
+                    # a code; an exclusion nobody wrote must not stand.
+                    raise ValueError(
+                        "compose.exclude[].concept[].code must be a non-empty "
+                        "string when present (FHIR R4 Coding.code is a string); "
+                        f"got {raw!r}."
+                    )
+                excluded.add((canonical_exc, raw))
         # EV06-SKEPTIC-3: non-list ``filter`` container guard (mirror of
         # the include loop).
         exc_filters = exclude.get("filter")
@@ -6592,10 +6622,9 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             coding = param.get("valueCoding")
             if not isinstance(coding, dict):
                 continue
-            system = coding.get("system")
-            code = coding.get("code")
-            if system and code:
-                return str(system), str(code)
+            pair = coding_pair(coding)
+            if pair is not None:
+                return pair
         return None
 
     def _extract_codeable_concept_from_parameters(body: dict[str, Any]) -> tuple[str, str] | None:
@@ -6634,10 +6663,9 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             for coding in _coding_array(cc):
                 if not isinstance(coding, dict):
                     continue
-                system = coding.get("system")
-                code = coding.get("code")
-                if system and code:
-                    return str(system), str(code)
+                pair = coding_pair(coding)
+                if pair is not None:
+                    return pair
         return None
 
     def _extract_all_coding_pairs_from_codeable_concept(
@@ -6674,10 +6702,9 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             for coding in _coding_array(cc):
                 if not isinstance(coding, dict):
                     continue
-                system = coding.get("system")
-                code = coding.get("code")
-                if system and code:
-                    pairs.append((str(system), str(code)))
+                pair = coding_pair(coding)
+                if pair is not None:
+                    pairs.append(pair)
             if pairs:
                 return pairs
         return None
