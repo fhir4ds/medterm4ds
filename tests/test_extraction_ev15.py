@@ -45,7 +45,14 @@ class _StubSearch:
     def search(self, query, **kw):
         self.calls.append(("search", query))
         _validate_query(query)
-        return list(self.answers.get(query, []))
+        rows = list(self.answers.get(query, []))
+        # The real service restricts the category indexes before it ranks
+        # and cuts the list to ``count``.
+        types = kw.get("result_types")
+        if types:
+            wanted = {types} if isinstance(types, str) else set(types)
+            rows = [row for row in rows if row.category in wanted]
+        return rows[: kw["count"]] if kw.get("count") is not None else rows
 
 
 class _StubNlp:
@@ -185,6 +192,20 @@ class TestEv1521LegacyResultTypes:
             mode="hybrid", result_types=["medication"], min_grade="certain",
         )
         assert [c.code for c in concepts] == ["372567009"]
+
+    @pytest.mark.parametrize("mode", ["hybrid", "semantic", "lexical"])
+    def test_served_name_is_applied_before_the_result_list_is_cut(self, service, mode):
+        """The search was cut to its five best rows over every category and
+        the category filter was applied afterwards, so a filter that matched
+        the sixth row or a later one returned nothing."""
+        service._stub.answers["chest pain"] = [
+            _row(f"C{i}", "SNOMEDCT_US", f"Chest pain {i}", "condition") for i in range(5)
+        ] + [_row("P1", "SNOMEDCT_US", "Chest X-ray", "procedure")]
+        concepts = service.resolve_spans(
+            [FilteredSpan(text="chest pain", entity_type="disorder")],
+            mode=mode, result_types=["procedure"], min_grade="certain",
+        )
+        assert [c.code for c in concepts] == ["P1"]
 
     def test_served_name_filters_the_extract_surface_too(self, service):
         concepts = service.extract(

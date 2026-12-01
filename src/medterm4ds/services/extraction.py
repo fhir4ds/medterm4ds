@@ -2667,9 +2667,17 @@ class ExtractionService:
             if search_mode == "canonical":
                 r = search.canonical(text, result_types=rt, sources=ss, count=5)
             else:
-                r = search.search(text, mode=search_mode, sources=ss, count=5)
-                if requested_types is not None:
-                    r = [x for x in r if x.category in requested_types]
+                # The category restriction belongs to the search: applied
+                # after the list was cut to its best five rows over every
+                # category, it returned nothing whenever the matching rows
+                # ranked sixth or later.
+                r = search.search(
+                    text,
+                    mode=search_mode,
+                    sources=ss,
+                    count=5,
+                    result_types=sorted(requested_types) if requested_types is not None else None,
+                )
             _search_cache[cache_key] = r
             return r
 
