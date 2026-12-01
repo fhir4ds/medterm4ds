@@ -53,3 +53,10 @@ Two environments, one owner each (agreed with the fhir4ds lane, 2026-11-28):
   loops are a machine-level fault on this host (a bytecode instruction executing
   twice; core-dump evidence), not a code bug — rerun in a fresh process. Evidence:
   `~/.local/share/medterm4ds-f51-evidence/`.
+- A `$` in a Dockerfile `LABEL` is a variable reference: write `\$lookup`
+  (`$$lookup` yields nothing). The fhir-server image described itself as a
+  server "with , -code, , , , , , ." until 2026-12-01.
+- Benchmarks: run the previous release's tag through the battery in the same
+  session as the control. Recorded numbers do not reproduce across days
+  (hybrid search 72 ms recorded for v0.0.14, 146-152 ms on the v0.0.14 tag a
+  week later); only same-session numbers are comparable.
