@@ -768,11 +768,7 @@ def _walk_closure_seed_sources() -> list[str]:
     closure delta a performance (not correctness) skew — a version bump would
     hard-disable the prepared paths on that rebuild for no correctness gain.
     """
-    return sorted(
-        name
-        for name, strategy in SOURCE_STRATEGIES.items()
-        if strategy.hierarchy_edge_sql() is not None
-    )
+    return sorted(hierarchy_edge_sources())
 
 
 def _prepare_walk_closure_limited(

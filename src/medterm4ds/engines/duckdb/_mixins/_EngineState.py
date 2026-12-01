@@ -9,7 +9,7 @@ from pathlib import Path
 import duckdb
 
 from medterm4ds.core.config import LocalDuckDBConfig
-from medterm4ds.core.normalize import normalize_source
+from medterm4ds.core.normalize import DEFAULT_INVENTORY_SOURCES, normalize_source
 from medterm4ds.core.sql import chunks, sql_literal
 from medterm4ds.engines.duckdb._engine_base import *  # noqa: F401,F403
 
@@ -107,8 +107,6 @@ class _EngineState:
         list here: a direct engine user lost ATC without a signal).
         """
         if sources is None:
-            from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES
-
             sources = DEFAULT_INVENTORY_SOURCES
         if self.cache_prepared:
             return

@@ -5,24 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 
 from medterm4ds.core.models import CodeRef
-from medterm4ds.core.normalize import normalize_source
+from medterm4ds.core.normalize import DEFAULT_INVENTORY_SOURCES, normalize_source
 
-DEFAULT_INVENTORY_SOURCES = (
-    "ICD10CM",
-    "ICD10PCS",
-    "HCPCS",
-    "SNOMEDCT_US",
-    "RXNORM",
-    "LNC",
-    "CVX",
-    "CPT",
-    # QC-341 (EC-15 LOW): ATC was added to SYSTEM_TO_FHIR_URI (QC-006)
-    # without extending this default, so MCP prepare_cache scope / health()
-    # 'sources' and CLI data-setup defaults silently excluded ATC while the
-    # FHIR CapabilityStatement advertised it.
-    "ATC",
-)
-
+__all__ = ["DEFAULT_INVENTORY_SOURCES", "normalize_sources", "sources_from_env"]
 
 def normalize_sources(sources: Sequence[str] | str | None) -> tuple[str, ...]:
     """Normalize a source list or comma-separated source string."""
