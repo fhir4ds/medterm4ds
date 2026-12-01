@@ -15,17 +15,19 @@ A patient types "high blood sugar" in a symptom checker. You need to find the co
 ```python
 import medterm4ds as mt
 
-# Lexical: fast, deterministic
+# Lexical: fast, deterministic. It matches tokens, so it finds the words
+# "blood sugar" and never the concept spelled "Hyperglycemia".
 results = mt.search("high blood sugar", mode="lexical")
-# → (may return nothing — no token overlap with "Hyperglycemia")
 
 # Semantic: catches the meaning even when words don't match
 results = mt.search("high blood sugar", mode="semantic", count=5)
 for r in results:
     print(f"  {r.score:.2f} {r.match_grade:8s} {r.code:12s} {r.display}")
-# → 0.80 probable  R73          Elevated Blood Glucose Level
-# → 0.80 probable  80394007     Hyperglycemia
-# → 0.79 probable  R73.9        Hyperglycemia
+# → 0.91 probable  365812005    Blood Sugar Level
+# → 0.89 probable  R73          Elevated Blood Glucose Level
+# → 0.82 probable  166921001    Blood glucose within reference range
+# → 0.81 probable  365811003    Glucose Level
+# → 0.80 probable  R73.9        Hyperglycemia
 
 # Hybrid: best accuracy (reciprocal-rank fusion)
 results = mt.search("chest pain when lying down", mode="hybrid")

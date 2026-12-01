@@ -21,8 +21,8 @@ concepts = mt.extract(
 )
 for c in concepts:
     print(f"  {c.code:12s} {c.display:35s} matched='{c.matched_text}' status={c.status}")
-# → 44054006     Type 2 Diabetes                      matched='T2DM'      status=affirmed
-# → 6809         Metformin                            matched='metformin' status=affirmed
+# → 44054006     Type 2 Diabetes                     matched='T2DM' status=affirmed
+# → 6809         Metformin                           matched='metformin' status=affirmed
 # CKD and chest pain EXCLUDED — negated by ConText
 
 # NLP only: text spans without code resolution (no SapBERT needed)

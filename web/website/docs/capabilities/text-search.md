@@ -13,20 +13,24 @@ This is medterm4ds's key differentiator. Traditional terminology servers require
 ```python
 import medterm4ds as mt
 
-# Lexical: BM25 token matching (~1ms)
+# Lexical: BM25 token matching
 results = mt.search("diabetes", mode="lexical", count=5)
 for r in results:
     print(f"  {r.score:.2f} {r.match_grade:8s} {r.source:15s} {r.code:12s} {r.display}")
-# → 0.87 certain  SNOMEDCT_US  73211009  Diabetes
+# → 0.75 probable  SNOMEDCT_US  73211009    Diabetes
 
 # Semantic: catches novel phrasings where BM25 fails
 results = mt.search("high blood sugar", mode="semantic")
-# → 0.80 probable  ICD10CM  R73  Elevated Blood Glucose Level
+# → 0.91 probable  SNOMEDCT_US  365812005   Blood Sugar Level
+# → 0.89 probable  ICD10CM     R73          Elevated Blood Glucose Level
 
 # Hybrid: best of both worlds
 results = mt.search("metformin pill", mode="hybrid")
-# → 1.00 certain  RXNORM  1161611  Metformin Pill
+# → 0.97 certain   RXNORM      1161611      Metformin Pill
 ```
+
+Scores and ranks depend on the served terminology release; these were measured
+on release 2026.11.14.2.
 
 ## Three search modes
 

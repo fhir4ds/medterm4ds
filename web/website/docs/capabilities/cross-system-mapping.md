@@ -37,7 +37,7 @@ When a code has no direct CUI match to the target system, medterm4ds walks up th
 mappings = terms.map("ICD10CM", "E11.65", target_sources=["SNOMEDCT_US"], max_depth=3)
 for m in mappings:
     print(f"  depth={m.match_depth} type={m.match_type}")
-# → depth=1 type=source_ancestor_same_cui
+# → depth=2 type=source_ancestor_same_cui   (E11), then depth=3 (73211009)
 ```
 
 ## Result fields
