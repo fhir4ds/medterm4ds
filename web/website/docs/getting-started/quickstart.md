@@ -49,14 +49,14 @@ mappings = terms.map("SNOMEDCT_US", "44054006", target_sources=["ICD10CM"])
 ## 4. Search by text
 
 ```python
-# Lexical: fast BM25 token matching (~1ms)
+# Lexical: fast BM25 token matching (~50ms warm; a few ms for short queries)
 results = mt.search("diabetes", mode="lexical")
 
-# Semantic: catches novel phrasings (~70ms warm)
+# Semantic: catches novel phrasings (~80ms warm)
 results = mt.search("high blood sugar", mode="semantic")
 # → Blood Sugar Level (0.91, probable); Hyperglycemia ranks fifth (0.80)
 
-# Hybrid: best accuracy (~80ms warm)
+# Hybrid: best accuracy (~140ms warm)
 results = mt.search("metformin pill", mode="hybrid")
 # → Metformin Pill (0.97, certain)
 ```

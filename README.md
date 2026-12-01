@@ -229,9 +229,10 @@ docker run -p 7860:7860 \
 
 `$search` supports three modes via the `searchMode` parameter:
 
-- **`lexical`** (default): BM25 token matching (~1ms). Covers 80-90% of queries.
-- **`semantic`**: Fine-tuned SapBERT embeddings + FAISS ANN (~100ms). Catches novel phrasings like "high blood sugar" → Hyperglycemia.
-- **`hybrid`**: Reciprocal-rank fusion of the lexical and semantic candidate pools (~130-170ms). Best accuracy.
+- **`lexical`** (default): BM25 token matching (~50ms warm, a few ms for
+  short queries). Covers 80-90% of queries.
+- **`semantic`**: Fine-tuned SapBERT embeddings + FAISS ANN (~80ms warm). Catches novel phrasings like "high blood sugar" → Hyperglycemia.
+- **`hybrid`**: Reciprocal-rank fusion of the lexical and semantic candidate pools (~140ms warm). Best accuracy.
 
 Results include a match-grade (`certain` / `probable` / `possible`), modeled after FHIR Patient `$match`.
 

@@ -36,8 +36,8 @@ on release 2026.11.14.2.
 
 | Mode | Engine | Latency | Best for |
 |---|---|---|---|
-| **`lexical`** (default) | BM25 inverted index | ~1ms | Known medical terms ("diabetes", "metformin") |
-| **`semantic`** | SapBERT embeddings + FAISS | ~70ms warm | Novel phrasings ("high blood sugar" → Hyperglycemia) |
+| **`lexical`** (default) | BM25 inverted index | ~50ms warm (a few ms for short queries) | Known medical terms ("diabetes", "metformin") |
+| **`semantic`** | SapBERT embeddings + FAISS | ~80ms warm | Novel phrasings ("high blood sugar" → Hyperglycemia) |
 | **`hybrid`** | Reciprocal-rank fusion of lexical + semantic pools | ~130-170ms warm | Best accuracy (default for extraction) |
 
 First semantic call in a process pays a one-time model load (~1 min

@@ -196,7 +196,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `search-names`, and FHIR `$expand?filter=`) matched literally, so
   `Guillain-Barre` missed every term spelled `Guillain-Barré` and the
   accented spelling missed the unaccented ones. Both now return the same
-  results. [43b1ac0]
+  results. The fold runs over every name on each search, so a name search
+  takes about twice the time it did (`$expand?filter=` on UMLS 2026AA: 0.23 s
+  to 0.44 s with 32 DuckDB threads, 3.4 s to 7.2 s with one). A stored
+  folded-name column would remove that cost; it needs a prepared-schema
+  rebuild, so it is left for a later release. [43b1ac0]
 - **LOINC surrogate codes stay out of name search.** `MTHU*` codes are
   UMLS-assigned stand-ins for unpublished LOINC parts, not LOINC codes.
   The implicit `http://loinc.org/vs` expansion already excluded them;
@@ -435,6 +439,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   level where the list form (and every other surface) walks five, and it
   could not ask for retired concepts. It now defaults to 5 and accepts
   `include_retired`. [a3cc2cf]
+- **`$translate` no longer hashes the whole atom table.** The reader that
+  reports each same-CUI target code once joined `mt4ds.best_atoms` beside
+  the filter on the edge table, so DuckDB built a hash table over all 18
+  million atoms on every call: a `$translate` took 490 ms where it took
+  305 ms before. The filtered edges now feed the join from a CTE (323 ms to
+  342 ms). [e348a4e]
 
 ### Notes
 

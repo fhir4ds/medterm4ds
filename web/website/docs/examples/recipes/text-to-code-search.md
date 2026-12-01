@@ -57,7 +57,7 @@ curl "http://localhost:7860/fhir/CodeSystem/\$search?query=high+blood+sugar&sear
 
 ## Tips
 
-- **Default to `lexical`** for interactive UIs (autocomplete, search boxes). It's ~1ms.
+- **Default to `lexical`** for interactive UIs (autocomplete, search boxes). It is the fastest mode (about 50 ms warm, a few ms for short queries).
 - **Use `semantic`** when the user might use non-standard terminology (patient-facing apps).
 - **Use `hybrid`** for batch processing where accuracy matters more than latency.
 - **Filter by `match_grade="certain"`** for automated pipelines where false positives are costly.

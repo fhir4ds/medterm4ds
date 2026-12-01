@@ -167,10 +167,10 @@ curl -X POST "http://127.0.0.1:8001/fhir/CodeSystem/\$closure" \
 Text-to-code search with three modes:
 
 ```bash
-# Lexical (BM25, ~1ms) — default
+# Lexical (BM25, ~50ms warm) — default
 curl "http://127.0.0.1:8001/fhir/CodeSystem/\$search?query=diabetes&searchMode=lexical"
 
-# Semantic (SapBERT + FAISS, ~70ms warm) — catches novel phrasings
+# Semantic (SapBERT + FAISS, ~80ms warm) — catches novel phrasings
 curl "http://127.0.0.1:8001/fhir/CodeSystem/\$search?query=high+blood+sugar&searchMode=semantic"
 # → Hyperglycemia (0.80), Elevated Blood Glucose Level (0.80)
 

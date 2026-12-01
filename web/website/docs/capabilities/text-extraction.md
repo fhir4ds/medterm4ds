@@ -69,9 +69,9 @@ Calls both steps. The `format` parameter controls depth:
 
 | `format` | Returns | Requires | Latency |
 |---|---|---|---|
-| `"codes"` (default) | `ExtractedConcept` with resolved codes | medspaCy + NER + SapBERT | ~250ms |
-| `"terms"` | `FilteredSpan` with text spans only | medspaCy + NER only | ~180ms |
-| `"annotated"` | dict: `concepts` + `annotated_text` + `spans` | medspaCy + NER + SapBERT | ~250ms |
+| `"codes"` (default) | `ExtractedConcept` with resolved codes | medspaCy + NER + SapBERT | ~60-80ms |
+| `"terms"` | `FilteredSpan` with text spans only | medspaCy + NER only | ~40ms |
+| `"annotated"` | dict: `concepts` + `annotated_text` + `spans` | medspaCy + NER + SapBERT | ~60-80ms |
 
 Same parameter across all surfaces:
 
@@ -204,6 +204,6 @@ export MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS=200000
 pip install medterm4ds[extraction]  # adds gliner + medspacy + transformers
 ```
 
-CPU is sufficient — ~250ms/note (medspaCy ~30ms + GLiNER ~120ms + search
-~70ms warm, v0.0.5); optional GPU acceleration via
+CPU is sufficient: about 60-80 ms per note once the models are loaded
+(measured on v0.0.15; the first call pays the model load, about 10 s); optional GPU acceleration via
 [Engine Configuration](../getting-started/engine-configuration.md).
