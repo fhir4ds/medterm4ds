@@ -3064,8 +3064,20 @@ class ExtractionService:
         if format == "annotated":
             _normalize_annotation_fields(annotation_fields)
         if format != "terms":
-            from medterm4ds.services.search import _result_types_to_prefixes
+            from medterm4ds.services.search import (
+                _result_types_to_prefixes,
+                _validate_legacy_result_types,
+            )
             _result_types_to_prefixes(result_types)
+            if result_types and (mode or self._search_mode) != "canonical":
+                # The lexical, semantic and hybrid modes refuse names that
+                # only the canonical vocabulary serves; refuse them here
+                # too, before the model runs, not after it.
+                _validate_legacy_result_types(
+                    [result_types]
+                    if isinstance(result_types, str)
+                    else list(result_types)
+                )
             if min_grade is not None:
                 _validate_min_grade(min_grade)
 

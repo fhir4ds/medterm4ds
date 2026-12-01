@@ -207,6 +207,16 @@ class TestEv1521LegacyResultTypes:
         )
         assert [c.code for c in concepts] == ["P1"]
 
+    @pytest.mark.parametrize("mode", ["hybrid", "semantic", "lexical"])
+    def test_legacy_only_bad_name_fails_before_the_model_runs(self, service, mode):
+        """The check before the model ran knew only the canonical vocabulary,
+        so a name the chosen mode cannot serve passed it and failed after the
+        whole document had been processed."""
+        service._nlp.seen.clear()
+        with pytest.raises(ValueError, match="canonical"):
+            service.extract("Has diabetes.", mode=mode, result_types=["symptom"])
+        assert service._nlp.seen == []
+
     def test_served_name_filters_the_extract_surface_too(self, service):
         concepts = service.extract(
             "Has diabetes.", mode="hybrid", result_types=["medication"],
