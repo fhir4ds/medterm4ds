@@ -517,6 +517,39 @@ class TestBodyLimits:
         assert [e["response"]["status"] for e in response.json()["entry"]][:1] == ["200"]
         assert len(response.json()["entry"]) == 1000
 
+    def test_rest_facade_refuses_a_streamed_body_and_a_form_body(self) -> None:
+        """The facade checked Content-Length alone: a body sent without one
+        was parsed whole, and a body in a format the facade does not read was
+        answered 422 as if it were a malformed object."""
+        import httpx
+        from starlette.testclient import TestClient
+
+        from medterm4ds.apps import api as rest_api
+        from medterm4ds.apps._request_limits import MAX_REQUEST_BODY_BYTES
+
+        app = rest_api.create_app(rest_api.ApiSettings(db_path=Path("unused.duckdb")))
+
+        async def stream():
+            yield b"a" * (MAX_REQUEST_BODY_BYTES + 1)
+
+        async def post_streamed():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                return await client.post("/lookup", content=stream(), headers=JSON)
+
+        response = asyncio.run(post_streamed())
+        assert response.status_code == 413
+        assert str(MAX_REQUEST_BODY_BYTES) in response.json()["detail"]
+        form = TestClient(app).post(
+            "/lookup",
+            content=b"a=b",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        )
+        assert form.status_code == 415
+        assert "Unsupported Media Type" in form.json()["detail"]
+
     @pytest.mark.parametrize("value", ["abc", "0", "70000"])
     def test_rest_facade_port_is_one_named_error_too(self, monkeypatch, value: str) -> None:
         """The facade's entry point converted its port with a bare int(): the

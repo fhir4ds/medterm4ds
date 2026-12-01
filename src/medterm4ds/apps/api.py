@@ -11,7 +11,7 @@ from typing import Annotated, Any, Literal
 
 from medterm4ds import __version__
 from medterm4ds.apps._asyncutil import run_db
-from medterm4ds.apps._request_limits import MAX_REQUEST_BODY_BYTES
+from medterm4ds.apps._request_limits import MAX_REQUEST_BODY_BYTES, RequestBodyGuard
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_port, env_str
 from medterm4ds.core.models import CodeRef
@@ -283,24 +283,22 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     async def _not_implemented_handler(request: Request, exc: NotImplementedError) -> JSONResponse:
         return JSONResponse(status_code=501, content={"detail": str(exc)})
 
-    @app.middleware("http")
-    async def cap_request_body(request: Request, call_next):
-        # QC-474 (MEDIUM): reject oversized bodies on Content-Length BEFORE
-        # parsing. The per-request code-count cap alone measured bytes only
-        # after pydantic had materialized them (a 1GB count-legal POST cost
-        # +1.8GB RSS and still returned 200).
-        length = request.headers.get("content-length")
-        if length is not None and length.isdigit() and int(length) > MAX_REQUEST_BODY_BYTES:
-            return JSONResponse(
-                status_code=413,
-                content={
-                    "detail": (
-                        f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes. "
-                        f"Batch fewer codes or shorten values."
-                    ),
-                },
-            )
-        return await call_next(request)
+    # QC-474 (MEDIUM): bound the request body before it is parsed. The
+    # per-request code-count cap alone measured bytes only after pydantic had
+    # materialized them (a 1GB count-legal POST cost +1.8GB RSS and still
+    # returned 200). The Content-Length check this replaced let a streamed
+    # body (no length) through; the shared guard measures what arrives and
+    # refuses a body in a format the facade does not read (415).
+    async def _unreadable_body(scope, receive, send, status: int, message: str) -> None:
+        await JSONResponse(status_code=status, content={"detail": message})(scope, receive, send)
+
+    app.add_middleware(
+        RequestBodyGuard,
+        max_bytes=MAX_REQUEST_BODY_BYTES,
+        on_unreadable=_unreadable_body,
+        json_hint="application/json",
+        too_large_hint="Batch fewer codes or shorten values.",
+    )
 
     @app.get("/health")
     async def health(request: Request) -> dict[str, Any]:

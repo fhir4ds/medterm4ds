@@ -54,10 +54,15 @@ class RequestBodyGuard:
         app: Callable[..., Awaitable[None]],
         max_bytes: int,
         on_unreadable: UnreadableHandler,
+        *,
+        json_hint: str = "application/fhir+json",
+        too_large_hint: str = "",
     ) -> None:
         self.app = app
         self.max_bytes = max_bytes
         self.on_unreadable = on_unreadable
+        self.json_hint = json_hint
+        self.too_large_hint = too_large_hint
 
     async def __call__(
         self,
@@ -74,7 +79,7 @@ class RequestBodyGuard:
             await self.on_unreadable(
                 scope, receive, send, 415,
                 f"Unsupported Media Type {media_type!r}: request bodies must be "
-                "JSON (application/fhir+json).",
+                f"JSON ({self.json_hint}).",
             )
             return
 
@@ -91,7 +96,8 @@ class RequestBodyGuard:
             if size > self.max_bytes:
                 await self.on_unreadable(
                     scope, receive, send, 413,
-                    f"Request body exceeds {self.max_bytes} bytes.",
+                    f"Request body exceeds {self.max_bytes} bytes."
+                    + (f" {self.too_large_hint}" if self.too_large_hint else ""),
                 )
                 return
             if not message.get("more_body"):
