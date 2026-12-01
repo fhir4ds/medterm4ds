@@ -378,6 +378,25 @@ class TestOptimizeUnknownCodes:
             con.close()
 
 
+    def test_a_source_outside_the_prepared_shadow_is_still_checked_against_the_database(
+        self, tmp_path, caplog
+    ):
+        """prepare_cache shadows mrconso and mrrel with the active atoms of
+        its own sources, and every server prepares by default. The optimizer
+        read the shadow: a source it does not cover had no codes there, was
+        rejected as a source with no codes, had no relationship, and every
+        one of its valid codes was reported as not in the source."""
+        con, engine = _engine(_mkdb(tmp_path / "db.duckdb"))
+        try:
+            engine.prepare_cache(("SNOMEDCT_US",))
+            assert engine._optimize_source_exists("ICD10CM") is True
+            assert engine._relationship_exists("ICD10CM", "PAR") is True
+            with caplog.at_level(logging.WARNING):
+                optimize_codes([("ICD10CM", "E11.9"), ("ICD10CM", "E11.65")], engine=engine)
+            assert [rec.message for rec in caplog.records if "are not in source" in rec.message] == []
+        finally:
+            con.close()
+
     def test_a_database_with_only_walk_tables_is_not_an_error(self):
         """The report reads an atom table. A database that carries only the
         prepared walk edges (no mrconso, no mt4ds.atoms) made the report

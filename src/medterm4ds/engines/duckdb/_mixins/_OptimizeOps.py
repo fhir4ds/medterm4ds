@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import duckdb
+
 from medterm4ds.core.models import CodeRef, OptimizeResult
 from medterm4ds.engines.duckdb._engine_base import *  # noqa: F401,F403
 
@@ -236,15 +238,33 @@ class _OptimizeOps:
             ).fetchone()
             if row is not None:
                 return True
-        if self._table_exists("mrconso"):
+        mrconso = self._raw_table("mrconso")
+        if mrconso is not None:
             return (
                 self.con.execute(
-                    "SELECT 1 FROM mrconso WHERE SAB = ? LIMIT 1",
+                    f"SELECT 1 FROM {mrconso} WHERE SAB = ? LIMIT 1",
                     [source],
                 ).fetchone()
                 is not None
             )
         return True
+
+    def _raw_table(self, name: str) -> str | None:
+        """A raw UMLS table by its qualified name, or None without the table.
+
+        The unqualified names ``mrconso`` and ``mrrel`` are the active-only
+        shadow ``prepare_cache`` builds for its own sources on every server.
+        The optimizer's checks ask what the database holds, so they read the
+        raw tables, as resolution does.
+        """
+        from medterm4ds.engines.duckdb.prepared import _raw_ref
+
+        ref = _raw_ref(name, con=self.con)
+        try:
+            self.con.execute(f"SELECT 1 FROM {ref} LIMIT 0")
+        except duckdb.CatalogException:
+            return None
+        return ref
 
 
 
@@ -257,10 +277,16 @@ class _OptimizeOps:
         """
         if not codes:
             return []
-        if self._table_exists("mrconso"):
-            from medterm4ds.engines.duckdb.resolution import _active_source_code_set
-
-            known = _active_source_code_set(self, source)
+        mrconso = self._raw_table("mrconso")
+        if mrconso is not None:
+            known = {
+                str(row[0])
+                for row in self.con.execute(
+                    f"SELECT DISTINCT CODE FROM {mrconso} "
+                    "WHERE SAB = ? AND SUPPRESS = 'N' AND CODE IS NOT NULL AND CODE != ''",
+                    [source],
+                ).fetchall()
+            }
         elif self._table_exists("atoms"):
             known = {
                 str(row[0])
@@ -284,16 +310,18 @@ class _OptimizeOps:
         back as its own rule, indistinguishable from an input without a
         hierarchy, with the unmatched value echoed as ``relationship``.
         """
-        if not self._table_exists("mrrel"):
+        mrrel = self._raw_table("mrrel")
+        mrconso = self._raw_table("mrconso")
+        if mrrel is None or mrconso is None:
             # No relationship table, so no non-isa relationship can match
             # (the walk itself would fail on the same missing table).
             return False
         return (
             self.con.execute(
-                """
+                f"""
                 SELECT 1
-                FROM mrrel r
-                JOIN mrconso c ON c.AUI = r.AUI1
+                FROM {mrrel} r
+                JOIN {mrconso} c ON c.AUI = r.AUI1
                 WHERE c.SAB = ?
                   AND (r.RELA IN (?) OR r.REL IN (?))
                 LIMIT 1
