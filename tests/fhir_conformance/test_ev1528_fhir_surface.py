@@ -517,6 +517,19 @@ class TestBodyLimits:
         assert [e["response"]["status"] for e in response.json()["entry"]][:1] == ["200"]
         assert len(response.json()["entry"]) == 1000
 
+    @pytest.mark.parametrize("value", ["abc", "0", "70000"])
+    def test_rest_facade_port_is_one_named_error_too(self, monkeypatch, value: str) -> None:
+        """The facade's entry point converted its port with a bare int(): the
+        same mistake the FHIR surface reports in one named message was a
+        traceback here."""
+        from medterm4ds.apps import api as rest_api
+
+        monkeypatch.setenv("MEDTERM4DS_API_PORT", value)
+        with pytest.raises(
+            ValueError, match=r"MEDTERM4DS_API_PORT must be an integer between 1 and 65535"
+        ):
+            rest_api.main()
+
     def test_rest_facade_shares_the_limit(self) -> None:
         pytest.importorskip("fastapi")
         from medterm4ds.apps import _request_limits

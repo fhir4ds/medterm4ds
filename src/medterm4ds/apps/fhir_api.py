@@ -35,7 +35,7 @@ from medterm4ds.apps._request_limits import (
     RequestBodyGuard,
 )
 from medterm4ds.core.config import local_duckdb_config
-from medterm4ds.core.env import env_bool, env_int, env_str
+from medterm4ds.core.env import env_bool, env_int, env_port, env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.core.paths import DEFAULT_FHIR4PX_BASELINE_DIR, cache_dir, env_pin
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
@@ -1292,19 +1292,7 @@ def fhir_api_port() -> int:
     server's bind call, so an unusable value is the same named error at
     startup and never a raw ValueError or a 500 at /fhir/metadata.
     """
-    raw = env_str("MEDTERM4DS_FHIR_API_PORT")
-    if raw is None:
-        return DEFAULT_PORT
-    try:
-        port = int(raw)
-    except ValueError:
-        port = 0
-    if not 1 <= port <= 65535:
-        raise ValueError(
-            f"MEDTERM4DS_FHIR_API_PORT must be an integer between 1 and "
-            f"65535; got {raw!r}."
-        )
-    return port
+    return env_port("MEDTERM4DS_FHIR_API_PORT", DEFAULT_PORT)
 
 
 def deployment_base_url() -> str:

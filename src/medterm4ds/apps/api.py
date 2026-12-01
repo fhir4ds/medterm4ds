@@ -13,7 +13,7 @@ from medterm4ds import __version__
 from medterm4ds.apps._asyncutil import run_db
 from medterm4ds.apps._request_limits import MAX_REQUEST_BODY_BYTES
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
-from medterm4ds.core.env import env_bool, env_int, env_str
+from medterm4ds.core.env import env_bool, env_int, env_port, env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.services.conceptmap import get_concept_map
@@ -556,7 +556,7 @@ def main() -> int:
         host = host.split("]", 1)[0] + "]"
     elif ":" in host:
         host = host.split(":", 1)[0]
-    port = int(env_str("MEDTERM4DS_API_PORT", "8000"))
+    port = env_port("MEDTERM4DS_API_PORT", 8000)
     if host not in {"127.0.0.1", "::1", "localhost"}:
         logging.getLogger("medterm4ds.apps.api").warning(
             "Binding to %s -- this exposes the API to external networks. "
