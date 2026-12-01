@@ -21,6 +21,10 @@ are designed as **local-only multi-process sidecars**:
 - **Request size cap**: every batch endpoint limits `codes` to
   `MAX_CODES_PER_REQUEST = 10_000`. A single misbehaving local client cannot
   lock the read-only DuckDB connection with a 100k-code POST.
+- **Request body cap**: the REST facade and the FHIR server refuse a request
+  body over 10 MB (`MAX_REQUEST_BODY_BYTES`, 413) and a body of a media type
+  they do not read (415) before parsing it. A FHIR batch Bundle is processed
+  up to 1,000 entries (413 above that).
 - **Query length cap**: `search_names` rejects queries >256 characters at both
   the service layer (`services.discovery`) and the API model.
 - **`/health` is sanitized**: returns readiness, sources, memory profile, and
@@ -77,8 +81,10 @@ Mitigations:
   caller reaches `$extract` or `$lookup`, they cannot corrupt or exfiltrate
   the underlying `lookup.duckdb` (the engine opens the file read-only).
 - **No rate limiting** is applied at the FHIR layer; HF Spaces' own platform
-  limits apply. For local-only sidecars, the request size caps in Tier B
-  hardening bound individual requests.
+  limits apply. (The terminology demo Space,
+  `deploy/hf-spaces/terminology-demo/demo_app.py`, does rate-limit per IP:
+  `DEMO_RATE_LIMIT_PER_MINUTE`, 30 by default.) For local-only sidecars, the
+  request size caps in Tier B hardening bound individual requests.
 
 If you need to add auth to the Docker image itself, wrap the FastAPI app in
 an auth middleware before invoking `create_fhir_app()`.

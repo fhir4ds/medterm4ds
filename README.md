@@ -48,11 +48,13 @@ functions and engines directly when you need lower-level control.
 
 ```text
 src/medterm4ds/
-  core/                  # CodeRef, CodeInfo, CodeMapping, CodeRelation models
+  core/                  # CodeRef, CodeInfo, CodeMapping, CodeRelation models; env, config, staging
   sources/               # Source-specific preparation rules (TTY, hierarchy, friendly strategy)
   engines/
-    duckdb/              # local DuckDB execution, split into focused modules:
-      engine.py          #   dispatcher + remaining helpers (~2100 lines)
+    duckdb/              # local DuckDB execution: a base class plus focused mixins
+      _engine_base.py    #   the engine class the mixins compose into
+      _mixins/           #   lookup, hierarchy, mapping, resolution, patient-friendly,
+                         #   discovery, optimize, indications, connection state
       hierarchy.py       #   parent/child/ancestor/descendant traversal
       mappings.py        #   source-to-target code mappings (same-CUI + ancestors)
       resolution.py      #   active/historical/obsolete/NDC code resolution
@@ -60,10 +62,11 @@ src/medterm4ds/
       indications.py     #   condition->medication may_treat/may_prevent traversal
       prepared.py        #   mt4ds prepared-schema builders
     api/                 # remote API engine (HTTP client)
+    fhir/                # FHIR URI mapping, response builders, closure, semantic search
   services/              # public batch-first service functions
   ds.py                  # DataFrame-friendly service wrappers
-  domains/               # Diagnosis/lab/procedure/drug/vaccine + evidence wrappers
-  outputs/               # serialization, FHIR ConceptMap, checkpoint/resume
+  domains/               # terminology (diagnosis/lab/procedure/drug/vaccine) + evidence wrappers
+  outputs/               # serialization, FHIR ConceptMap, checkpoint/resume, rendering
   apps/                  # CLI, FastAPI, MCP, FHIR R4 terminology server adapters
 ```
 
@@ -244,7 +247,7 @@ because the search index is active-only.
 ### Conformance testing
 
 ```bash
-make fhir-conformance    # 2546 conformance probes across 18 FHIR R4 spec chunks, ~8 minutes
+make fhir-conformance    # about 8,400 conformance tests, 15 minutes or so
 ```
 
 See the [demo notebook](notebooks/fhir_terminology_server_demo.ipynb) for a
@@ -672,7 +675,8 @@ bulk runs.
 
 Named memory profiles:
 
-- `fast`: `4GB`, default DuckDB threads, 5,000-code internal chunks.
+- `fast`: about half of system memory (at least `4GB`), default DuckDB threads,
+  5,000-code internal chunks.
 - `balanced`: `1GB`, default DuckDB threads, 5,000-code internal chunks.
 - `low`: `512MB`, one DuckDB thread, 1,000-code internal chunks.
 

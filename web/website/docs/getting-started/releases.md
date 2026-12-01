@@ -34,6 +34,8 @@ result now raises an error that names it.
   are validated; `sample_codes()` works on a database that lacks a source
   of the default inventory; `optimize` checks its `relationship` and
   names input codes that are not in the source.
+- **Hierarchy**: `hierarchy_df()` walks the same default depth as
+  `hierarchy()` (five levels; it was one) and accepts `include_retired`.
 - **Cache and engine**: an interrupted `prepare-derived` or
   `cache-refresh` leaves the previous complete copy in place; staging
   directories of killed downloads are swept away; a blank

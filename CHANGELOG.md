@@ -430,6 +430,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   share one memoized probe as well. [839a722, c704184]
 - **`Terminology.search` accepts any iterable of names as `sources`**; an
   empty one is still refused. [0d9de9d]
+- **`hierarchy_df()` walks the depth `hierarchy()` walks.** The two are one
+  traversal in two shapes, but the DataFrame form still defaulted to one
+  level where the list form (and every other surface) walks five, and it
+  could not ask for retired concepts. It now defaults to 5 and accepts
+  `include_retired`. [a3cc2cf]
 
 ### Notes
 

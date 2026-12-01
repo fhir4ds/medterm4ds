@@ -117,7 +117,7 @@ mt.DEFAULT_UMLS_VERIFY_SOURCES
 
 The report includes:
 
-```python
+```text
 db, tables, has_required_tables, has_snomed_top_level_depth, source_counts
 ```
 

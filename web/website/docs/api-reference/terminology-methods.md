@@ -72,8 +72,8 @@ terms.map_df(
 ## Resolution
 
 ```python
-terms.resolve(source_or_codes, code=None)
-terms.resolve_df(source_or_codes, code=None, *, backend="pandas")
+terms.resolve(source_or_codes, code=None, *, resolve_mode="historical")
+terms.resolve_df(source_or_codes, code=None, *, resolve_mode="historical", backend="pandas")
 ```
 
 Returns `CodeResolution` records for active, obsolete, historical, missing,
@@ -87,8 +87,8 @@ terms.resolve_df([mt.CodeRef("NDC", "0002-0821-01"), mt.CodeRef("ICD10CM", "OLD"
 ## Hierarchy
 
 ```python
-terms.hierarchy(source_or_codes, code=None, *, direction, max_depth=1)
-terms.hierarchy_df(source_or_codes, code=None, *, direction, max_depth=1, backend="pandas")
+terms.hierarchy(source_or_codes, code=None, *, direction, max_depth=5, limit=None, include_retired=False)
+terms.hierarchy_df(source_or_codes, code=None, *, direction, max_depth=5, limit=None, include_retired=False, backend="pandas")
 terms.parents(source_or_codes, code=None)
 terms.children(source_or_codes, code=None)
 terms.ancestors(source_or_codes, code=None, *, max_depth=5)

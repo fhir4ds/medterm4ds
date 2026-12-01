@@ -99,8 +99,9 @@ whole batch before embedding (`MEDTERM4DS_EMBED_BATCH_SIZE`, default 64).
 Measured: ~34x vs per-text calls on repeat-heavy drug-label corpora.
 
 ```python
-results = mt.extract([note1, note2, note3], format="codes")
-# results[0] has exactly the shape extract(note1, format="codes") returns
+notes = ["Patient takes metformin 500 mg daily.", "Denies chest pain.", "History of CKD."]
+results = mt.extract(notes, format="codes")
+# results[0] has exactly the shape extract(notes[0], format="codes") returns
 ```
 
 Batched inference shifts span scores at the last float digits (same drift
@@ -120,7 +121,7 @@ fields render as `UNKNOWN` so field positions stay stable:
 ```python
 mt.extract("Patient takes metformin 500 mg daily.", format="annotated",
            annotation_fields=["source_code", "text"])
-# annotated_text: "Patient takes [RXNORM:6809|metformin] [UNKNOWN|500 mg] daily."
+# annotated_text: "Patient takes [RXNORM:6809|metformin 500 mg] daily."
 ```
 
 Available on every surface (comma-separated on wire surfaces):
@@ -149,10 +150,13 @@ medspaCy ConText analyzes the syntactic context around each entity mention:
 Include filtered statuses with parameters:
 
 ```python
+text = "Patient has T2DM. No CKD."
+
 # Include negated mentions (for problem-list-style extraction)
 spans = mt.find_terms(text, include_negated=True)
+# -> T2DM affirmed, CKD negated
 
-# Include historical (for past medical history)
+# Include historical mentions (for past medical history)
 spans = mt.find_terms(text, include_historical=True)
 ```
 
