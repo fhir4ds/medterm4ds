@@ -635,3 +635,26 @@ def test_connect_opens_local_duckdb_database(tmp_path):
         row = terms.lookup("ICD10CM", "E11.9")
 
     assert row.name == "Type 2 diabetes mellitus"
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [("0", False), ("false", False), ("no", False), ("off", False), ("", False), ("1", True), ("true", True), ("YES", True)],
+)
+def test_connect_reads_the_offline_variable_as_a_boolean(monkeypatch, value, expected):
+    """MEDTERM4DS_OFFLINE=0 asked for the network and got the opposite: the
+    variable was read as "any non-empty string is true"."""
+    import medterm4ds.core.provision as provision_mod
+
+    seen = {}
+
+    def fake_provision(**kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("stop before opening a database")
+
+    monkeypatch.setattr(provision_mod, "provision", fake_provision)
+    monkeypatch.delenv("MEDTERM4DS_DB", raising=False)
+    monkeypatch.setenv("MEDTERM4DS_OFFLINE", value)
+    with pytest.raises(RuntimeError, match="stop before opening a database"):
+        mt.connect()
+    assert seen["offline"] is expected

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
-from medterm4ds.core.env import env_int, env_str
+from medterm4ds.core.env import env_bool, env_int, env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.engines.api import RemoteApiEngine
 from medterm4ds.engines.api.engine import DEFAULT_REMOTE_TIMEOUT
@@ -823,7 +822,8 @@ def connect(
         version: UMLS release tag (default ``2026AA``).
         cache_dir: Override cache root (default ``~/.medterm4ds/``).
         offline: Skip all network calls. Use existing cache only.
-            Defaults to ``MEDTERM4DS_OFFLINE`` env var if set.
+            Defaults to the ``MEDTERM4DS_OFFLINE`` env var (1/true/yes/on;
+            any other value, including 0 and false, means online).
         prepare_cache: Prepare the low-memory temp tables at connect time.
             The prepared scope is ``DEFAULT_INVENTORY_SOURCES`` (9 sources,
             including ATC) — the same scope the CLI/api/mcp/fhir servers
@@ -867,8 +867,8 @@ def connect(
     if db_path is None:
         from medterm4ds.core.provision import provision
 
-        resolved_offline = offline if offline is not None else bool(
-            os.getenv("MEDTERM4DS_OFFLINE")
+        resolved_offline = offline if offline is not None else env_bool(
+            "MEDTERM4DS_OFFLINE", False
         )
         db_path = provision(
             version=version,
