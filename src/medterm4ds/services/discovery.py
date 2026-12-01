@@ -21,6 +21,28 @@ MAX_DISCOVERY_LIMIT = 100_000
 MIN_SEARCH_QUERY_CHARS = 2
 
 
+def _inventory_carried(engine: DiscoveryEngine) -> tuple[str, ...]:
+    """The default inventory sources this database carries, in inventory order."""
+    inventory = tuple(normalize_sources(None))
+    probe = getattr(engine, "present_sources", None)
+    if probe is not None:
+        # The local engine answers with a memoized DISTINCT probe; counting
+        # every source's codes first was a full scan for a presence question.
+        found = probe(inventory)
+        return tuple(source for source in inventory if source in found)
+    carried = {stat.source for stat in get_source_stats(engine=engine)}
+    return tuple(source for source in inventory if source in carried)
+
+
+def require_source(engine: DiscoveryEngine, source: str) -> None:
+    """Raise the not-found error unless the database carries ``source``."""
+    probe = getattr(engine, "present_sources", None)
+    if probe is not None and source not in probe((source,)):
+        raise ValueError(f"source(s) not found in this database: {source!r}")
+    if probe is None:
+        get_source_stats(engine=engine, sources=[source])
+
+
 def _validate_source_presence(
     requested: Sequence[str], known: set[str]
 ) -> None:
@@ -126,12 +148,9 @@ def sample_source_codes(
     # error while the sibling inventory and name search reject it).
     normalized = _normalize_sources_filter(sources)
     if normalized is None:
-        present = {stat.source for stat in engine.get_source_stats()}
-        normalized = tuple(
-            source for source in normalize_sources(None) if source in present
-        )
+        normalized = _inventory_carried(engine)
         if not normalized:
-            normalized = tuple(sorted(present))
+            normalized = tuple(sorted({stat.source for stat in engine.get_source_stats()}))
         # Derived from the database itself: nothing to check it against.
         return engine.sample_source_codes(normalized, per_source=per_source)
     codes = engine.sample_source_codes(normalized, per_source=per_source)

@@ -60,6 +60,19 @@ def test_default_sample_covers_the_inventory_sources_the_database_carries(engine
     assert {code.source for code in codes} == {"RXNORM", "SNOMEDCT_US"}
 
 
+def test_default_sample_asks_which_sources_exist_without_counting_them(engine, monkeypatch):
+    """Which inventory sources a database carries was learned by counting
+    every source's codes: a full scan of the atom table (on a remote engine,
+    one more round trip) to answer a yes-or-no question."""
+    def forbidden(**kwargs):
+        raise AssertionError("the source statistics were counted")
+
+    monkeypatch.setattr(engine, "get_source_stats", forbidden)
+    codes = sample_source_codes(engine, per_source=5)
+    assert {code.source for code in codes} == {"RXNORM", "SNOMEDCT_US"}
+    assert len(engine._source_presence_cache) == 1
+
+
 def test_default_sample_honors_per_source(engine):
     codes = sample_source_codes(engine, per_source=1)
     assert sorted(code.source for code in codes) == ["RXNORM", "SNOMEDCT_US"]

@@ -11,7 +11,7 @@ from medterm4ds.services.discovery import (
     MAX_DISCOVERY_LIMIT,
     _require_int,
     _require_str,
-    get_source_stats,
+    require_source,
     sample_source_codes,
     search_names,
 )
@@ -427,7 +427,7 @@ def cross_reference(
             "(None selects the defaults)."
         )
     # An unknown source returned an empty success (the QC-221 shape).
-    get_source_stats(engine=engine, sources=[source])
+    require_source(engine, source)
     target_sources = tuple(to_sources or _SMART_CROSS_REFERENCE_TARGETS.get(source, ("SNOMEDCT_US", "MSH")))
     normalized_mode = mode.lower().strip()
     # QC-415 (MEDIUM): a typo'd mode previously fell through the membership

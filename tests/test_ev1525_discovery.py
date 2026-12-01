@@ -267,6 +267,22 @@ class TestDiscoverAndCrossReference:
         out = dom.cross_reference("44054006", "SNOMEDCT_US", engine=engine, to_sources=["ICD10CM"])
         assert out["result_count"] == 2  # E11 and E11.9 share the concept
 
+    def test_cross_reference_checks_its_source_without_counting_its_codes(self, engine, monkeypatch):
+        """The source was checked by counting its codes (about two million
+        atoms for SNOMED CT) before the mapping query ran."""
+        seen = []
+        real = engine.get_source_stats
+
+        def spy(**kwargs):
+            seen.append(kwargs)
+            return real(**kwargs)
+
+        monkeypatch.setattr(engine, "get_source_stats", spy)
+        dom.cross_reference("44054006", "SNOMEDCT_US", engine=engine, to_sources=["ICD10CM"])
+        assert all(kwargs.get("sources") != ["SNOMEDCT_US"] for kwargs in seen)
+        with pytest.raises(ValueError, match="not found in this database: 'NOPE'"):
+            dom.cross_reference("44054006", "NOPE", engine=engine)
+
 
 class TestWalkEdgesGate:
     def test_a_source_declaring_a_hierarchy_is_still_checked_when_its_rows_go(

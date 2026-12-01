@@ -127,6 +127,42 @@ class _DiscoveryOps:
 
 
 
+    def sources_present(
+        self, table_name: str, source_col: str, sources: Sequence[str]
+    ) -> set[str]:
+        """The requested sources that exist in ``table_name`` (memoized per engine).
+
+        A DISTINCT probe with no active filter: a source whose atoms are all
+        suppressed is still present. Source presence is static for the
+        lifetime of the process, and counting every source's codes is a full
+        scan, so the services ask this instead of the source statistics.
+        """
+        cache = getattr(self, "_source_presence_cache", None)
+        if cache is None:
+            cache = {}
+            self._source_presence_cache = cache
+        cache_key = (table_name, frozenset(sources))
+        if cache_key not in cache:
+            placeholders = ",".join(["?"] * len(sources))
+            cache[cache_key] = {
+                row[0]
+                for row in self.con.execute(
+                    f"SELECT DISTINCT {source_col} FROM {table_name} "
+                    f"WHERE {source_col} IN ({placeholders})",
+                    list(sources),
+                ).fetchall()
+            }
+        return cache[cache_key]
+
+    def present_sources(self, sources: Sequence[str]) -> set[str]:
+        """The sources among ``sources`` that this database carries."""
+        sources = tuple(sources)
+        if not sources:
+            return set()
+        if self._table_exists("atoms"):
+            return self.sources_present("mt4ds.atoms", "source", sources)
+        return self.sources_present("mrconso", "SAB", sources)
+
     def _ttys_present(
         self, table_name: str, tty_col: str, ttys: Sequence[str]
     ) -> set[str]:
@@ -209,24 +245,7 @@ class _DiscoveryOps:
             # CR-059: memoized per engine instance — this probe ran a
             # SELECT DISTINCT on every search_names call (hot path); a
             # database's source presence is static for the process lifetime.
-            cache = getattr(self, "_source_presence_cache", None)
-            if cache is None:
-                cache = {}
-                self._source_presence_cache = cache
-            cache_key = (table_name, frozenset(normalized_sources))
-            if cache_key in cache:
-                found_sources = cache[cache_key]
-            else:
-                probe_placeholders = ",".join(["?"] * len(normalized_sources))
-                found_sources = {
-                    row[0]
-                    for row in self.con.execute(
-                        f"SELECT DISTINCT {source_col} FROM {table_name} "
-                        f"WHERE {source_col} IN ({probe_placeholders})",
-                        list(normalized_sources),
-                    ).fetchall()
-                }
-                cache[cache_key] = found_sources
+            found_sources = self.sources_present(table_name, source_col, normalized_sources)
             if not found_sources:
                 raise ValueError(
                     "source(s) not found in this database: "
