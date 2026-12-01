@@ -328,3 +328,38 @@ def test_semantic_load_applies_the_pin_before_the_model_import(monkeypatch, tmp_
 
     assert engine._loaded  # noqa: SLF001
     assert events == ["pin", "model"]
+
+
+def test_gliner_load_applies_the_pin_before_the_import():
+    """The pin exports the thread variables; `from gliner import GLiNER`
+    loads torch, and the OpenMP runtime reads them when it starts. With the
+    pin after the import the export arrived too late, so an operator who set
+    MEDTERM4DS_NATIVE_THREADS got no pin on the extraction path."""
+    import ast
+    from pathlib import Path
+
+    import medterm4ds.services.extraction as extraction
+
+    tree = ast.parse(Path(extraction.__file__).read_text())
+    for function in ast.walk(tree):
+        if not isinstance(function, ast.FunctionDef):
+            continue
+        imports = [
+            node.lineno
+            for node in ast.walk(function)
+            if isinstance(node, ast.ImportFrom) and node.module == "gliner"
+        ]
+        if not imports:
+            continue
+        pins = [
+            node.lineno
+            for node in ast.walk(function)
+            if isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "apply_thread_pinning"
+        ]
+        assert pins, f"{function.name} imports GLiNER without applying the pin"
+        assert max(pins) < min(imports), f"{function.name} imports GLiNER before the pin"
+        return
+    raise AssertionError("no function in services/extraction.py imports GLiNER")
