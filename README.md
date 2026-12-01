@@ -32,7 +32,7 @@ patient-friendly names:
 ```python
 import medterm4ds as mt
 
-terms = mt.connect("~/src/medterm4ds/data/umls_current.duckdb", memory_profile="low")
+terms = mt.connect("~/src/medterm4ds/data/umls_current.duckdb")
 
 info = terms.lookup("ICD10CM", "E11.9")
 friendly = terms.patient_friendly("ICD10CM", "E11.9")
@@ -428,6 +428,9 @@ For streaming export:
 ```python
 from medterm4ds.outputs import write_jsonl
 from medterm4ds.services.conceptmap import iter_concept_map
+
+codes = [("ICD10CM", "E11.9"), ("ICD10CM", "E11.40")]
+engine = terms.engine
 
 write_jsonl(
     iter_concept_map(codes, engine=engine, batch_size=5000),
