@@ -119,6 +119,11 @@ def same_cui_edge_rows(
 
     Returns ``(code, cui, target_source, target_code, target_aui,
     target_cui, target_tty)`` ordered by code, target_source, target_code.
+
+    The edge filter runs before the rank join (the CTE): with the join in
+    the same query block as the filter, DuckDB built its hash table over
+    the whole 18-million-row ``best_atoms`` on every call, which made each
+    `$translate` about 150 ms slower.
     """
     edge_table, match_filter = same_cui_crosswalk_sql(con)
     params: list[object] = [source]
@@ -131,25 +136,30 @@ def same_cui_edge_rows(
     if table_exists(con, "best_atoms"):
         preferred_join = (
             "LEFT JOIN mt4ds.best_atoms ba "
-            "ON ba.source = sce.target_source AND ba.aui = sce.target_aui"
+            "ON ba.source = e.target_source AND ba.aui = e.target_aui"
         )
         preferred_order = "ba.rank NULLS LAST, "
     return con.execute(
         f"""
-        SELECT code, cui, target_source, target_code, target_aui, target_cui, target_tty
-        FROM (
+        WITH edges AS (
             SELECT sce.code, sce.cui, sce.target_source, sce.target_code,
-                   sce.target_aui, sce.target_cui, sce.target_tty,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY sce.code, sce.target_source, sce.target_code
-                       ORDER BY {preferred_order}sce.cui, sce.target_aui
-                   ) AS rn
+                   sce.target_aui, sce.target_cui, sce.target_tty
             FROM {edge_table} sce
-            {preferred_join}
             WHERE sce.source = ?
               AND sce.code IN (SELECT code FROM {code_table})
               {target_filter}
               {match_filter}
+        )
+        SELECT code, cui, target_source, target_code, target_aui, target_cui, target_tty
+        FROM (
+            SELECT e.code, e.cui, e.target_source, e.target_code,
+                   e.target_aui, e.target_cui, e.target_tty,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY e.code, e.target_source, e.target_code
+                       ORDER BY {preferred_order}e.cui, e.target_aui
+                   ) AS rn
+            FROM edges e
+            {preferred_join}
         )
         WHERE rn = 1
         ORDER BY code, target_source, target_code

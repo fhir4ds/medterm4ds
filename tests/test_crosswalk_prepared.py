@@ -8,6 +8,7 @@ from medterm4ds.core.models import CodeMapping, CodeRef
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.services.crosswalk import get_same_cui_mappings
 from medterm4ds.services.crosswalk_prepared import get_crosswalk_mappings
+from medterm4ds.services.prepared_primitives import same_cui_edge_rows, temp_codes
 
 # ---------------------------------------------------------------------------
 # Fixture: DuckDB with prepared mt4ds tables
@@ -583,6 +584,35 @@ class TestEv1505OneRowPerTargetCode:
         assert [(m.target.code, m.target_aui, m.target_tty) for m in results] == [
             ("777001", "AUI_SNO_META_PT", "PT")
         ]
+
+    def test_edge_filter_runs_before_the_rank_join(self, prepared_db):
+        """The filter on the edge table sits in a CTE that the rank join reads.
+
+        With the join in the same query block as the filter, DuckDB built its
+        hash table over the whole of ``mt4ds.best_atoms`` on every call:
+        about 150 ms per `$translate` on UMLS 2026AA (18 million atoms).
+        """
+        self._add_target_atoms(prepared_db)
+        seen: list[str] = []
+
+        class _Spy:
+            def __getattr__(self, name):
+                return getattr(prepared_db, name)
+
+            def execute(self, sql, params=None):
+                seen.append(" ".join(sql.split()))
+                return prepared_db.execute(sql, params) if params is not None else prepared_db.execute(sql)
+
+        with temp_codes(prepared_db, ["A01.0"]) as table:
+            same_cui_edge_rows(_Spy(), "ICD10CM", table, target_sources=["SNOMEDCT_US"])
+
+        ranking = [sql for sql in seen if "ROW_NUMBER() OVER" in sql]
+        assert len(ranking) == 1
+        sql = ranking[0]
+        cte = sql.index("WITH edges AS (")
+        edge_filter = sql.index("WHERE sce.source = ?")
+        rank_join = sql.index("LEFT JOIN mt4ds.best_atoms ba")
+        assert cte < edge_filter < rank_join
 
     def test_same_cui_primitive_reports_each_target_code_once(self, prepared_db):
         self._add_target_atoms(prepared_db)
