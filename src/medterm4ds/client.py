@@ -256,8 +256,12 @@ class Terminology:
         code: CodeValueArg | None = None,
         *,
         direction: str,
-        max_depth: int = 1,
+        # One traversal in two shapes: the DataFrame form walks the depth
+        # `hierarchy` walks (5, the QC-426 default every other surface uses)
+        # and accepts the same flags.
+        max_depth: int = 5,
         limit: int | None = None,
+        include_retired: bool = False,
         backend: str = "pandas",
     ):
         """Traverse hierarchy and return a DataFrame."""
@@ -272,6 +276,7 @@ class Terminology:
                 direction=direction,
                 max_depth=max_depth,
                 limit=limit,
+                include_retired=include_retired,
             )
         )
         if not records:

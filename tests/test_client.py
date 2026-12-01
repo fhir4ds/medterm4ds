@@ -658,3 +658,30 @@ def test_connect_reads_the_offline_variable_as_a_boolean(monkeypatch, value, exp
     with pytest.raises(RuntimeError, match="stop before opening a database"):
         mt.connect()
     assert seen["offline"] is expected
+
+
+def test_hierarchy_forms_walk_the_same_depth_and_honour_the_same_flags():
+    """`hierarchy` and `hierarchy_df` are one traversal in two shapes.
+
+    QC-426 moved the list form's default depth from 1 to 5, to match every
+    other surface, and left the DataFrame form at 1: for the same call one
+    shape returned a third of the ancestors and the other all of them. The
+    DataFrame form also could not ask for retired concepts.
+    """
+    seen = []
+
+    class _RecordingEngine(StaticTerminologyEngine):
+        def get_code_relations(self, codes, **kwargs):
+            seen.append(dict(kwargs))
+            return []
+
+    terms = mt.Terminology(_RecordingEngine())
+    terms.hierarchy(("SNOMEDCT_US", "44054006"), direction="ancestors")
+    terms.hierarchy_df(("SNOMEDCT_US", "44054006"), direction="ancestors")
+    assert [call["max_depth"] for call in seen] == [5, 5]
+    assert [call["include_retired"] for call in seen] == [False, False]
+
+    terms.hierarchy_df(
+        ("SNOMEDCT_US", "44054006"), direction="ancestors", max_depth=2, include_retired=True
+    )
+    assert seen[-1]["max_depth"] == 2 and seen[-1]["include_retired"] is True
