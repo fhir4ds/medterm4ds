@@ -20,6 +20,10 @@ from pathlib import Path
 
 STALE_PREFIX = ".stale-"
 TMP_PREFIX = ".tmp-"
+# No system hands out a larger pid (Linux stops at 4,194,304). A decimal
+# suffix beyond it is a leftover nobody wrote, and os.kill would turn it into
+# an OverflowError.
+MAX_PID = 4_194_304
 
 
 def pid_is_running(pid: int) -> bool:
@@ -46,6 +50,7 @@ def dead_pid_dirs(directory: Path, name_prefix: str) -> list[Path]:
     may contain glob metacharacters. The suffix must be decimal —
     ``isdecimal``, not ``isdigit``: ``"²".isdigit()`` is True but ``int()``
     rejects it, and a leftover nobody wrote must not turn into a ValueError.
+    The number must also be one a process could have owned.
     """
     try:
         names = os.listdir(directory)
@@ -56,11 +61,11 @@ def dead_pid_dirs(directory: Path, name_prefix: str) -> list[Path]:
         if not name.startswith(name_prefix):
             continue
         suffix = name[len(name_prefix):]
-        if not suffix.isdecimal():
+        if not suffix.isdecimal() or len(suffix) > 7:
             continue
         pid = int(suffix)
         # pid 0 is not a process (kill(0, 0) addresses the whole process group).
-        if pid == 0 or pid_is_running(pid):
+        if not 0 < pid <= MAX_PID or pid_is_running(pid):
             continue
         path = Path(directory) / name
         if path.is_dir() and not path.is_symlink():
@@ -81,6 +86,17 @@ def is_present(unit: Path) -> bool:
     return (unit / "manifest.json").is_file()
 
 
+def _complete_mtime(path: Path) -> float | None:
+    """Modification time of a complete unit; None when it is incomplete or
+    another process just removed or renamed it."""
+    try:
+        if not is_present(path):
+            return None
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
 def recover_parked_dir(base: Path) -> bool:
     """Put back a unit that a dead refresh left in ``.stale-<unit>-<pid>``.
 
@@ -93,16 +109,33 @@ def recover_parked_dir(base: Path) -> bool:
     that is still here belongs to a process killed at that point.
     """
     stale = dead_pid_dirs(base.parent, f"{STALE_PREFIX}{base.name}-")
-    complete = [path for path in stale if is_present(path)]
-    if is_present(base) or not complete:
+    if is_present(base):
         for path in stale:
             shutil.rmtree(path, ignore_errors=True)
         return False
-    newest = max(complete, key=lambda path: path.stat().st_mtime)
+    dated = [(mtime, path) for path in stale if (mtime := _complete_mtime(path)) is not None]
+    if not dated:
+        for path in stale:
+            shutil.rmtree(path, ignore_errors=True)
+        return False
+    newest = max(dated)[1]
+    if base.exists() or base.is_symlink():
+        # What sits at the unit's place is not a unit (it has no manifest):
+        # the remnant of a removal or of a download that was interrupted.
+        # It is removed first, so that an interrupt here leaves the parked
+        # unit for the next reader to put back.
+        if base.is_dir() and not base.is_symlink():
+            shutil.rmtree(base, ignore_errors=True)
+        else:
+            try:
+                base.unlink()
+            except OSError:
+                return False
     try:
         newest.rename(base)
     except OSError:
-        # Another reader put it back first: nothing left to do.
+        # Another reader put it back first, or the place could not be
+        # cleared: nothing left to do here.
         return False
     pid = newest.name.rsplit("-", 1)[1]
     shutil.rmtree(base.parent / f"{TMP_PREFIX}{base.name}-{pid}", ignore_errors=True)

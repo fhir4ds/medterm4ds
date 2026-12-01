@@ -17,10 +17,11 @@ import duckdb
 import huggingface_hub
 import pytest
 
+import medterm4ds.core.staging as staging_mod
 import medterm4ds.core.terminology as term
 from medterm4ds.core.config import local_duckdb_config
 from medterm4ds.core.models import CodeRef
-from medterm4ds.core.staging import dead_pid_dirs, sweep_staging
+from medterm4ds.core.staging import dead_pid_dirs, recover_parked_dir, sweep_staging
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.engines.duckdb import prepared as prepared_mod
 from medterm4ds.services import search as search_mod
@@ -427,6 +428,57 @@ class TestStaging:
         assert [p.name for p in dead_pid_dirs(tmp_path, ".tmp-unit[1]-")] == [
             f".tmp-unit[1]-{dead}"
         ]
+
+    def test_numbers_no_process_could_own_are_left_alone(self, tmp_path):
+        """A decimal suffix is not always a pid: one past the range the kernel
+        can hand out made os.kill raise OverflowError, and a very long one
+        made int() raise ValueError, out of every sweep and recovery."""
+        for name in (".stale-x-2147483653", ".stale-x-999999999999"):
+            (tmp_path / name).mkdir()
+        assert dead_pid_dirs(tmp_path, ".stale-x-") == []
+        assert sweep_staging(tmp_path, ".stale-x-") == []
+        base = tmp_path / "x"
+        assert recover_parked_dir(base) is False
+        assert (tmp_path / ".stale-x-2147483653").is_dir()
+
+    def test_recovery_puts_the_unit_back_behind_an_incomplete_remnant(self, tmp_path):
+        """A unit whose removal was interrupted is not a unit: a complete
+        parked copy must not stay parked behind it."""
+        dead = _dead_pid()
+        base = tmp_path / "rel"
+        base.mkdir()
+        (base / "part.bin").write_bytes(b"half of a file")
+        parked = self._parked(tmp_path, "rel", dead)
+        (parked / "a.bin").write_bytes(b"complete")
+        assert recover_parked_dir(base) is True
+        assert (base / "manifest.json").is_file()
+        assert (base / "a.bin").read_bytes() == b"complete"
+        assert not (base / "part.bin").exists()
+        assert not parked.exists()
+
+    def test_recovery_survives_a_reader_that_put_the_unit_back_first(self, tmp_path, monkeypatch):
+        """Two processes may recover the same parked unit: the second one
+        finds it gone between listing and reading its mtime."""
+        dead = _dead_pid()
+        base = tmp_path / "rel"
+        self._parked(tmp_path, "rel", dead)
+        real_stat = Path.stat
+        listed = []
+
+        def listing_then_gone(directory, name_prefix):
+            paths = dead_pid_dirs(directory, name_prefix)
+            listed.append(paths)
+            return paths
+
+        def racing_stat(self, *args, **kwargs):
+            # After the leftovers were listed, the other process renamed them.
+            if listed and self.name.startswith(".stale-"):
+                raise FileNotFoundError(2, "No such file or directory", str(self))
+            return real_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(staging_mod, "dead_pid_dirs", listing_then_gone)
+        monkeypatch.setattr(Path, "stat", racing_stat)
+        assert recover_parked_dir(base) is False
 
     def _parked(self, parent: Path, release: str, pid: int, *, complete: bool = True) -> Path:
         path = parent / f".stale-{release}-{pid}"
