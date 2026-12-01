@@ -5729,18 +5729,10 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         parsed = urlparse(url)
         path = parsed.path.rstrip("/")
 
-        # Form (a): URL ends with /vs and the prefix (scheme://host[:port]/path)
-        # is a known code system URI. Strip the trailing /vs from the full URL
-        # to reconstruct the system URI (the path alone loses scheme+host).
-        if path.endswith("/vs"):
-            # Reconstruct the prefix URL by removing the trailing "/vs" from
-            # the original URL string. urlparse + path manipulation alone
-            # would lose the scheme://host portion.
-            stripped = url.rstrip("/")
-            if stripped.endswith("/vs"):
-                prefix = stripped[:-3]
-                if fhir_uri_to_system(prefix) is not None:
-                    return True
+        # Form (a): the URL ends with /vs and the prefix is a known code
+        # system URI. One reader for $expand, $validate-code and this check.
+        if implicit_value_set_system(url) is not None:
+            return True
 
         # Form (b): SNOMED all-codes — base SNOMED URI with ?fhir_vs (no =isa)
         # and no code in the path. The intensional form with a code (e.g.
@@ -5799,17 +5791,16 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
 
         # Determine the source name from the URL form.
         if path.endswith("/vs"):
-            # Form (a): <system-uri>/vs — reconstruct the system URI by
-            # stripping the trailing /vs from the full URL (path alone loses
-            # scheme+host).
-            stripped = url.rstrip("/")
-            prefix = stripped[:-3] if stripped.endswith("/vs") else ""
-            source = fhir_uri_to_system(prefix)
+            # Form (a): <system-uri>/vs. implicit_value_set_system reads the
+            # system URI for $expand, $validate-code and the URL check alike.
+            source = implicit_value_set_system(url)
             if source is None:
                 return _fhir_error(
                     400,
                     f"Unrecognized code system URI in implicit value set URL: {url!r}",
                 )
+            # The system URI is the URL without its /vs suffix.
+            prefix = url.rstrip("/")[:-3]
             # CF-HISTORIAN-VS02-02 RESOLVED (TS-03 SKEPTIC resweep QA-001):
             # re-resolve the client-supplied prefix through
             # ``canonical_system_uri`` so ``contains[].system`` echoes the
