@@ -222,6 +222,17 @@ the public `fhir4ds/terminology` repo into the Space's ephemeral `/data`
 at container start. Nothing licence-restricted is ever baked into the
 image or the public repo.
 
+**Athena snapshot (2026-12-01):** `startup_data.py` also fetches the
+athena Parquet snapshot at container start from the PRIVATE model repo
+`fhir4ds/athena` (UMLS and SNOMED derived content, CPT excluded; 403 MB,
+about 15 s on the HF network) into `/data/cache/athena/<release>/`, read
+with the `DEMO_HF_TOKEN` secret (or `HF_TOKEN`). It is optional: when it
+cannot be fetched the error is logged and the Space still serves lookup,
+search and extract, and the athena ConceptMap (`$translate` with
+`url=urn:medterm4ds:athena-conceptmap`) answers 400 with its no-data
+remedy. The Space answers per-code OMOP concept ids through its API only;
+the snapshot itself cannot be downloaded from the Space.
+
 **Remaining for Joel — attach volumes (UI-only; the hub API exposes no
 volume-mount endpoint as of 2026-11-03):**
 
