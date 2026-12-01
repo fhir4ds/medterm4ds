@@ -1321,20 +1321,27 @@ class SearchService:
         return str(self._model_dir), None
 
     def _ensure_semantic(self):
+        # Double-checked under the same lock as the BM25 and canonical loads:
+        # a plain check-then-set let callers that arrive together each build
+        # an engine (and each load SapBERT into it), with the last writer's
+        # engine surviving.
         if self._semantic_engine is not None:
             return self._semantic_engine
-        model_dir, index_dir = self._resolve_semantic_layouts()
-        from medterm4ds.engines.fhir.semantic import SemanticSearchEngine
-        # Terminology model units carry no manifest.json; the release
-        # manifest's space (already fingerprint-verified in the resolver)
-        # is handed to the engine so space cross-checks stay live.
-        term = _resolve_terminology()
-        self._semantic_engine = SemanticSearchEngine(
-            model_dir,
-            index_dir=index_dir,
-            space_id=term.space_id if term is not None else None,
-        )
-        return self._semantic_engine
+        with self._ensure_lock:
+            if self._semantic_engine is not None:
+                return self._semantic_engine
+            model_dir, index_dir = self._resolve_semantic_layouts()
+            from medterm4ds.engines.fhir.semantic import SemanticSearchEngine
+            # Terminology model units carry no manifest.json; the release
+            # manifest's space (already fingerprint-verified in the resolver)
+            # is handed to the engine so space cross-checks stay live.
+            term = _resolve_terminology()
+            self._semantic_engine = SemanticSearchEngine(
+                model_dir,
+                index_dir=index_dir,
+                space_id=term.space_id if term is not None else None,
+            )
+            return self._semantic_engine
 
     def _resolve_split_data_dir(self) -> Path | None:
         """Resolve the split data/<revision> dir; None means use legacy.

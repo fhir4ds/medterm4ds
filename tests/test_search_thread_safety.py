@@ -264,3 +264,48 @@ def test_ensure_bm25_loads_exactly_once_under_threads(monkeypatch: pytest.Monkey
     for t in threads:
         t.join(timeout=30)
     assert len(calls) == 1, f"BM25 load body ran {len(calls)}x (expected exactly 1)"
+
+
+def test_ensure_semantic_creates_exactly_once_under_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent _ensure_semantic must construct the engine exactly once.
+
+    The semantic engine is created lazily by the first semantic, hybrid or
+    canonical search. The creation was a plain check-then-set: callers that
+    arrived together each built an engine and each loaded SapBERT into it
+    (memory and time multiplied by the number of callers), and the last
+    writer's engine survived, which later callers then loaded again. The BM25
+    and canonical loads already double-check under ``_ensure_lock``.
+    """
+    from medterm4ds.services import search as search_module
+    from medterm4ds.services.search import SearchService
+
+    constructed: list[int] = []
+    engines: list[int] = []
+    lock = threading.Lock()
+
+    class FakeEngine:
+        def __init__(self, *args, **kwargs) -> None:
+            constructed.append(threading.get_ident())
+            time.sleep(0.02)
+
+    def slow_layouts(self):  # stands for the filesystem and manifest reads of a first call
+        time.sleep(0.05)
+        return "/model", "/index"
+
+    monkeypatch.setattr("medterm4ds.engines.fhir.semantic.SemanticSearchEngine", FakeEngine)
+    monkeypatch.setattr(SearchService, "_resolve_semantic_layouts", slow_layouts)
+    monkeypatch.setattr(search_module, "_resolve_terminology", lambda: None)
+
+    service = SearchService.__new__(SearchService)
+    service._semantic_engine = None
+    service._ensure_lock = threading.Lock()
+
+    def target() -> None:
+        engine = service._ensure_semantic()  # noqa: SLF001 — the seam under contract
+        with lock:
+            engines.append(id(engine))
+
+    errors = _run_threads(16, target)
+    assert not errors, f"_ensure_semantic raised in a worker thread: {errors}"
+    assert len(constructed) == 1, f"semantic engine constructed {len(constructed)}x (expected exactly 1)"
+    assert len(set(engines)) == 1, "callers were handed different engines"
