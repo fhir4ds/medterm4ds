@@ -15,6 +15,7 @@ import importlib.util
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import duckdb
 import pytest
@@ -282,6 +283,59 @@ class TestAthenaParquetEtl:
             _build(tmp_path, csv_dir)
         assert (out / "sentinel").read_text() == "keep me"
         assert not list(tmp_path.glob(".tmp-*"))  # staging cleaned
+
+
+class TestPublishStaysPrivate:
+    """The upload refuses a repo that is not private: the snapshot holds
+    UMLS and SNOMED derived content. ``create_repo(exist_ok=True)`` keeps
+    an existing repo's visibility as it is, so ``private=True`` there does
+    not make the upload private; the visibility is read back first."""
+
+    class _Hub:
+        def __init__(self, private):
+            self.private = private
+            self.created_with = None
+            self.uploaded = False
+
+        def create_repo(self, repo_id, repo_type, private, exist_ok):
+            self.created_with = private
+            return f"https://huggingface.co/{repo_id}"
+
+        def repo_info(self, repo_id, repo_type):
+            if self.private is None:
+                raise OSError("visibility could not be read")
+            return SimpleNamespace(private=self.private)
+
+        def upload_folder(self, **kwargs):
+            self.uploaded = True
+            return "commit"
+
+    @staticmethod
+    def _publish(monkeypatch, private):
+        import huggingface_hub
+
+        hub = TestPublishStaysPrivate._Hub(private)
+        monkeypatch.setattr(huggingface_hub, "HfApi", lambda token=None: hub)
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        return hub, lambda: etl.publish_athena_parquet("out", release=REL)
+
+    def test_a_private_repo_is_uploaded(self, monkeypatch):
+        hub, publish = self._publish(monkeypatch, private=True)
+        assert publish() == "commit"
+        assert hub.created_with is True
+        assert hub.uploaded is True
+
+    def test_a_public_repo_is_refused_before_anything_is_uploaded(self, monkeypatch):
+        hub, publish = self._publish(monkeypatch, private=False)
+        with pytest.raises(PermissionError, match="not a private repo"):
+            publish()
+        assert hub.uploaded is False
+
+    def test_an_unreadable_visibility_uploads_nothing(self, monkeypatch):
+        hub, publish = self._publish(monkeypatch, private=None)
+        with pytest.raises(OSError, match="visibility could not be read"):
+            publish()
+        assert hub.uploaded is False
 
 
 # -- Snapshot artifact machinery --------------------------------------
