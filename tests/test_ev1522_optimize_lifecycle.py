@@ -119,6 +119,65 @@ class TestPreparedSchemaStamp:
         finally:
             con.close()
 
+    def test_no_replace_does_not_call_tables_of_another_version_current(self, tmp_path):
+        """``--no-replace`` keeps every table that exists. Tables built by
+        another schema version were then stamped with this package's version,
+        so the staleness gate could no longer tell them apart."""
+        con = duckdb.connect(str(_mkdb(tmp_path / "db.duckdb")))
+        try:
+            prepared_mod.prepare_mt4ds_schema(con, replace=True)
+            con.execute(
+                "UPDATE mt4ds.prepare_manifest SET value = '0.9' "
+                "WHERE key = 'prepared_schema_version'"
+            )
+            report = prepared_mod.prepare_mt4ds_schema(con, replace=False)
+            assert report["errors"] == []
+            assert report["kept_from_other_version"]
+            assert report["prepared_schema_version"] == "0.9"
+            stamped = con.execute(
+                "SELECT value FROM mt4ds.prepare_manifest WHERE key = 'prepared_schema_version'"
+            ).fetchone()[0]
+            assert stamped == "0.9"
+            assert LocalDuckDBEngine(con)._prepared_schema_version_is_current() is False
+
+            prepared_mod.prepare_mt4ds_schema(con, replace=True)
+            stamped = con.execute(
+                "SELECT value FROM mt4ds.prepare_manifest WHERE key = 'prepared_schema_version'"
+            ).fetchone()[0]
+            assert stamped == prepared_mod.PREPARED_SCHEMA_VERSION
+            assert LocalDuckDBEngine(con)._prepared_schema_version_is_current() is True
+        finally:
+            con.close()
+
+    def test_interrupted_no_replace_run_leaves_a_current_schema_current(self, tmp_path):
+        """A run that rebuilds nothing must not mark a complete schema as
+        being rebuilt: an interrupt in that run disabled every prepared path
+        until the operator prepared again."""
+        con = duckdb.connect(str(_mkdb(tmp_path / "db.duckdb")))
+        try:
+            prepared_mod.prepare_mt4ds_schema(con, replace=True)
+
+            def interrupted_builder(con, *, replace):
+                raise KeyboardInterrupt
+
+            saved = prepared_mod._TABLE_BUILDERS
+            prepared_mod._TABLE_BUILDERS = [
+                interrupted_builder if builder is prepared_mod._prepare_walk_edges else builder
+                for builder in saved
+            ]
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    prepared_mod.prepare_mt4ds_schema(con, replace=False)
+            finally:
+                prepared_mod._TABLE_BUILDERS = saved
+            stamped = con.execute(
+                "SELECT value FROM mt4ds.prepare_manifest WHERE key = 'prepared_schema_version'"
+            ).fetchone()[0]
+            assert stamped == prepared_mod.PREPARED_SCHEMA_VERSION
+            assert LocalDuckDBEngine(con)._prepared_schema_version_is_current() is True
+        finally:
+            con.close()
+
     def test_successful_prepare_reports_the_stamped_version(self, tmp_path):
         con = duckdb.connect(str(_mkdb(tmp_path / "db.duckdb")))
         try:

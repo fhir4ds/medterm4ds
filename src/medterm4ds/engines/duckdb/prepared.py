@@ -225,6 +225,16 @@ def _upsert_manifest(con, key: str, value: str) -> None:
     )
 
 
+def _manifest_value(con, key: str) -> str | None:
+    """One value of ``mt4ds.prepare_manifest`` (None without the table or the key)."""
+    if not _table_exists(con, "mt4ds", "prepare_manifest"):
+        return None
+    row = con.execute(
+        "SELECT value FROM mt4ds.prepare_manifest WHERE key = ?", [key]
+    ).fetchone()
+    return None if row is None or row[0] is None else str(row[0])
+
+
 # ---------------------------------------------------------------------------
 # Builder functions for prepared runtime tables
 # ---------------------------------------------------------------------------
@@ -1599,8 +1609,14 @@ def prepare_mt4ds_schema(
         pkg_version = "unknown"
     _upsert_manifest(con, "package_version", pkg_version)
     # The version row is stamped with the BUILDING marker until every builder
-    # has succeeded (see the end of this function).
-    _upsert_manifest(con, "prepared_schema_version", PREPARED_SCHEMA_BUILDING)
+    # has succeeded (see the end of this function). The marker is written only
+    # when the schema is about to change: a run with replace=False on a
+    # current schema rebuilds nothing, and marking it "being rebuilt" turned
+    # an interrupt in that run into a schema the runtime refuses to use.
+    previous_version = _manifest_value(con, "prepared_schema_version")
+    schema_was_current = previous_version == PREPARED_SCHEMA_VERSION
+    if replace or not schema_was_current:
+        _upsert_manifest(con, "prepared_schema_version", PREPARED_SCHEMA_BUILDING)
     _upsert_manifest(con, "patient_friendly_policy_version", PATIENT_FRIENDLY_POLICY_VERSION)
     if db_role:
         _upsert_manifest(con, "db_role", db_role)
@@ -1662,7 +1678,34 @@ def prepare_mt4ds_schema(
     if report["errors"]:  # type: ignore[operator]
         report["prepared_schema_version"] = PREPARED_SCHEMA_BUILDING
     else:
-        _upsert_manifest(con, "prepared_schema_version", PREPARED_SCHEMA_VERSION)
+        # replace=False keeps every table that exists. Tables kept from
+        # another schema version were not built by this package, so the
+        # version row must keep saying which version built them; stamping
+        # them current hid a stale schema from the staleness gate.
+        kept = sorted(
+            name
+            for name, info in tables_report.items()
+            if isinstance(info, dict) and info.get("status") == "exists"
+        )
+        if replace or schema_was_current or not kept:
+            _upsert_manifest(con, "prepared_schema_version", PREPARED_SCHEMA_VERSION)
+        else:
+            if previous_version is None:
+                con.execute(
+                    "DELETE FROM mt4ds.prepare_manifest WHERE key = 'prepared_schema_version'"
+                )
+            else:
+                _upsert_manifest(con, "prepared_schema_version", previous_version)
+            report["prepared_schema_version"] = previous_version
+            report["kept_from_other_version"] = kept  # type: ignore[assignment]
+            report["notice"] = (  # type: ignore[assignment]
+                f"{len(kept)} derived table(s) were kept from schema version "
+                f"{previous_version or '(none recorded)'}: nothing was rebuilt "
+                "(replace=False), so they are not reported as version "
+                f"{PREPARED_SCHEMA_VERSION}. Run data prepare-derived without "
+                "--no-replace to rebuild them."
+            )
+            logger.warning("%s", report["notice"])
     return report
 
 
