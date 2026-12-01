@@ -39,6 +39,22 @@ CodeArg = CodeInput | Sequence[CodeInput]
 CodeValueArg = str | Sequence[str]
 
 
+def _as_source_list(sources):
+    """One name as a one-element list, any other iterable copied into a list.
+
+    An empty iterable stays empty (the service refuses it) and a value that
+    is not iterable is left as it is, for the service's own error to name it.
+    """
+    if isinstance(sources, str):
+        return [sources]
+    if sources is None or isinstance(sources, (bytes, bytearray)):
+        return sources
+    try:
+        return list(sources)
+    except TypeError:
+        return sources
+
+
 class Terminology:
     """Convenience facade for notebook and application workflows.
 
@@ -490,9 +506,9 @@ class Terminology:
         ``tty_filters`` applies to that legacy search only: it matches atoms,
         while the intelligent modes match codes, so passing it with a
         ``mode`` raises ``ValueError`` instead of silently ignoring it.
-        ``sources`` is forwarded as given (a bare string is wrapped into a
-        one-element list); the search service rejects an explicitly empty
-        value rather than widening it to every vocabulary.
+        ``sources`` may be one name or any iterable of names; the search
+        service rejects an explicitly empty value rather than widening it to
+        every vocabulary.
         """
         if mode:
             from medterm4ds.services.search import search as search_service
@@ -503,7 +519,7 @@ class Terminology:
                     "the lexical, semantic, hybrid and canonical modes match codes, "
                     "not atoms."
                 )
-            src_list = [sources] if isinstance(sources, str) else sources
+            src_list = _as_source_list(sources)
             # QC-400: pass the engine so result displays are canonicalized to
             # the engine preferred term — same convention FHIR $search emits.
             return search_service(query, mode=mode, sources=src_list, count=limit, engine=self.engine)

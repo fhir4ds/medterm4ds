@@ -96,6 +96,26 @@ def test_non_empty_sources_are_forwarded(spy, sources, expected):
     assert list(calls[0]["sources"]) == expected
 
 
+@pytest.mark.parametrize(
+    ("sources", "expected"),
+    [({"RXNORM", "SNOMEDCT_US"}, ["RXNORM", "SNOMEDCT_US"]), (iter(["RXNORM"]), ["RXNORM"])],
+    ids=["set", "generator"],
+)
+def test_any_iterable_of_names_is_copied_into_a_list(spy, sources, expected):
+    """The facade used to copy any iterable of names into a list. Passing
+    the value through made a set or a generator fail in the service, which
+    accepts lists and tuples."""
+    terms, calls = spy
+    terms.search("insulin", mode="lexical", sources=sources)
+    assert sorted(calls[0]["sources"]) == expected
+
+
+def test_an_empty_set_stays_empty_for_the_service_to_refuse():
+    terms = _bare_facade()
+    with pytest.raises(ValueError, match="non-empty vocabulary name"):
+        terms.search("insulin", mode="lexical", sources=set())
+
+
 def test_malformed_sources_get_the_service_error():
     """A non-sequence sources value is reported by the service's own named error."""
     terms = _bare_facade()
