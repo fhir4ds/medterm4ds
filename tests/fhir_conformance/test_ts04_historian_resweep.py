@@ -417,8 +417,10 @@ def test_h32_deployment_url_ipv6_https_keeps_port(monkeypatch, tmp_path):
     check `":" not in stripped.split("://", 1)[1]` evaluated False for IPv6
     (brackets contain `:`), causing the port to be dropped.
     """
+    # The port is named by the variable: an https address without it is used
+    # as written (test_ev1528: the server's default port is not an https port).
     client = _make_test_client(
-        tmp_path, monkeypatch, host="https://[::1]"
+        tmp_path, monkeypatch, host="https://[::1]", port="8000"
     )
     try:
         r = client.get("/fhir/metadata")
@@ -429,7 +431,7 @@ def test_h32_deployment_url_ipv6_https_keeps_port(monkeypatch, tmp_path):
             f"Deployment URL MUST preserve IPv6 brackets; got {impl_url!r}"
         )
         # Port must be present after the bracketed host.
-        assert "]:8000" in impl_url or "]:" in impl_url, (
+        assert "]:8000" in impl_url, (
             f"Deployment URL MUST preserve port for IPv6; got {impl_url!r}"
         )
     finally:

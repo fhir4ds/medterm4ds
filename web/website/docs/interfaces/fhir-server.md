@@ -65,7 +65,9 @@ The CapabilityStatement includes:
   the address clients call. It is taken from the request (`X-Forwarded-Proto` and
   `X-Forwarded-Host` are honored behind a proxy) unless `MEDTERM4DS_API_HOST` names
   a server, such as `https://fhir.example.org`, or only
-  `MEDTERM4DS_FHIR_API_PORT` is set (`http://127.0.0.1:<port>`). A bind wildcard
+  `MEDTERM4DS_FHIR_API_PORT` is set (`http://127.0.0.1:<port>`). An address that
+  names no port takes `MEDTERM4DS_FHIR_API_PORT`, except that an `https` address is
+  advertised as written when that variable is not set. A bind wildcard
   such as `0.0.0.0` is never advertised. `TerminologyCapabilities.url` is the
   address that returns it: `<base>/metadata?mode=terminology`.
 

@@ -1299,7 +1299,10 @@ def deployment_base_url() -> str:
     ``MEDTERM4DS_API_HOST`` is the address clients call: a host, a host with
     a port, or a URL that may carry a path prefix. A host without a scheme
     takes ``MEDTERM4DS_API_SCHEME`` (http by default) and, unless it names a
-    port itself, ``MEDTERM4DS_FHIR_API_PORT``.
+    port itself, ``MEDTERM4DS_FHIR_API_PORT``. A URL that names no port takes
+    that variable too, with one exception: an https URL is used as written
+    when the variable is not set, because the server's default port is not
+    one a client would reach with TLS.
 
     Anything a client could not call raises a ValueError that names the
     variable. The value is not repeated in the message: a URL may carry a
@@ -1333,8 +1336,12 @@ def deployment_base_url() -> str:
     ):
         raise unusable()
     netloc = f"[{hostname}]" if ":" in hostname else hostname
-    port = fhir_api_port() if port is None else port
-    return f"{parts.scheme}://{netloc}:{port}{parts.path.rstrip('/')}"
+    path = parts.path.rstrip("/")
+    if port is not None:
+        return f"{parts.scheme}://{netloc}:{port}{path}"
+    if "://" in host and parts.scheme == "https" and env_str("MEDTERM4DS_FHIR_API_PORT") is None:
+        return f"{parts.scheme}://{netloc}{path}"
+    return f"{parts.scheme}://{netloc}:{fhir_api_port()}{path}"
 
 
 def _authority(value: str) -> str | None:

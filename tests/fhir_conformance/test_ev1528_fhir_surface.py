@@ -301,6 +301,15 @@ class TestAdvertisedServiceAddress:
         with _endpoint_env(monkeypatch, MEDTERM4DS_FHIR_API_PORT="9001") as client:
             assert _advertised(client)[0] == "http://127.0.0.1:9001/fhir"
 
+    def test_https_address_without_a_port_variable_is_used_as_written(self, monkeypatch) -> None:
+        """The server's default port is not an https port: appending it named
+        an address no client could call."""
+        with _endpoint_env(monkeypatch, MEDTERM4DS_API_HOST="https://fhir.example.org") as client:
+            assert _advertised(client) == (
+                "https://fhir.example.org/fhir",
+                "https://fhir.example.org/fhir/metadata?mode=terminology",
+            )
+
     def test_path_prefix_stays_after_the_port(self, monkeypatch) -> None:
         with _endpoint_env(
             monkeypatch, MEDTERM4DS_API_HOST="example.org/terminology/", MEDTERM4DS_FHIR_API_PORT="8001"
