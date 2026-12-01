@@ -192,15 +192,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not define; the error was swallowed and results shipped the raw
   index display, which is the matched atom text (several codes all read
   "Metformin"). [de7f07b]
-- **Name search folds accents.** `search_names` (the CLI, REST and MCP
-  `search-names`, and FHIR `$expand?filter=`) matched literally, so
-  `Guillain-Barre` missed every term spelled `Guillain-Barré` and the
-  accented spelling missed the unaccented ones. Both now return the same
-  results. The fold runs over every name on each search, so a name search
-  takes about twice the time it did (`$expand?filter=` on UMLS 2026AA: 0.23 s
-  to 0.44 s with 32 DuckDB threads, 3.4 s to 7.2 s with one). A stored
-  folded-name column would remove that cost; it needs a prepared-schema
-  rebuild, so it is left for a later release. [43b1ac0]
 - **LOINC surrogate codes stay out of name search.** `MTHU*` codes are
   UMLS-assigned stand-ins for unpublished LOINC parts, not LOINC codes.
   The implicit `http://loinc.org/vs` expansion already excluded them;

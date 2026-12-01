@@ -18,8 +18,8 @@ result now raises an error that names it.
   on 5.15.0 and 5.20.2.
 - **Search and extraction**: `Terminology.search` refuses `tty_filters`
   with a mode and keeps an empty `sources` empty; an unknown
-  `result_types` name raises in every mode; name search folds accents
-  and keeps LOINC surrogate codes out; `medterm4ds search` shows
+  `result_types` name raises in every mode; name search keeps LOINC
+  surrogate codes out; `medterm4ds search` shows
   canonical displays; `extract` drops a mention that is too long to
   search instead of failing, validates `ner_labels`, and applies
   `result_types` before the list is cut.

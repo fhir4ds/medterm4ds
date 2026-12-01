@@ -90,28 +90,35 @@ BOTH = [pytest.param(False, id="raw-mrconso"), pytest.param(True, id="prepared-a
 
 
 @pytest.mark.parametrize("prepared", BOTH)
-class TestNameSearchFoldsAccents:
-    def test_unaccented_query_finds_accented_names(self, tmp_path, prepared):
-        """'Guillain-Barre' (what an ASCII keyboard types) missed every term
-        spelled 'Guillain-Barré'; the accented spelling missed the unaccented
-        ones. Both directions now match, on every surface built on
-        search_names (CLI, REST, MCP, FHIR $expand?filter=)."""
+class TestNameSearchMatchesTheTypedSpelling:
+    """Name search compares the lower-cased text as it is spelled.
+
+    Folding accents on both sides (so that 'Guillain-Barre' finds the terms
+    spelled 'Guillain-Barré') ran over every name on each search and doubled
+    the time of a name search; it was withdrawn before the 0.0.15 release and
+    is planned as a stored folded-name column in a later release. Until then
+    a query has to match the spelling the vocabulary uses, and this pins that
+    so the per-search fold is not reintroduced.
+    """
+
+    def test_an_accented_name_is_found_only_by_its_accented_spelling(self, tmp_path, prepared):
         con, engine = _engine(tmp_path, prepared=prepared)
         try:
-            found = {r.code.code for r in search_names("Guillain-Barre", engine)}
-            assert "G61.0" in found
-            assert "G62.9" in {r.code.code for r in search_names("Meniere", engine)}
-            assert "Z99.9" in {r.code.code for r in search_names("insulin", engine)}
-            assert "G61.0" in {r.code.code for r in search_names("guillain-barré", engine)}
+            assert search_names("Guillain-Barre", engine) == []
+            assert search_names("Meniere", engine) == []
+            assert search_names("insulin", engine) == []
+            assert [r.code.code for r in search_names("Guillain-Barré syndrome", engine)] == ["G61.0"]
+            assert [r.code.code for r in search_names("guillain-barré", engine)] == ["G61.0"]
+            assert [r.code.code for r in search_names("Ménière", engine)] == ["G62.9"]
         finally:
             con.close()
 
-    def test_match_type_is_judged_on_the_folded_name(self, tmp_path, prepared):
+    def test_match_type_is_judged_on_the_lower_cased_name(self, tmp_path, prepared):
         con, engine = _engine(tmp_path, prepared=prepared)
         try:
-            exact = search_names("guillain-barre syndrome", engine)
+            exact = search_names("guillain-barré syndrome", engine)
             assert [(r.code.code, r.match_type) for r in exact] == [("G61.0", "exact")]
-            prefix = search_names("guillain", engine)
+            prefix = search_names("guillain-barr", engine)
             assert {r.code.code for r in prefix} == {"G61.0"}
             assert prefix[0].match_type == "prefix"
         finally:
