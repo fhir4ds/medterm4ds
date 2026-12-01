@@ -60,3 +60,12 @@ Two environments, one owner each (agreed with the fhir4ds lane, 2026-11-28):
   session as the control. Recorded numbers do not reproduce across days
   (hybrid search 72 ms recorded for v0.0.14, 146-152 ms on the v0.0.14 tag a
   week later); only same-session numbers are comparable.
+- The live demo Space (`fhir4ds/terminology-demo-server`) is deployed from
+  its own repo on huggingface.co, not from `deploy/hf-spaces/terminology-demo/`:
+  a change here is live only after it is pushed there (clone the Space repo,
+  copy the changed files, push with the org `HF_TOKEN` from `.env`; the
+  `SPACE_*_KEY` values are not git credentials). On 2026-11-16 the athena
+  startup hook was added here and never pushed, so the Space served no
+  athena until 2026-12-01. Athena is fetched at container start from the
+  private model repo `fhir4ds/athena`; the publish script refuses a repo that
+  is not private.
