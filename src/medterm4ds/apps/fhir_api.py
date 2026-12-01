@@ -829,19 +829,20 @@ def _body_diagnostic(error: dict[str, Any]) -> str:
     """
     location = [str(part) for part in error.get("loc", [])]
     message = error.get("msg", "Invalid request")
-    if len(location) > 1:
-        return f"Request body {'.'.join(location[1:])}: {message}"
     kind = error.get("type", "")
+    # The parser's position is not a path into the body: say why it stopped.
+    if kind == "json_invalid":
+        detail = (error.get("ctx") or {}).get("error") or message
+        return f"Request body is not valid JSON: {detail}"
     if kind == "missing":
         return (
             "Request body is required for this POST request "
             "(a FHIR resource in JSON form)."
         )
-    if kind == "json_invalid":
-        detail = (error.get("ctx") or {}).get("error") or message
-        return f"Request body is not valid JSON: {detail}"
     if kind in ("dict_type", "model_attributes_type"):
         return "Request body must be a JSON object (a FHIR resource)."
+    if len(location) > 1:
+        return f"Request body {'.'.join(location[1:])}: {message}"
     return f"Request body: {message}"
 
 

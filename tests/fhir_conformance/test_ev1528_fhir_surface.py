@@ -496,6 +496,14 @@ class TestBodyDiagnostics:
         assert text.startswith("Request body")
         assert "Parameter" not in text
 
+    def test_unterminated_json_names_the_parser_error(self, fhir_client) -> None:
+        """The parser's reason, not the byte offset at which it gave up."""
+        status, resource_type, text = _outcome(
+            fhir_client.post("/fhir/CodeSystem/$lookup", content=b'{"resourceType": ', headers=JSON)
+        )
+        assert (status, resource_type) == (422, "OperationOutcome")
+        assert text.startswith("Request body is not valid JSON: ")
+
     def test_missing_query_parameter_keeps_its_name(self, fhir_client) -> None:
         status, resource_type, text = _outcome(fhir_client.get("/fhir/CodeSystem/$lookup"))
         assert (status, resource_type) == (422, "OperationOutcome")
