@@ -308,6 +308,36 @@ class TestWalkEdgesGate:
         finally:
             con.close()
 
+    def test_the_raw_hierarchy_probe_runs_once_per_source(self, tmp_path, monkeypatch):
+        """Two probes answered the same question (one over mt4ds.atoms for the
+        staleness gate, one over raw mrconso for the subsumption promise),
+        and neither remembered the answer: at FHIR startup HCPCS was probed
+        twice, each a join over mrrel that finds nothing."""
+        con, engine = _engine(tmp_path, prepared=True)
+        try:
+            seen = []
+            real = prepared_mod._raw_ref
+            monkeypatch.setattr(
+                prepared_mod, "_raw_ref",
+                lambda table, *args, **kwargs: (seen.append(table), real(table, *args, **kwargs))[1],
+            )
+            for _ in range(3):
+                assert engine.has_hierarchy("HCPCS") is False
+                assert engine._walk_edges_cover_source("hcpcs") is False
+            assert seen.count("mrrel") == 1
+        finally:
+            con.close()
+
+    def test_the_subsumption_promise_reads_the_raw_tables_without_prepared_atoms(self, tmp_path):
+        """Without the prepared atom table the promise kept the static answer
+        for a source that has no hierarchy row in this database."""
+        con, engine = _engine(tmp_path, prepared=False, rows=ROWS, rels=RELS)
+        try:
+            assert engine.has_hierarchy("SNOMEDCT_US") is True
+            assert engine.has_hierarchy("HCPCS") is False
+        finally:
+            con.close()
+
     def test_a_release_without_hierarchy_rows_is_not_called_stale(self, tmp_path, caplog):
         """HCPCS declares a hierarchy (PAR rows without a RELA) and UMLS 2026AA
         carries none for it. Its empty walk_edges slice is what a current

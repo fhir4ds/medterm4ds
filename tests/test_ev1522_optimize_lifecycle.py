@@ -252,6 +252,33 @@ class TestPrepareCacheShadow:
             con.close()
 
 
+    def test_a_failure_does_not_drop_a_shadow_another_engine_owns(self, tmp_path):
+        """The failure handler dropped the three shadow tables whether or not
+        this call had created them: a second engine on a prepared connection
+        failed on 'already exists' and took the first engine's shadow away."""
+        con, first = _engine(_mkdb(tmp_path / "db.duckdb"))
+        try:
+            first.prepare_cache(("SNOMEDCT_US",))
+            second = LocalDuckDBEngine(con, config=local_duckdb_config("low"))
+            with pytest.raises(duckdb.Error):
+                second.prepare_cache(("ICD10CM",))
+            assert _temp_tables(con) == ["mrconso", "mrrel"]
+        finally:
+            con.close()
+
+    def test_the_engine_takes_the_default_inventory_from_core(self):
+        """The engine imported the service layer for one constant; engines
+        sit below services."""
+        import inspect
+
+        import medterm4ds.core.normalize as core_normalize
+        import medterm4ds.engines.duckdb._mixins._EngineState as engine_state
+        import medterm4ds.services.inventory as inventory
+
+        assert core_normalize.DEFAULT_INVENTORY_SOURCES is inventory.DEFAULT_INVENTORY_SOURCES
+        assert "medterm4ds.services" not in inspect.getsource(engine_state)
+
+
 class TestServerSourceSettings:
     @pytest.mark.parametrize(
         "settings_path",

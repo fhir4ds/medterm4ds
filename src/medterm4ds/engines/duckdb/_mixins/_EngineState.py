@@ -72,6 +72,9 @@ class _EngineState:
         self._active_source_code_cache: dict[str, set[str]] = {}
         # Per-source walk_edges coverage memo (QC-402). Keyed by source name.
         self._walk_edges_source_cache: dict[str, bool] = {}
+        # Per-source answer of the raw hierarchy probe (see
+        # _raw_hierarchy_rows_exist). Keyed by the normalized source name.
+        self._raw_hierarchy_cache: dict[str, bool] = {}
         self.con.execute(f"SET preserve_insertion_order={str(preserve_insertion_order).lower()}")
         # QC-465 (MEDIUM): these were falsy checks (``if threads:``), so
         # explicit-but-falsy overrides were silently DROPPED instead of
@@ -135,6 +138,18 @@ class _EngineState:
         relevant_sources = tuple(_dedupe([*requested, "MEDLINEPLUS", "CHV"]))
         placeholders = ",".join(["?"] * len(relevant_sources))
 
+        # Only what this call creates is dropped when it fails: a shadow that
+        # another engine built on the same connection is not ours to remove.
+        shadow_tables = ("mrconso", "mt4ds_cache_aui", "mrrel")
+
+        def temp_tables() -> set[str]:
+            rows = self.con.execute(
+                "SELECT table_name FROM duckdb_tables() "
+                "WHERE database_name = 'temp' AND schema_name = 'main'"
+            ).fetchall()
+            return {str(row[0]) for row in rows}
+
+        tables_before = temp_tables()
         try:
             self.con.execute(
                 f"""
@@ -166,8 +181,9 @@ class _EngineState:
             # query read the EMPTY temp mrrel, and the retry would fail on
             # 'mrconso already exists' instead of the real cause. The names
             # are catalog-qualified so only the TEMP tables can be dropped.
-            for table in ("mrconso", "mt4ds_cache_aui", "mrrel"):
-                self.con.execute(f"DROP TABLE IF EXISTS temp.main.{table}")
+            for table in shadow_tables:
+                if table not in tables_before:
+                    self.con.execute(f"DROP TABLE IF EXISTS temp.main.{table}")
             self._invalidate_table_exists_cache()
             raise
 
@@ -310,6 +326,7 @@ class _EngineState:
         the leading ``source`` column); memoized because the dispatch runs per
         (source, chunk).
         """
+        source = normalize_source(source)
         cached = self._walk_edges_source_cache.get(source)
         if cached is not None:
             return cached
@@ -345,59 +362,27 @@ class _EngineState:
         return covered
 
     def _raw_hierarchy_rows_exist(self, source: str) -> bool:
-        """Does the raw relationship table hold hierarchy rows inside ``source``?
+        """Does the raw relationship table hold a parent/child row in ``source``?
 
         The walk_edges builders read the parent/child rows of mrrel (REL in
         PAR/CHD/RB/RN) with both ends in the source. A source can declare a
-        hierarchy and still have no such rows in a release (HCPCS in UMLS
+        hierarchy and still have no such row in a release (HCPCS in UMLS
         2026AA), so an empty ``mt4ds.walk_edges`` slice is stale only when
-        this answers yes. Runs once per source, and only for a source whose
-        slice is empty. When the raw table cannot be read the answer is yes:
-        the caller then keeps its warning instead of dropping it.
+        this answers yes, and ``$subsumes`` is promised only when it does.
+        The raw tables are read by their qualified names, so neither the
+        ``prepare_cache`` shadow nor a missing prepared schema changes the
+        answer. The probe is a join over mrrel, so it runs once per source.
+
+        When the raw table cannot be read the answer is yes: the caller then
+        keeps its warning, or its promise, instead of dropping it.
         """
-        from medterm4ds.engines.duckdb.prepared import _raw_ref
-
-        if not self._table_exists("atoms"):
-            return True
-        try:
-            probe = self.con.execute(
-                f"SELECT 1 FROM {_raw_ref('mrrel', con=self.con)} r "
-                "JOIN mt4ds.atoms child ON child.aui = r.AUI1 "
-                "JOIN mt4ds.atoms parent ON parent.aui = r.AUI2 "
-                "WHERE r.REL IN ('PAR', 'CHD', 'RB', 'RN') "
-                "AND child.source = ? AND parent.source = ? "
-                "AND child.code != parent.code LIMIT 1",
-                [source, source],
-            ).fetchone()
-        except duckdb.Error:
-            logger.warning(
-                "mt4ds.walk_edges has 0 rows for source %r and the raw mrrel "
-                "table could not be checked for its hierarchy rows; treating "
-                "the prepared tables as stale.",
-                source,
-                exc_info=True,
-            )
-            return True
-        return probe is not None
-
-    def has_hierarchy(self, source: str) -> bool:
-        """Does this database hold at least one subsumption edge of ``source``?
-
-        The FHIR facade promises ``$subsumes`` for a code system only when
-        this answers yes. True when ``mt4ds.walk_edges`` has a row for the
-        source; otherwise when the raw relationship table has a parent/child
-        row between two different codes of the source. A source can declare a
-        hierarchy and carry no such row in a release (HCPCS in UMLS 2026AA),
-        and then every ``$subsumes`` answers not-subsumed. A raw table that
-        cannot be read answers yes: a probe that failed must not withdraw a
-        capability.
-        """
-        from medterm4ds.engines.duckdb.prepared import _raw_ref
-
         source = normalize_source(source)
+        cached = self._raw_hierarchy_cache.get(source)
+        if cached is not None:
+            return cached
+        from medterm4ds.engines.duckdb.prepared import _raw_ref
+
         try:
-            if self._table_exists("walk_edges") and self._walk_edges_cover_source(source):
-                return True
             mrrel = _raw_ref("mrrel", con=self.con)
             mrconso = _raw_ref("mrconso", con=self.con)
             probe = self.con.execute(
@@ -409,15 +394,32 @@ class _EngineState:
                 "AND child.CODE != parent.CODE LIMIT 1",
                 [source, source],
             ).fetchone()
-        except duckdb.Error as exc:
+            answer = probe is not None
+        except duckdb.Error:
             logger.warning(
-                "Could not check whether source %r has hierarchy rows (%s); "
-                "treating it as subsumption-capable.",
+                "The raw mrrel table could not be checked for hierarchy rows "
+                "of source %r; treating it as holding them.",
                 source,
-                exc,
+                exc_info=True,
             )
+            answer = True
+        self._raw_hierarchy_cache[source] = answer
+        return answer
+
+    def has_hierarchy(self, source: str) -> bool:
+        """Does this database hold at least one subsumption edge of ``source``?
+
+        The FHIR facade promises ``$subsumes`` for a code system only when
+        this answers yes. True when ``mt4ds.walk_edges`` has a row for the
+        source; otherwise when the raw relationship table has a parent/child
+        row between two different codes of the source. A source can declare a
+        hierarchy and carry no such row in a release (HCPCS in UMLS 2026AA),
+        and then every ``$subsumes`` answers not-subsumed.
+        """
+        source = normalize_source(source)
+        if self._table_exists("walk_edges") and self._walk_edges_cover_source(source):
             return True
-        return probe is not None
+        return self._raw_hierarchy_rows_exist(source)
 
     def _invalidate_table_exists_cache(self) -> None:
         """Clear the _table_exists cache. Call after any DDL that may have
