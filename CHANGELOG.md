@@ -361,6 +361,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was found without holding its lock, so first-time searches that arrived
   together could each construct a SapBERT engine. The check and the
   construction now run under the same lock the index loads use. [d206e53]
+- **`MEDTERM4DS_OFFLINE` is read as a boolean.** `0`, `false` and `no` all
+  turned offline mode on, so an operator who asked for the network was told
+  the cache was missing. The variable now takes `1/true/yes/on`; any other
+  value means online. [2916138]
+- **A `result_types` filter reaches the search before the list is cut.** In
+  the lexical, semantic and hybrid modes `extract` fetched its five best
+  rows over every category and filtered afterwards, so a filter whose rows
+  ranked sixth or later returned nothing. The filter is now applied by the
+  search itself, as it is on the search surface. A name the chosen mode
+  cannot serve is refused before the model runs. [f3b877e, 21448b5]
+- **`optimize` no longer reports valid codes as unknown on a prepared
+  server.** The input checks read the shadow tables `prepare_cache` builds
+  for its own sources, so for any other source the database seemed to hold
+  no codes for it and every valid code was reported as not in the source.
+  The checks read the raw tables. [ab1adbe]
+- **A kept derived table is not stamped with a version it was not built
+  for.** `data prepare-derived --no-replace` rebuilt nothing but recorded
+  the package's schema version, so tables built by an older version read as
+  current. The version row now keeps the version that built the kept tables
+  and the report names them; a replace run stamps the new version. A run
+  that rebuilds nothing also no longer marks a complete schema as being
+  rebuilt when it is interrupted. [e25c6ab]
+- **A cache swap parks the previous copy until the new one has landed.**
+  The split layout's families and model units, and the legacy family
+  refresh, deleted the live copy before moving the staged copy into place;
+  a failure or a kill in between left no copy. The previous copy is parked
+  under a recoverable name, restored when the move fails, and removed only
+  afterwards; the next download puts back a unit a killed swap left parked.
+  A parked unit is also put back behind an incomplete remnant, recovery
+  tolerates a second process recovering the same unit, and a staging name
+  with a number no process could own no longer stops every sweep. [6bd7cf6,
+  eab3ab1]
+- **A prepared connection keeps a shadow another engine built.** A failed
+  `prepare_cache` dropped the three shadow tables whether or not it had
+  created them, so a second engine on a prepared connection took the first
+  engine's shadow away. Only the tables the call created are dropped. The
+  default source inventory now lives in `core` (the engine no longer
+  imports the service layer for it). [c704184, dafc39e]
+- **FHIR: a code that is not a string is not a code.** A `Coding.code` or
+  compose concept code of another type was converted with `str()`: a code
+  of `{"a": 1}` became a contains entry, a coding whose code was a list was
+  looked up as a code nobody sent, and a numeric excluded code became an
+  exclusion key. Compose concept codes and displays of another type are
+  refused with 400; the coding readers answer only for two strings.
+  [9076b42]
+- **FHIR: unreadable JSON is reported with the parser's reason.** A body
+  that was cut short was reported as `Request body 16: JSON decode error`;
+  it is now `Request body is not valid JSON: ...`. [58421e6]
+- **FHIR: an https address without a port variable is advertised as
+  written.** `MEDTERM4DS_API_HOST=https://fhir.example.org` was advertised
+  as `https://fhir.example.org:8001/fhir`, a port no client reaches with
+  TLS. A set `MEDTERM4DS_FHIR_API_PORT` is still appended. [ec31110]
+- **FHIR: a patient-friendly artifact that is not UTF-8 degrades with a
+  warning** instead of stopping the server with a traceback. [c6be230]
+- **REST facade: bodies are bounded and refused before they are parsed.**
+  The facade checked `Content-Length` alone, so a streamed body was parsed
+  whole and a form body was answered 422 as if it were a malformed object.
+  It now answers 413 over 10,000,000 bytes (declared or measured) and 415
+  for a non-JSON media type, like the FHIR server. An unusable
+  `MEDTERM4DS_API_PORT` is one named error. [562dcd1, e1ecec0]
+- **A source-presence question is answered by a presence probe.** The
+  default code sample and `cross_reference` counted a source's codes to
+  learn whether the database carried it (a full scan for SNOMED CT); the
+  local engine now answers from one memoized probe. The hierarchy checks
+  share one memoized probe as well. [839a722, c704184]
+- **`Terminology.search` accepts any iterable of names as `sources`**; an
+  empty one is still refused. [0d9de9d]
 
 ### Notes
 
