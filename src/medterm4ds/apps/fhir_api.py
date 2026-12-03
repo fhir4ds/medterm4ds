@@ -4336,7 +4336,10 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # urn:oid:2.16.840.1.113883.6.96 — but the raw comparison here
         # rejected them, a QC-006-class cross-surface divergence).
         from medterm4ds.engines.fhir import canonical_system_uri
-        from medterm4ds.services.athena import ATHENA_VOCAB_TO_FHIR
+        from medterm4ds.services.athena import (
+            athena_vocabularies,
+            translate_athena_concept,
+        )
 
         source_uri = canonical_system_uri(source_uri) or source_uri
         if target_uri != "urn:athena:concept-id":
@@ -4351,11 +4354,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 "reverse is not supported on the athena map: the "
                 "bridge is code→concept_id only.",
             )
-        vocabs = [
-            v
-            for v, uri in ATHENA_VOCAB_TO_FHIR.items()
-            if uri == source_uri and v != "RxNorm Extension"
-        ]
+        vocabs = athena_vocabularies(source_uri)
         if not vocabs:
             return _fhir_error(
                 400,
@@ -4384,14 +4383,10 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 "ConceptMap.",
             )
         try:
-            placeholders = ",".join("?" * len(vocabs))
-            row = con.execute(
-                "SELECT concept_id, concept_name, standard_concept, "
-                "invalid_reason, vocabulary_id FROM athena_concept "
-                "WHERE concept_code = ? "
-                f"AND vocabulary_id IN ({placeholders}) LIMIT 1",
-                [code, *vocabs],
-            ).fetchone()
+            # One shared selection with the served code -> concept_id map
+            # (translate_athena_concept): the standard concept first, then
+            # the lowest concept_id.
+            row = translate_athena_concept(con, source_uri, code)
         except duckdb.CatalogException:
             # Missing relation (athena tables absent in this database) —
             # the honest remedy 400. Any OTHER query failure (schema drift,

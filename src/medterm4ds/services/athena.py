@@ -15,18 +15,26 @@ Implements the Athena vocabulary support design note
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from medterm4ds.core.sql import sql_literal
+
 # vocabulary_id -> FHIR system URI correspondence. Seeded from the
 # omoponfhir OmopCodeableConceptMapping enum (the real-consumer seam
 # precedent) with medterm4ds canonical-systems spellings as
-# tiebreaker; see the design note §3. Vocabs WITHOUT a FHIR system
-# (SPL, OSM, OMOP Genomic, Type Concept, ...) are excluded unless
-# include_internal.
+# tiebreaker; see the design note §3. The URIs are the canonical ones of
+# FHIR R4 (terminology-systems.html): $translate canonicalizes the
+# client's system before it looks a vocabulary up, so an alias here
+# (the HCPCS OID stood here until 2026-12) could never be matched. ICD-9
+# has one FHIR system for its diagnosis and procedure vocabularies; a
+# code that both carry resolves to one concept_id (see
+# translate_athena_concept). Vocabs WITHOUT a FHIR system (SPL, OSM,
+# OMOP Genomic, Type Concept, ...) are excluded unless include_internal.
 ATHENA_VOCAB_TO_FHIR: dict[str, str] = {
     "SNOMED": "http://snomed.info/sct",
     "RxNorm": "http://www.nlm.nih.gov/research/umls/rxnorm",
@@ -35,9 +43,13 @@ ATHENA_VOCAB_TO_FHIR: dict[str, str] = {
     "ICD10CM": "http://hl7.org/fhir/sid/icd-10-cm",
     "ICD10PCS": "http://hl7.org/fhir/sid/icd-10-pcs",
     "CPT4": "http://www.ama-assn.org/go/cpt",
-    "HCPCS": "urn:oid:2.16.840.1.113883.6.14",
+    "HCPCS": "http://www.cms.gov/Medicare/Coding/HCPCSReleaseCodeSets",
     "ATC": "http://www.whocc.no/atc",
     "NDC": "http://hl7.org/fhir/sid/ndc",
+    "CVX": "http://hl7.org/fhir/sid/cvx",
+    "ICD9CM": "http://hl7.org/fhir/sid/icd-9-cm",
+    "ICD9Proc": "http://hl7.org/fhir/sid/icd-9-cm",
+    "ICD10": "http://hl7.org/fhir/sid/icd-10",
 }
 # RxNorm Extension is a distinct OMOP vocabulary carrying its own
 # concept_ids; it maps to the SAME FHIR system as RxNorm but with
@@ -54,10 +66,22 @@ NATIVE_IDENTITY_VOCABS = frozenset({
     "ICD10CM", "ICD10PCS", "ATC", "HCPCS", "NDC", "ICD10", "ICD9CM",
 })
 
+# The default vocabulary list of the ingest command and of the FHIR
+# ConceptMap builders.
 DEFAULT_VOCABULARIES = (
     "SNOMED", "RxNorm", "RxNorm Extension", "LOINC",
-    "ICD10CM", "ICD10PCS", "CPT4", "HCPCS", "ATC",
+    "ICD10CM", "ICD10PCS", "CPT4", "HCPCS", "ATC", "NDC",
 )
+
+# The vocabularies of the code -> concept_id map: every vocabulary that
+# has a FHIR system URI, except RxNorm Extension. Its codes are non-standard
+# source codes that map to the RxNorm system; the athena $translate leaves
+# it out, and the map follows $translate so the two cannot disagree.
+CONCEPT_MAP_VOCABULARIES: tuple[tuple[str, str], ...] = tuple(
+    (vocab, uri) for vocab, uri in ATHENA_VOCAB_TO_FHIR.items()
+    if vocab != "RxNorm Extension"
+)
+CONCEPT_MAP_COLUMNS = ("source_system_uri", "source_code", "concept_id")
 
 ATHENA_TABLES = ("concept", "concept_ancestor",
                  "concept_relationship", "vocabulary")
@@ -76,6 +100,10 @@ LICENSE_FAMILIES: dict[str, str] = {
     "HCPCS": "CMS HCPCS — free use (US government work)",
     "ATC": "WHO ATC — free for research/attribution use",
     "NDC": "FDA NDC — public domain",
+    "CVX": "CDC CVX — US government work",
+    "ICD9CM": "ICD-9-CM — US government work (public domain)",
+    "ICD9Proc": "ICD-9 Procedure (Volume 3) — US government work (public domain)",
+    "ICD10": "WHO ICD-10 — WHO copyright; check the WHO licence before redistribution",
 }
 
 
@@ -311,6 +339,173 @@ def _locate_csvs(athena_dir: Path) -> dict[str, Path]:
 
 CONCEPT_MAP_URL = "urn:medterm4ds:athena-conceptmap"
 CONCEPT_ID_SYSTEM = "urn:athena:concept-id"
+
+
+def athena_vocabularies(source_uri: str) -> list[str]:
+    """The athena vocabularies a (canonical) FHIR system URI translates from."""
+    return [
+        vocab for vocab, uri in ATHENA_VOCAB_TO_FHIR.items()
+        if uri == source_uri and vocab != "RxNorm Extension"
+    ]
+
+
+# A vocabulary can carry one code twice (the release has 468 such pairs, all
+# in vocabularies without a FHIR system). Both surfaces take the standard
+# concept first and then the lowest concept_id, so each (system, code) has
+# exactly one answer.
+_CONCEPT_ORDER_SQL = (
+    "ORDER BY coalesce(c.standard_concept = 'S', FALSE) DESC, c.concept_id"
+)
+
+
+def translate_athena_concept(con, source_uri: str, code: str) -> tuple | None:
+    """The one athena concept that ``code`` in ``source_uri`` translates to.
+
+    ``con`` is a connection with the ``athena_concept`` view or table (the
+    ingested tables or the Parquet snapshot). Returns the row
+    ``(concept_id, concept_name, standard_concept, invalid_reason,
+    vocabulary_id)`` or None when the code is unknown there. Raises
+    ValueError for a system URI with no athena vocabulary.
+    """
+    vocabs = athena_vocabularies(source_uri)
+    if not vocabs:
+        raise ValueError(
+            f"Source system {source_uri!r} has no Athena vocabulary correspondence."
+        )
+    return con.execute(
+        "SELECT c.concept_id, c.concept_name, c.standard_concept, "
+        "c.invalid_reason, c.vocabulary_id "
+        "FROM athena_concept c "
+        "JOIN (VALUES " + ", ".join("(?, ?)" for _ in vocabs) + ") "
+        "AS v(vocabulary_id, uri) USING (vocabulary_id) "
+        "WHERE c.concept_code = ? "
+        f"{_CONCEPT_ORDER_SQL} LIMIT 1",
+        [item for pair in ((v, source_uri) for v in vocabs) for item in pair] + [code],
+    ).fetchone()
+
+
+def concept_map_selection_sql() -> str:
+    """SELECT of the code -> concept_id map: one row per (system, code).
+
+    ``source_system_uri VARCHAR, source_code VARCHAR, concept_id INTEGER``,
+    ordered by system then code. The parameter list is the flat
+    ``(vocabulary, uri)`` sequence of CONCEPT_MAP_VOCABULARIES.
+    """
+    values = ", ".join("(?, ?)" for _ in CONCEPT_MAP_VOCABULARIES)
+    return (
+        "WITH m AS ("
+        "SELECT v.uri AS source_system_uri, c.concept_code AS source_code, "
+        "c.concept_id, row_number() OVER ("
+        "PARTITION BY v.uri, c.concept_code "
+        f"{_CONCEPT_ORDER_SQL}) AS rn "
+        "FROM athena_concept c "
+        f"JOIN (VALUES {values}) AS v(vocabulary_id, uri) USING (vocabulary_id)"
+        ") "
+        "SELECT CAST(source_system_uri AS VARCHAR) AS source_system_uri, "
+        "CAST(source_code AS VARCHAR) AS source_code, "
+        "CAST(concept_id AS INTEGER) AS concept_id "
+        "FROM m WHERE rn = 1 ORDER BY 1, 2"
+    )
+
+
+def _concept_map_parameters() -> list[object]:
+    return [item for pair in CONCEPT_MAP_VOCABULARIES for item in pair]
+
+
+def build_concept_map_parquet(con, path: str | Path) -> None:
+    """Write the code -> concept_id map to ``path`` as a zstd Parquet file.
+
+    The rows are exactly the answers ``translate_athena_concept`` gives
+    (one per system and code), so the file and the athena ``$translate``
+    cannot disagree.
+    """
+    # The file name cannot be a bound parameter: DuckDB accepts `TO ?`
+    # and writes nothing (checked 2026-12-02), so it goes in as a literal.
+    target = sql_literal(str(path))
+    con.execute(
+        f"COPY ({concept_map_selection_sql()}) TO {target} "
+        "(FORMAT PARQUET, COMPRESSION zstd)",
+        _concept_map_parameters(),
+    )
+    if not Path(path).is_file():
+        raise RuntimeError(f"the concept map was not written to {path}")
+
+
+def concept_map_row_count(con, path: str | Path) -> int:
+    """Number of rows in a built map file, read back from the file."""
+    return int(con.execute(
+        "SELECT count(*) FROM read_parquet(?)", [str(path)]
+    ).fetchone()[0])
+
+
+def manifest_fingerprint(manifest: dict[str, Any]) -> str:
+    """A short identity of a snapshot manifest (its sorted JSON, hashed)."""
+    return hashlib.md5(
+        json.dumps(manifest, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def concept_map_system_counts(con: Any, path: str | Path) -> dict[str, int]:
+    """Rows of a built map per FHIR system URI, read from the file itself.
+
+    A vocabulary can have a FHIR system URI and still hold no rows: CPT4
+    is left out of the athena snapshot for licence reasons. The descriptor
+    must not promise codes that the file cannot answer. Counts are per
+    system URI because two vocabularies can share one (ICD-9-CM and
+    ICD-9 Procedure), so they always add up to the row count."""
+    counts = dict.fromkeys((uri for _, uri in CONCEPT_MAP_VOCABULARIES), 0)
+    for uri, rows in con.execute(
+        "SELECT source_system_uri, count(*) FROM read_parquet(?) GROUP BY 1", [str(path)]
+    ).fetchall():
+        counts[uri] += int(rows)
+    return counts
+
+
+# Why a vocabulary with a FHIR system URI has no rows in a built map.
+ABSENT_VOCABULARY_REASONS = {
+    "CPT4": "Excluded from the athena snapshot: AMA CPT needs a licence even through athena.",
+}
+_ABSENT_DEFAULT = "No codes of this vocabulary are in the athena snapshot."
+
+
+def concept_map_metadata(
+    path: str | Path, rows: int, snapshot: dict[str, Any],
+    system_counts: dict[str, int],
+) -> dict[str, Any]:
+    """The sidecar of a built map: what it holds and which snapshot it was
+    built from. ``vocabularies`` lists only the vocabularies the file holds
+    rows for; ``system_row_counts`` gives the rows per system URI and
+    ``absent_vocabularies`` names the vocabularies without rows. A server must not answer with a map whose sidecar does not
+    match the snapshot it has loaded."""
+    """The sidecar of a built map: what it holds and which snapshot it was
+    built from. A server must not answer with a map whose sidecar does not
+    match the snapshot it has loaded."""
+    digest = hashlib.md5()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    held = dict(system_counts)
+    return {
+        "format": "medterm4ds-athena-concept-map-v2",
+        "concept_map_url": CONCEPT_MAP_URL,
+        "release": str(snapshot.get("release")),
+        "snapshot": {
+            "release": str(snapshot.get("release")),
+            "fingerprint": manifest_fingerprint(snapshot),
+        },
+        "row_count": rows,
+        "columns": list(CONCEPT_MAP_COLUMNS),
+        "md5": digest.hexdigest(),
+        "size_bytes": Path(path).stat().st_size,
+        "vocabularies": {
+            vocab: uri for vocab, uri in CONCEPT_MAP_VOCABULARIES if held.get(uri, 0) > 0
+        },
+        "system_row_counts": dict(held),
+        "absent_vocabularies": {
+            vocab: ABSENT_VOCABULARY_REASONS.get(vocab, _ABSENT_DEFAULT)
+            for vocab, uri in CONCEPT_MAP_VOCABULARIES if held.get(uri, 0) == 0
+        },
+    }
 
 
 def build_concept_map(

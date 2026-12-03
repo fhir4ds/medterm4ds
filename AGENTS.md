@@ -2,7 +2,7 @@
 
 Clinical terminology layer for the fhir4ds stack: lexical + semantic + canonical
 serving over UMLS-derived vocabularies, shipped on PyPI as `medterm4ds`
-(v0.0.15). Consumed by fhir4ds (pinned dep) and the canonical curation team.
+(v0.0.16). Consumed by fhir4ds (pinned dep) and the canonical curation team.
 
 ## Layout
 - `src/medterm4ds/` — the library (lexical/semantic/canonical serving, embedding
@@ -15,7 +15,7 @@ serving over UMLS-derived vocabularies, shipped on PyPI as `medterm4ds`
   duplicate GLiNER/HF-download storms — fleet rule, medterm4ds iter-107/110)
 
 ## Commands
-- Install: `.venv/bin/uv sync --frozen --extra dev` (or `pip install medterm4ds==0.0.15` for released)
+- Install: `.venv/bin/uv sync --frozen --extra dev` (or `pip install medterm4ds==0.0.16` for released)
 - Test: `.venv/bin/python -m pytest -x` (serial; see the one-gate rule). The gate
   runs in the repo's lock-built `.venv` (uv-managed CPython 3.13 from `uv.lock`;
   resync: `.venv/bin/uv sync --frozen --extra dev`). Never run it on
@@ -60,3 +60,15 @@ Two environments, one owner each (agreed with the fhir4ds lane, 2026-11-28):
   session as the control. Recorded numbers do not reproduce across days
   (hybrid search 72 ms recorded for v0.0.14, 146-152 ms on the v0.0.14 tag a
   week later); only same-session numbers are comparable.
+- The live demo Space (`fhir4ds/terminology-demo-server`) is deployed from
+  its own repo on huggingface.co, not from `deploy/hf-spaces/terminology-demo/`:
+  a change here is live only after it is pushed there (clone the Space repo,
+  copy the changed files, push with the org `HF_TOKEN` from `.env`; the
+  `SPACE_*_KEY` values are not git credentials). On 2026-11-16 the athena
+  startup hook was added here and never pushed, so the Space served no
+  athena until 2026-12-01. Athena is fetched at container start from the
+  private model repo `fhir4ds/athena`; the publish script refuses a repo that
+  is not private.
+- DuckDB accepts `COPY ... TO ?` with a bound path, writes nothing and
+  raises nothing. Build the target path with `core.sql.sql_literal` and
+  check that the file exists afterwards.

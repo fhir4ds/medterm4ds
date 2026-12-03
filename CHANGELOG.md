@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.16] - 2026-12-02
+
+### Added
+
+- **The athena concept map (FHIR system + code to OMOP `concept_id`) as one
+  Parquet file.** The file is a bulk export of the map behind `$translate` on
+  `urn:medterm4ds:athena-conceptmap`; it is served outside `/fhir` and is
+  not a resource read (FHIR R4 cannot page a resource this large).
+  `medterm4ds.services.athena.build_concept_map_parquet(con, path)` writes
+  one row per FHIR system and code (`source_system_uri`, `source_code`,
+  `concept_id`; sorted, zstd), and `concept_map_metadata` describes the
+  file and the snapshot it was built from. Its rows are exactly the
+  answers of the athena `$translate`, so the file and the operation cannot
+  disagree. The terminology demo Space builds the file at start and serves
+  it: `GET /athena/concept-map` returns the descriptor,
+  `GET /athena/concept-map/<release>.parquet` the file (byte ranges and
+  `If-None-Match` are honoured; a URL that names another snapshot release
+  is refused with 404).
+  The descriptor lists only the vocabularies the file holds rows for,
+  with the row count per system; a vocabulary without rows (CPT4, which the
+  snapshot leaves out for licence reasons) is named as absent instead.
+- **`translate_athena_concept(con, system_uri, code)`**: the answer of the
+  athena `$translate` for one code, for callers that do not go through
+  HTTP.
+
+### Changed
+
+- **The athena `$translate` resolves more systems.** CVX
+  (`http://hl7.org/fhir/sid/cvx`), ICD-9-CM and ICD-9 Procedure
+  (`http://hl7.org/fhir/sid/icd-9-cm`) and ICD-10
+  (`http://hl7.org/fhir/sid/icd-10`) answered 400 "no Athena vocabulary
+  correspondence"; they resolve now. NDC joins the default vocabulary list
+  of `data ingest-athena` and of the ConceptMap exports.
+- **A code carried by two concepts has one answer.** The athena
+  `$translate` takes the standard concept first and then the lowest
+  concept id; it took an arbitrary one of the rows.
+
+### Fixed
+
+- **The athena `$translate` refused HCPCS.** The vocabulary table held the
+  HCPCS OID while the operation looks a system up by its canonical URI.
+  The table now carries `http://www.cms.gov/Medicare/Coding/HCPCSReleaseCodeSets`;
+  the OID is still accepted as an input.
+
 ## [0.0.15] - 2026-11-30
 
 ### Added

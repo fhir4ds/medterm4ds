@@ -1,0 +1,375 @@
+"""The terminology demo Space serves the OMOP code -> concept_id map as one
+Parquet file (`deploy/hf-spaces/terminology-demo/athena_concept_map.py` and the
+routes of its `demo_app.py`, both loaded by path).
+
+The file is built from the athena snapshot the Space has loaded and kept on
+the volume with a sidecar that names that snapshot. A cache that does not
+describe the loaded snapshot is rebuilt, never served.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import duckdb
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEPLOY = REPO_ROOT / "deploy" / "hf-spaces" / "terminology-demo"
+
+# The sdist ships tests/ but not deploy/, so in that tree there is no script
+# to load. Skip at module level, as tests/test_space_startup_data.py does.
+if not (DEPLOY / "athena_concept_map.py").is_file():
+    pytest.skip("deploy/hf-spaces/terminology-demo/athena_concept_map.py not present (sdist)",
+                allow_module_level=True)
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name, DEPLOY / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+acm = _load("athena_concept_map")
+
+CVX = "http://hl7.org/fhir/sid/cvx"
+ALLOWED = "https://allowed.example"
+
+
+class _Snapshot:
+    """What the map builder needs from the loaded athena snapshot."""
+
+    def __init__(self, release: str, manifest: dict, rows: list[tuple]) -> None:
+        self.release = release
+        self.manifest = manifest
+        self._con = duckdb.connect()
+        self.con = self._con
+        self.con.execute(
+            "CREATE TABLE athena_concept (concept_id BIGINT, concept_name VARCHAR, "
+            "standard_concept VARCHAR, invalid_reason VARCHAR, vocabulary_id VARCHAR, "
+            "concept_code VARCHAR)"
+        )
+        self.con.executemany("INSERT INTO athena_concept VALUES (?, ?, ?, ?, ?, ?)", rows)
+
+    def close(self) -> None:
+        self._con.close()
+
+
+def _snapshot(release="2026.11.16.1", built="2026-12-01T00:00:00Z", rows=None) -> _Snapshot:
+    return _Snapshot(
+        release,
+        {"release": release, "built_at": built, "row_counts": {"concept": len(rows or [])}},
+        rows
+        or [
+            (141, "Influenza, seasonal, injectable", "S", None, "CVX", "141"),
+            (201826, "Type 2 diabetes mellitus", "S", None, "SNOMED", "44054006"),
+        ],
+    )
+
+
+class _Counting:
+    """The snapshot's connection, recording the statements it is asked to run."""
+
+    def __init__(self, con) -> None:
+        self._con = con
+        self.queries: list[str] = []
+
+    def execute(self, sql, *args, **kwargs):
+        self.queries.append(sql)
+        return self._con.execute(sql, *args, **kwargs)
+
+
+def _count_queries(snapshot: _Snapshot) -> _Snapshot:
+    snapshot.con = _Counting(snapshot._con)
+    return snapshot
+
+
+class TestBuildAndCache:
+    def test_builds_the_file_and_its_sidecar(self, tmp_path):
+        snapshot = _snapshot()
+        try:
+            meta = acm.build_and_cache(snapshot, tmp_path)
+        finally:
+            snapshot.close()
+        target = tmp_path / "athena-concept-map" / "2026.11.16.1"
+        parquet, sidecar = target / "concept_map.parquet", target / "concept_map.json"
+        assert parquet.is_file() and sidecar.is_file()
+        assert json.loads(sidecar.read_text()) == meta
+        assert meta["release"] == "2026.11.16.1"
+        assert meta["snapshot"] == {"release": "2026.11.16.1", "fingerprint": meta["snapshot"]["fingerprint"]}
+        assert meta["row_count"] == 2
+        assert meta["size_bytes"] == parquet.stat().st_size
+        con = duckdb.connect()
+        assert con.execute("SELECT * FROM read_parquet(?)", [str(parquet)]).fetchall() == [
+            (CVX, "141", 141), ("http://snomed.info/sct", "44054006", 201826),
+        ]
+        con.close()
+        assert sorted(p.name for p in target.iterdir()) == ["concept_map.json", "concept_map.parquet"]
+
+    def test_a_matching_cache_is_not_rebuilt(self, tmp_path):
+        snapshot = _count_queries(_snapshot())
+        try:
+            first = acm.build_and_cache(snapshot, tmp_path)
+            snapshot.con.queries.clear()
+            again = acm.build_and_cache(snapshot, tmp_path)
+        finally:
+            snapshot.close()
+        assert again == first
+        assert not any("COPY" in sql for sql in snapshot.con.queries)
+
+    def test_another_snapshot_of_the_same_release_rebuilds(self, tmp_path):
+        first = _snapshot()
+        second = _snapshot(built="2026-12-02T00:00:00Z")
+        try:
+            before = acm.build_and_cache(first, tmp_path)
+            after = acm.build_and_cache(second, tmp_path)
+        finally:
+            first.close()
+            second.close()
+        assert before["snapshot"]["fingerprint"] != after["snapshot"]["fingerprint"]
+        assert (tmp_path / "athena-concept-map" / "2026.11.16.1" / "concept_map.json").read_text() != json.dumps(before)
+
+    def test_a_damaged_file_is_rebuilt(self, tmp_path):
+        snapshot = _snapshot()
+        try:
+            meta = acm.build_and_cache(snapshot, tmp_path)
+            parquet = acm.cached_file(tmp_path, meta, acm.PARQUET_NAME)
+            with parquet.open("r+b") as fh:
+                fh.truncate(parquet.stat().st_size // 2)
+            again = acm.build_and_cache(snapshot, tmp_path)
+        finally:
+            snapshot.close()
+        assert again["md5"] == meta["md5"]
+        assert parquet.stat().st_size == meta["size_bytes"]
+
+    def test_a_file_without_its_sidecar_is_rebuilt(self, tmp_path):
+        snapshot = _count_queries(_snapshot())
+        try:
+            meta = acm.build_and_cache(snapshot, tmp_path)
+            acm.cached_file(tmp_path, meta, acm.SIDECAR_NAME).unlink()
+            snapshot.con.queries.clear()
+            acm.build_and_cache(snapshot, tmp_path)
+        finally:
+            snapshot.close()
+        assert any("COPY" in sql for sql in snapshot.con.queries)
+
+    def test_the_map_of_another_release_is_dropped(self, tmp_path):
+        old, new = _snapshot(release="2026.10.01.1"), _snapshot(release="2026.11.16.1")
+        try:
+            acm.build_and_cache(old, tmp_path)
+            acm.build_and_cache(new, tmp_path)
+        finally:
+            old.close()
+            new.close()
+        assert [p.name for p in (tmp_path / "athena-concept-map").iterdir()] == ["2026.11.16.1"]
+
+    def test_a_failed_build_leaves_no_file_behind(self, tmp_path):
+        snapshot = _snapshot()
+        snapshot.con.execute("DROP TABLE athena_concept")
+        try:
+            with pytest.raises(duckdb.CatalogException):
+                acm.build_and_cache(snapshot, tmp_path)
+        finally:
+            snapshot.close()
+        target = tmp_path / "athena-concept-map" / "2026.11.16.1"
+        assert not (target / "concept_map.parquet").exists()
+        assert not (target / "concept_map.json").exists()
+
+
+class TestEnsure:
+    def test_without_a_snapshot_there_is_no_map(self, tmp_path, monkeypatch):
+        from medterm4ds.services import athena_snapshot
+
+        def absent():
+            raise athena_snapshot.AthenaSnapshotAbsentError("not provisioned")
+
+        monkeypatch.setattr(athena_snapshot, "get_athena_snapshot", absent)
+        assert acm.ensure_athena_concept_map(tmp_path) is None
+        assert not (tmp_path / "athena-concept-map").exists()
+
+    def test_with_a_snapshot_the_map_is_ready(self, tmp_path, monkeypatch):
+        from medterm4ds.services import athena_snapshot
+
+        snapshot = _snapshot()
+        monkeypatch.setattr(athena_snapshot, "get_athena_snapshot", lambda: snapshot)
+        try:
+            meta = acm.ensure_athena_concept_map(tmp_path)
+        finally:
+            snapshot.close()
+        assert meta["row_count"] == 2
+        assert set(meta["build"]) == {"seconds", "peak_rss_mb", "duckdb_threads"}
+        assert meta["build"]["duckdb_threads"] >= 1 and meta["build"]["peak_rss_mb"] > 0
+
+    def test_a_failed_build_does_not_stop_the_space(self, tmp_path, monkeypatch):
+        from medterm4ds.services import athena_snapshot
+
+        snapshot = _snapshot()
+        snapshot.con.execute("DROP TABLE athena_concept")
+        monkeypatch.setattr(athena_snapshot, "get_athena_snapshot", lambda: snapshot)
+        try:
+            assert acm.ensure_athena_concept_map(tmp_path) is None
+        finally:
+            snapshot.close()
+
+
+@pytest.fixture(scope="module")
+def demo(tmp_path_factory):
+    """The Space wrapper with its data directories inside tmp_path. Its
+    lifespan is not run here (it opens the database and warms the models);
+    the map state is set by each test."""
+    root = tmp_path_factory.mktemp("space")
+    import os
+
+    previous = {k: os.environ.get(k) for k in ("MEDTERM4DS_DB", "MEDTERM4DS_CACHE_DIR", "DEMO_ALLOWED_ORIGINS", "DEMO_PROVISION_DATA")}
+    os.environ["MEDTERM4DS_DB"] = str(root / "lookup.duckdb")
+    os.environ["MEDTERM4DS_CACHE_DIR"] = str(root / "cache")
+    os.environ["DEMO_ALLOWED_ORIGINS"] = ALLOWED
+    os.environ["DEMO_PROVISION_DATA"] = "false"
+    sys.path.insert(0, str(DEPLOY))
+    try:
+        module = importlib.import_module("demo_app")
+    finally:
+        sys.path.remove(str(DEPLOY))
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    (root / "cache").mkdir()
+    module.app.state.athena_concept_map = None
+    yield module
+    sys.modules.pop("demo_app", None)
+
+
+@pytest.fixture
+def served(demo, tmp_path):
+    """The wrapper with a map built from a two-row snapshot in its cache."""
+    from starlette.testclient import TestClient
+
+    snapshot = _snapshot()
+    try:
+        meta = acm.build_and_cache(snapshot, Path(demo.CACHE_DIR))
+    finally:
+        snapshot.close()
+    demo.app.state.athena_concept_map = meta
+    yield TestClient(demo.app), meta
+    demo.app.state.athena_concept_map = None
+
+
+class TestRoutes:
+    def test_no_map_is_a_503_that_names_the_reason(self, demo):
+        from starlette.testclient import TestClient
+
+        r = TestClient(demo.app).get("/athena/concept-map")
+        assert r.status_code == 503
+        assert "athena snapshot" in r.json()["detail"]
+
+    def test_descriptor_names_the_release_the_file_and_the_snapshot(self, served):
+        client, meta = served
+        r = client.get("/athena/concept-map")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["parquet_url"] == "/athena/concept-map/2026.11.16.1.parquet"
+        assert body["json_url"] == "/athena/concept-map/2026.11.16.1.json"
+        assert body["row_count"] == 2 and body["md5"] == meta["md5"]
+        assert body["snapshot"]["release"] == "2026.11.16.1"
+        # The file is the bulk export of the map $translate serves.
+        assert body["concept_map_url"] == "urn:medterm4ds:athena-conceptmap"
+        assert body["format"] == "medterm4ds-athena-concept-map-v2"
+
+    def test_parquet_is_served_immutable_with_its_checksum(self, served):
+        client, meta = served
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet")
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "application/vnd.apache.parquet"
+        assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert r.headers["etag"] == f'"{meta["md5"]}"'
+        assert r.headers["accept-ranges"] == "bytes"
+        assert len(r.content) == meta["size_bytes"]
+
+    def test_sidecar_json_is_served(self, served):
+        client, meta = served
+        r = client.get("/athena/concept-map/2026.11.16.1.json")
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "application/json"
+        assert r.json() == meta
+
+    def test_first_kilobyte_by_range(self, served):
+        client, _ = served
+        full = client.get("/athena/concept-map/2026.11.16.1.parquet").content
+        assert len(full) > 512
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet", headers={"Range": "bytes=0-511"})
+        assert r.status_code == 206
+        assert len(r.content) == 512
+        assert r.content == full[:512]
+        assert r.headers["content-range"] == f"bytes 0-511/{len(full)}"
+        # a range past the end of the file is cut to the file, as RFC 9110 asks
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet", headers={"Range": "bytes=600-5000"})
+        assert r.status_code == 206
+        assert r.content == full[600:]
+        assert r.headers["content-range"] == f"bytes 600-{len(full) - 1}/{len(full)}"
+
+    def test_a_cached_copy_is_not_sent_again(self, served):
+        client, meta = served
+        etag = client.get("/athena/concept-map/2026.11.16.1.parquet").headers["etag"]
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet", headers={"If-None-Match": etag})
+        assert r.status_code == 304
+        assert r.content == b""
+        assert r.headers["etag"] == f'"{meta["md5"]}"'
+
+    def test_head_gives_the_length_without_the_body(self, served):
+        client, meta = served
+        r = client.head("/athena/concept-map/2026.11.16.1.parquet")
+        assert r.status_code == 200
+        assert r.content == b""
+        assert int(r.headers["content-length"]) == meta["size_bytes"]
+        assert r.headers["etag"] == f'"{meta["md5"]}"'
+        assert client.head("/athena/concept-map/2026.10.01.1.parquet").status_code == 404
+
+    def test_another_release_is_refused(self, served):
+        client, _ = served
+        for suffix in (".parquet", ".json"):
+            r = client.get(f"/athena/concept-map/2026.10.01.1{suffix}")
+            assert r.status_code == 404, suffix
+            assert "'2026.11.16.1'" in r.json()["detail"] and "'2026.10.01.1'" in r.json()["detail"]
+
+    def test_allowed_origin_gets_cors_headers_others_are_refused(self, served):
+        client, _ = served
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet", headers={"Origin": ALLOWED})
+        assert r.status_code == 200
+        assert r.headers["access-control-allow-origin"] == ALLOWED
+        assert "ETag" in r.headers["access-control-expose-headers"]
+        assert r.headers["vary"] == "Origin"
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet", headers={"Origin": "https://other.example"})
+        assert r.status_code == 403
+        assert "access-control-allow-origin" not in r.headers
+        assert not r.content.startswith(b"PAR1")
+
+    def test_the_map_files_are_not_rate_limited(self, demo, served):
+        client, _ = served
+        limiter = demo._RateLimiter(3)
+        previous = demo._rate_limiter
+        demo._rate_limiter = limiter
+        try:
+            statuses = [
+                client.get("/athena/concept-map/2026.11.16.1.parquet",
+                           headers={"Range": f"bytes={i * 10}-{i * 10 + 9}"}).status_code
+                for i in range(8)
+            ]
+            other = [client.get("/capabilities").status_code for _ in range(4)]
+        finally:
+            demo._rate_limiter = previous
+        assert statuses == [206] * 8
+        assert other[:3] == [200, 200, 200] and other[3] == 429
+
+    def test_capabilities_name_the_map(self, served):
+        client, _ = served
+        body = client.get("/capabilities").json()
+        assert body["athena_concept_map"] == {"url": "/athena/concept-map", "release": "2026.11.16.1"}

@@ -18,7 +18,7 @@ Space **sleeps after 48 h idle**. It is a demo, not an uptime-bearing API.
 
 Live at: **https://fhir4ds-terminology-demo-server.hf.space**
 
-## API — native FHIR R4 (plus two demo endpoints)
+## API — native FHIR R4 (plus three demo endpoints)
 
 The FHIR surface is the app that ships with medterm4ds; this Space is only
 a deployment wrapper (access control, rate limiting, readiness) around it.
@@ -43,6 +43,9 @@ Demo-only endpoints added by the wrapper:
 |---|---|---|
 | `/health` | GET | readiness + version. Reports `db_ready` and `search_ready` separately (cheap: in-memory booleans only); `status: "ready"` only when both are true. **Wins over the FHIR app's own `/health`** (registered first on the composed app) because it carries the split readiness signal |
 | `/capabilities` | GET | demo inventory: mounted terminology release, DB sources, surfaced FHIR routes, limits, allow-list, `search_warm` |
+| `/athena/concept-map` | GET | the OMOP code → concept_id map this Space serves: release, row count, checksum, the snapshot it was built from, and the URLs of the two files below |
+| `/athena/concept-map/<release>.parquet` | GET, HEAD | the map as one Parquet file (see below); byte ranges and `If-None-Match` are honoured |
+| `/athena/concept-map/<release>.json` | GET | the same descriptor as a file |
 
 `$search` and `$extract` need the SapBERT/FAISS/GLiNER models; until the
 background warm-up finishes they return **503 + Retry-After** instead of
@@ -221,6 +224,50 @@ dataset (with the `DEMO_HF_TOKEN` secret) and the terminology release from
 the public `fhir4ds/terminology` repo into the Space's ephemeral `/data`
 at container start. Nothing licence-restricted is ever baked into the
 image or the public repo.
+
+**Athena snapshot (2026-12-01):** `startup_data.py` also fetches the
+athena Parquet snapshot at container start from the PRIVATE model repo
+`fhir4ds/athena` (UMLS and SNOMED derived content, CPT excluded; 403 MB,
+about 15 s on the HF network) into `/data/cache/athena/<release>/`, read
+with the `DEMO_HF_TOKEN` secret (or `HF_TOKEN`). It is optional: when it
+cannot be fetched the error is logged and the Space still serves lookup,
+search and extract, and the athena ConceptMap (`$translate` with
+`url=urn:medterm4ds:athena-conceptmap`) answers 400 with its no-data
+remedy. The snapshot itself cannot be downloaded from the Space; the map
+below is the only part of it the Space hands out as a file.
+
+**The athena concept map:** the map behind `$translate` on
+`urn:medterm4ds:athena-conceptmap` (FHIR system + code → OMOP
+`concept_id`). The file is a bulk export of that map, not a FHIR resource:
+it is served outside `/fhir`, and `GET /fhir/ConceptMap/...` is not offered
+for it, because FHIR R4 reads a resource whole and cannot page one with
+millions of rules. The FHIR way to use the map one code at a time is the
+operation. When the athena snapshot is loaded, the
+Space builds the file from it at container start (about
+half a second on a 32-thread host; the descriptor reports the time and the
+memory of this container) and keeps it on the volume as
+`/data/cache/athena-concept-map/<release>/concept_map.parquet` with a sidecar
+`concept_map.json` that names the snapshot release and manifest it was
+built from. `GET /athena/concept-map` returns that descriptor. Its `vocabularies` map lists only the
+vocabularies the file holds rows for; `system_row_counts` gives the rows per
+system and `absent_vocabularies` names the rest with the reason (CPT4 is not
+in the snapshot: AMA CPT needs a licence even through athena). The file has
+one row per FHIR system and code — `source_system_uri VARCHAR,
+source_code VARCHAR, concept_id INTEGER`, zstd, sorted by system and code —
+and its rows are exactly what `ConceptMap/$translate` answers for that
+code (one shared selection in `medterm4ds.services.athena`), for every
+vocabulary with a FHIR system URI except RxNorm Extension: SNOMED CT,
+RxNorm, LOINC, ICD-10-CM, ICD-10-PCS, HCPCS, ATC, NDC, CVX, ICD-9-CM and
+ICD-9 Procedure (one FHIR system), and ICD-10 (WHO). CPT4 is not in the
+snapshot. The file holds codes and concept ids only — no concept names.
+A URL names the snapshot release, so a file is immutable
+(`Cache-Control: public, max-age=31536000, immutable`, `ETag` = its MD5)
+and a URL naming another release is refused with 404. A cached map whose
+sidecar does not describe the loaded snapshot is rebuilt before it is
+served. The origin allow-list applies as everywhere else. These file
+routes are outside the per-minute rate limit: a Parquet reader opens one
+file with many small range requests. Without the snapshot the routes answer
+503.
 
 **Remaining for Joel — attach volumes (UI-only; the hub API exposes no
 volume-mount endpoint as of 2026-11-03):**

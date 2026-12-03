@@ -4,6 +4,27 @@ title: Releases
 
 This page tracks Medical Terminology for Data Science package releases.
 
+## 0.0.16
+
+The athena concept map as a file, and a wider athena `$translate`. No
+breaking API changes.
+
+- **Athena concept map (Parquet)**: `build_concept_map_parquet(con, path)`
+  writes the FHIR system + code to OMOP concept_id map as one file (one
+  row per system and code; sorted, zstd). Its rows are exactly the answers
+  of the athena `$translate`, so the file and the operation cannot
+  disagree. It is a bulk export, served outside `/fhir`, not a resource
+  read. The terminology demo Space builds it at start and serves it at
+  `GET /athena/concept-map` (descriptor) and
+  `GET /athena/concept-map/<release>.parquet` (the file, with byte ranges).
+- **Athena `$translate` resolves more systems**: CVX, ICD-9-CM, ICD-9
+  Procedure and ICD-10 (WHO) answered 400 and resolve now; NDC joins the
+  default vocabulary list of `data ingest-athena`.
+- **Fixed**: the athena `$translate` refused HCPCS (the vocabulary table
+  held an alias where the operation looks up the canonical URI); a code
+  carried by two concepts resolves to the standard concept, or else to the
+  lowest concept id, instead of an arbitrary one.
+
 ## 0.0.15
 
 Validation and robustness release across lookup, mapping, search,
