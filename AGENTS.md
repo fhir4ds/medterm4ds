@@ -69,3 +69,6 @@ Two environments, one owner each (agreed with the fhir4ds lane, 2026-11-28):
   athena until 2026-12-01. Athena is fetched at container start from the
   private model repo `fhir4ds/athena`; the publish script refuses a repo that
   is not private.
+- DuckDB accepts `COPY ... TO ?` with a bound path, writes nothing and
+  raises nothing. Build the target path with `core.sql.sql_literal` and
+  check that the file exists afterwards.
