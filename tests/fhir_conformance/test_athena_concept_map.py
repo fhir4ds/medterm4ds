@@ -23,11 +23,13 @@ from medterm4ds.services.athena import (  # noqa: E402
     build_concept_map_parquet,
     concept_map_metadata,
     concept_map_row_count,
+    concept_map_system_counts,
     ingest_athena,
     translate_athena_concept,
 )
 
 CVX = "http://hl7.org/fhir/sid/cvx"
+CPT = "http://www.ama-assn.org/go/cpt"
 ICD9 = "http://hl7.org/fhir/sid/icd-9-cm"
 ICD10 = "http://hl7.org/fhir/sid/icd-10"
 HCPCS = "http://www.cms.gov/Medicare/Coding/HCPCSReleaseCodeSets"
@@ -233,7 +235,7 @@ class TestConceptMapParquet:
     def test_sidecar_names_the_snapshot_and_the_file(self, ingested, built):
         snapshot = {"release": "2099.01.01", "row_counts": {"concept": 12}}
         rows = concept_map_row_count(ingested, built)
-        meta = concept_map_metadata(built, rows, snapshot)
+        meta = concept_map_metadata(built, rows, snapshot, concept_map_system_counts(ingested, built))
         assert meta["release"] == "2099.01.01"
         assert meta["snapshot"]["release"] == "2099.01.01"
         assert len(meta["snapshot"]["fingerprint"]) == 32
@@ -241,6 +243,20 @@ class TestConceptMapParquet:
         assert meta["size_bytes"] == built.stat().st_size
         assert len(meta["md5"]) == 32
         assert meta["vocabularies"]["CVX"] == CVX
+
+    def test_sidecar_promises_only_vocabularies_the_file_holds(self, ingested, built):
+        # A vocabulary with no rows in the snapshot (CPT4 is left out for
+        # licence reasons) must not be advertised as resolvable.
+        counts = concept_map_system_counts(ingested, built)
+        meta = concept_map_metadata(built, sum(counts.values()), {"release": "2099.01.01"}, counts)
+        present = {vocab for vocab, uri in CONCEPT_MAP_VOCABULARIES if counts[uri] > 0}
+        assert set(meta["vocabularies"]) == present and "CVX" in present
+        assert meta["system_row_counts"] == counts and sum(counts.values()) > 0
+        assert counts[CPT] == 0 and "CPT4" not in meta["vocabularies"]
+        assert "licence" in meta["absent_vocabularies"]["CPT4"]
+        assert set(meta["absent_vocabularies"]) == {
+            vocab for vocab, uri in CONCEPT_MAP_VOCABULARIES if counts[uri] == 0}
+        assert sum(counts.values()) == concept_map_row_count(ingested, built)
 
 
 class TestTranslateThroughTheFhirApp:
@@ -342,7 +358,7 @@ class TestRealSnapshot:
         assert {u for u, _, _ in per_vocab} == {
             uri for vocab, uri in CONCEPT_MAP_VOCABULARIES if vocab in carried
         }
-        meta = concept_map_metadata(path, rows, snapshot.manifest)
+        meta = concept_map_metadata(path, rows, snapshot.manifest, concept_map_system_counts(snapshot.con, path))
         assert meta["row_count"] == rows
 
     def test_cvx_is_the_same_through_both(self, snapshot, tmp_path):

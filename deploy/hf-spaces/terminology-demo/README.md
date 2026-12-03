@@ -248,7 +248,10 @@ half a second on a 32-thread host; the descriptor reports the time and the
 memory of this container) and keeps it on the volume as
 `/data/cache/athena-concept-map/<release>/concept_map.parquet` with a sidecar
 `concept_map.json` that names the snapshot release and manifest it was
-built from. `GET /athena/concept-map` returns that descriptor. The file has
+built from. `GET /athena/concept-map` returns that descriptor. Its `vocabularies` map lists only the
+vocabularies the file holds rows for; `system_row_counts` gives the rows per
+system and `absent_vocabularies` names the rest with the reason (CPT4 is not
+in the snapshot: AMA CPT needs a licence even through athena). The file has
 one row per FHIR system and code — `source_system_uri VARCHAR,
 source_code VARCHAR, concept_id INTEGER`, zstd, sorted by system and code —
 and its rows are exactly what `ConceptMap/$translate` answers for that

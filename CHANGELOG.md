@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /athena/concept-map/<release>.parquet` the file (byte ranges and
   `If-None-Match` are honoured; a URL that names another snapshot release
   is refused with 404).
+  The descriptor lists only the vocabularies the file holds rows for,
+  with the row count per system; a vocabulary without rows (CPT4, which the
+  snapshot leaves out for licence reasons) is named as absent instead.
 - **`translate_athena_concept(con, system_uri, code)`**: the answer of the
   athena `$translate` for one code, for callers that do not go through
   HTTP.

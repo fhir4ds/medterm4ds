@@ -282,7 +282,7 @@ class TestRoutes:
         assert body["snapshot"]["release"] == "2026.11.16.1"
         # The file is the bulk export of the map $translate serves.
         assert body["concept_map_url"] == "urn:medterm4ds:athena-conceptmap"
-        assert body["format"] == "medterm4ds-athena-concept-map-v1"
+        assert body["format"] == "medterm4ds-athena-concept-map-v2"
 
     def test_parquet_is_served_immutable_with_its_checksum(self, served):
         client, meta = served

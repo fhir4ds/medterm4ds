@@ -445,7 +445,38 @@ def manifest_fingerprint(manifest: dict[str, Any]) -> str:
     ).hexdigest()
 
 
-def concept_map_metadata(path: str | Path, rows: int, snapshot: dict[str, Any]) -> dict[str, Any]:
+def concept_map_system_counts(con: Any, path: str | Path) -> dict[str, int]:
+    """Rows of a built map per FHIR system URI, read from the file itself.
+
+    A vocabulary can have a FHIR system URI and still hold no rows: CPT4
+    is left out of the athena snapshot for licence reasons. The descriptor
+    must not promise codes that the file cannot answer. Counts are per
+    system URI because two vocabularies can share one (ICD-9-CM and
+    ICD-9 Procedure), so they always add up to the row count."""
+    counts = dict.fromkeys((uri for _, uri in CONCEPT_MAP_VOCABULARIES), 0)
+    for uri, rows in con.execute(
+        "SELECT source_system_uri, count(*) FROM read_parquet(?) GROUP BY 1", [str(path)]
+    ).fetchall():
+        counts[uri] += int(rows)
+    return counts
+
+
+# Why a vocabulary with a FHIR system URI has no rows in a built map.
+ABSENT_VOCABULARY_REASONS = {
+    "CPT4": "Excluded from the athena snapshot: AMA CPT needs a licence even through athena.",
+}
+_ABSENT_DEFAULT = "No codes of this vocabulary are in the athena snapshot."
+
+
+def concept_map_metadata(
+    path: str | Path, rows: int, snapshot: dict[str, Any],
+    system_counts: dict[str, int],
+) -> dict[str, Any]:
+    """The sidecar of a built map: what it holds and which snapshot it was
+    built from. ``vocabularies`` lists only the vocabularies the file holds
+    rows for; ``system_row_counts`` gives the rows per system URI and
+    ``absent_vocabularies`` names the vocabularies without rows. A server must not answer with a map whose sidecar does not
+    match the snapshot it has loaded."""
     """The sidecar of a built map: what it holds and which snapshot it was
     built from. A server must not answer with a map whose sidecar does not
     match the snapshot it has loaded."""
@@ -453,8 +484,9 @@ def concept_map_metadata(path: str | Path, rows: int, snapshot: dict[str, Any]) 
     with Path(path).open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
+    held = dict(system_counts)
     return {
-        "format": "medterm4ds-athena-concept-map-v1",
+        "format": "medterm4ds-athena-concept-map-v2",
         "concept_map_url": CONCEPT_MAP_URL,
         "release": str(snapshot.get("release")),
         "snapshot": {
@@ -465,7 +497,14 @@ def concept_map_metadata(path: str | Path, rows: int, snapshot: dict[str, Any]) 
         "columns": list(CONCEPT_MAP_COLUMNS),
         "md5": digest.hexdigest(),
         "size_bytes": Path(path).stat().st_size,
-        "vocabularies": dict(CONCEPT_MAP_VOCABULARIES),
+        "vocabularies": {
+            vocab: uri for vocab, uri in CONCEPT_MAP_VOCABULARIES if held.get(uri, 0) > 0
+        },
+        "system_row_counts": dict(held),
+        "absent_vocabularies": {
+            vocab: ABSENT_VOCABULARY_REASONS.get(vocab, _ABSENT_DEFAULT)
+            for vocab, uri in CONCEPT_MAP_VOCABULARIES if held.get(uri, 0) == 0
+        },
     }
 
 

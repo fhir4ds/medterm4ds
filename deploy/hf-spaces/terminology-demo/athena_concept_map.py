@@ -44,7 +44,7 @@ def _file_md5(path: Path) -> str:
 def _describes(sidecar: dict[str, Any], release: str, fingerprint: str) -> bool:
     snapshot = sidecar.get("snapshot")
     return (
-        sidecar.get("format") == "medterm4ds-athena-concept-map-v1"
+        sidecar.get("format") == "medterm4ds-athena-concept-map-v2"
         and sidecar.get("release") == release
         and isinstance(snapshot, dict)
         and snapshot.get("fingerprint") == fingerprint
@@ -63,7 +63,7 @@ def build_and_cache(snapshot: Any, cache_root: str | os.PathLike[str]) -> dict[s
     from medterm4ds.services.athena import (
         build_concept_map_parquet,
         concept_map_metadata,
-        concept_map_row_count,
+        concept_map_system_counts,
         manifest_fingerprint,
     )
 
@@ -88,9 +88,8 @@ def build_and_cache(snapshot: Any, cache_root: str | os.PathLike[str]) -> dict[s
     staged = target / f".{PARQUET_NAME}.tmp-{os.getpid()}"
     try:
         build_concept_map_parquet(snapshot.con, staged)
-        meta = concept_map_metadata(
-            staged, concept_map_row_count(snapshot.con, staged), snapshot.manifest
-        )
+        counts = concept_map_system_counts(snapshot.con, staged)
+        meta = concept_map_metadata(staged, sum(counts.values()), snapshot.manifest, counts)
         os.replace(staged, parquet)
     finally:
         if staged.exists():
