@@ -18,7 +18,7 @@ Space **sleeps after 48 h idle**. It is a demo, not an uptime-bearing API.
 
 Live at: **https://fhir4ds-terminology-demo-server.hf.space**
 
-## API — native FHIR R4 (plus two demo endpoints)
+## API — native FHIR R4 (plus three demo endpoints)
 
 The FHIR surface is the app that ships with medterm4ds; this Space is only
 a deployment wrapper (access control, rate limiting, readiness) around it.
@@ -43,6 +43,9 @@ Demo-only endpoints added by the wrapper:
 |---|---|---|
 | `/health` | GET | readiness + version. Reports `db_ready` and `search_ready` separately (cheap: in-memory booleans only); `status: "ready"` only when both are true. **Wins over the FHIR app's own `/health`** (registered first on the composed app) because it carries the split readiness signal |
 | `/capabilities` | GET | demo inventory: mounted terminology release, DB sources, surfaced FHIR routes, limits, allow-list, `search_warm` |
+| `/omop/concept-map` | GET | the OMOP code → concept_id map this Space serves: release, row count, checksum, the snapshot it was built from, and the URLs of the two files below |
+| `/omop/concept-map/<release>.parquet` | GET, HEAD | the map as one Parquet file (see below); byte ranges and `If-None-Match` are honoured |
+| `/omop/concept-map/<release>.json` | GET | the same descriptor as a file |
 
 `$search` and `$extract` need the SapBERT/FAISS/GLiNER models; until the
 background warm-up finishes they return **503 + Retry-After** instead of
@@ -230,8 +233,32 @@ with the `DEMO_HF_TOKEN` secret (or `HF_TOKEN`). It is optional: when it
 cannot be fetched the error is logged and the Space still serves lookup,
 search and extract, and the athena ConceptMap (`$translate` with
 `url=urn:medterm4ds:athena-conceptmap`) answers 400 with its no-data
-remedy. The Space answers per-code OMOP concept ids through its API only;
-the snapshot itself cannot be downloaded from the Space.
+remedy. The snapshot itself cannot be downloaded from the Space; the map
+below is the only part of it the Space hands out as a file.
+
+**OMOP concept map (2026-12-02):** when the athena snapshot is loaded, the
+Space builds the code → concept_id map from it at container start (about
+half a second on a 32-thread host; the descriptor reports the time and the
+memory of this container) and keeps it on the volume as
+`/data/cache/omop-concept-map/<release>/concept_map.parquet` with a sidecar
+`concept_map.json` that names the snapshot release and manifest it was
+built from. `GET /omop/concept-map` returns that descriptor. The file has
+one row per FHIR system and code — `source_system_uri VARCHAR,
+source_code VARCHAR, concept_id INTEGER`, zstd, sorted by system and code —
+and its rows are exactly what `ConceptMap/$translate` answers for that
+code (one shared selection in `medterm4ds.services.athena`), for every
+vocabulary with a FHIR system URI except RxNorm Extension: SNOMED CT,
+RxNorm, LOINC, ICD-10-CM, ICD-10-PCS, HCPCS, ATC, NDC, CVX, ICD-9-CM and
+ICD-9 Procedure (one FHIR system), and ICD-10 (WHO). CPT4 is not in the
+snapshot. The file holds codes and concept ids only — no concept names.
+A URL names the snapshot release, so a file is immutable
+(`Cache-Control: public, max-age=31536000, immutable`, `ETag` = its MD5)
+and a URL naming another release is refused with 404. A cached map whose
+sidecar does not describe the loaded snapshot is rebuilt before it is
+served. The origin allow-list applies as everywhere else. These file
+routes are outside the per-minute rate limit: a Parquet reader opens one
+file with many small range requests. Without the snapshot the routes answer
+503.
 
 **Remaining for Joel — attach volumes (UI-only; the hub API exposes no
 volume-mount endpoint as of 2026-11-03):**
