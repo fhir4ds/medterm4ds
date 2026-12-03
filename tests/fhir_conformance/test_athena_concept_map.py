@@ -91,7 +91,7 @@ def _mini_dir(tmp_path):
 
 @pytest.fixture(scope="module")
 def ingested(tmp_path_factory):
-    db = tmp_path_factory.mktemp("omop-map") / "athena.duckdb"
+    db = tmp_path_factory.mktemp("athena-map") / "athena.duckdb"
     con = duckdb.connect(str(db))
     ingest_athena(con, str(_mini_dir(tmp_path_factory.mktemp("csv"))), vocabularies=VOCABS, accept_licenses=True)
     yield con
@@ -255,7 +255,7 @@ class TestTranslateThroughTheFhirApp:
 
         from .conftest import _make_conformance_db
 
-        root = tmp_path_factory.mktemp("omop-app")
+        root = tmp_path_factory.mktemp("athena-app")
         db = root / "umls.duckdb"
         _make_conformance_db(db)
         con = duckdb.connect(str(db))

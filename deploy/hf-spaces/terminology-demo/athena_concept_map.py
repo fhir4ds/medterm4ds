@@ -22,10 +22,10 @@ from typing import Any
 
 logger = logging.getLogger("terminology-demo")
 
-CACHE_SUBDIR = "omop-concept-map"
+CACHE_SUBDIR = "athena-concept-map"
 PARQUET_NAME = "concept_map.parquet"
 SIDECAR_NAME = "concept_map.json"
-URL_PREFIX = "/omop/concept-map"
+URL_PREFIX = "/athena/concept-map"
 
 
 def map_dir(cache_root: str | os.PathLike[str], release: str) -> Path:
@@ -44,7 +44,7 @@ def _file_md5(path: Path) -> str:
 def _describes(sidecar: dict[str, Any], release: str, fingerprint: str) -> bool:
     snapshot = sidecar.get("snapshot")
     return (
-        sidecar.get("format") == "medterm4ds-omop-concept-map-v1"
+        sidecar.get("format") == "medterm4ds-athena-concept-map-v1"
         and sidecar.get("release") == release
         and isinstance(snapshot, dict)
         and snapshot.get("fingerprint") == fingerprint
@@ -82,7 +82,7 @@ def build_and_cache(snapshot: Any, cache_root: str | os.PathLike[str]) -> dict[s
             and cached.get("md5") == _file_md5(parquet)
         ):
             return cached
-        logger.info("OMOP concept map cache for release %s does not match the snapshot; rebuilding", release)
+        logger.info("athena concept map cache for release %s does not match the snapshot; rebuilding", release)
 
     target.mkdir(parents=True, exist_ok=True)
     staged = target / f".{PARQUET_NAME}.tmp-{os.getpid()}"
@@ -115,10 +115,10 @@ def _drop_other_releases(keep: Path) -> None:
                 (other / name).unlink(missing_ok=True)
             other.rmdir()
         except OSError as exc:
-            logger.warning("could not remove the OMOP concept map cache %s: %s", other, exc)
+            logger.warning("could not remove the athena concept map cache %s: %s", other, exc)
 
 
-def ensure_omop_concept_map(cache_root: str | os.PathLike[str]) -> dict[str, Any] | None:
+def ensure_athena_concept_map(cache_root: str | os.PathLike[str]) -> dict[str, Any] | None:
     """Startup step: build (or validate) the map when the athena snapshot is
     loaded, or log why there is none. The Space keeps serving lookup,
     search and extract without it; the map routes answer 503."""
@@ -128,7 +128,7 @@ def ensure_omop_concept_map(cache_root: str | os.PathLike[str]) -> dict[str, Any
         snapshot = get_athena_snapshot()
     except Exception as exc:  # noqa: BLE001 - the Space must start without the map
         logger.info(
-            "OMOP concept map is not served: no athena snapshot is loaded (%s: %s)",
+            "athena concept map is not served: no athena snapshot is loaded (%s: %s)",
             type(exc).__name__, exc,
         )
         return None
@@ -136,7 +136,7 @@ def ensure_omop_concept_map(cache_root: str | os.PathLike[str]) -> dict[str, Any
     try:
         meta = build_and_cache(snapshot, cache_root)
     except Exception:  # noqa: BLE001 - a failed build must not stop the Space
-        logger.exception("OMOP concept map was not built; /omop/concept-map answers 503")
+        logger.exception("athena concept map was not built; /athena/concept-map answers 503")
         return None
     # What the step cost this container, for the descriptor route: these
     # numbers belong to this run, so they are not part of the cached file.
@@ -147,7 +147,7 @@ def ensure_omop_concept_map(cache_root: str | os.PathLike[str]) -> dict[str, Any
             "SELECT current_setting('threads')").fetchone()[0]),
     }
     logger.info(
-        "OMOP concept map ready for snapshot release %s: %s rows, %s bytes, md5 %s, in %.1fs",
+        "athena concept map ready for snapshot release %s: %s rows, %s bytes, md5 %s, in %.1fs",
         meta["release"], meta["row_count"], meta["size_bytes"], meta["md5"],
         report["seconds"],
     )

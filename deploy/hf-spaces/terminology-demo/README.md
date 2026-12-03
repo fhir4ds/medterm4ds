@@ -43,9 +43,9 @@ Demo-only endpoints added by the wrapper:
 |---|---|---|
 | `/health` | GET | readiness + version. Reports `db_ready` and `search_ready` separately (cheap: in-memory booleans only); `status: "ready"` only when both are true. **Wins over the FHIR app's own `/health`** (registered first on the composed app) because it carries the split readiness signal |
 | `/capabilities` | GET | demo inventory: mounted terminology release, DB sources, surfaced FHIR routes, limits, allow-list, `search_warm` |
-| `/omop/concept-map` | GET | the OMOP code → concept_id map this Space serves: release, row count, checksum, the snapshot it was built from, and the URLs of the two files below |
-| `/omop/concept-map/<release>.parquet` | GET, HEAD | the map as one Parquet file (see below); byte ranges and `If-None-Match` are honoured |
-| `/omop/concept-map/<release>.json` | GET | the same descriptor as a file |
+| `/athena/concept-map` | GET | the OMOP code → concept_id map this Space serves: release, row count, checksum, the snapshot it was built from, and the URLs of the two files below |
+| `/athena/concept-map/<release>.parquet` | GET, HEAD | the map as one Parquet file (see below); byte ranges and `If-None-Match` are honoured |
+| `/athena/concept-map/<release>.json` | GET | the same descriptor as a file |
 
 `$search` and `$extract` need the SapBERT/FAISS/GLiNER models; until the
 background warm-up finishes they return **503 + Retry-After** instead of
@@ -236,13 +236,19 @@ search and extract, and the athena ConceptMap (`$translate` with
 remedy. The snapshot itself cannot be downloaded from the Space; the map
 below is the only part of it the Space hands out as a file.
 
-**OMOP concept map (2026-12-02):** when the athena snapshot is loaded, the
-Space builds the code → concept_id map from it at container start (about
+**The athena concept map:** the map behind `$translate` on
+`urn:medterm4ds:athena-conceptmap` (FHIR system + code → OMOP
+`concept_id`). The file is a bulk export of that map, not a FHIR resource:
+it is served outside `/fhir`, and `GET /fhir/ConceptMap/...` is not offered
+for it, because FHIR R4 reads a resource whole and cannot page one with
+millions of rules. The FHIR way to use the map one code at a time is the
+operation. When the athena snapshot is loaded, the
+Space builds the file from it at container start (about
 half a second on a 32-thread host; the descriptor reports the time and the
 memory of this container) and keeps it on the volume as
-`/data/cache/omop-concept-map/<release>/concept_map.parquet` with a sidecar
+`/data/cache/athena-concept-map/<release>/concept_map.parquet` with a sidecar
 `concept_map.json` that names the snapshot release and manifest it was
-built from. `GET /omop/concept-map` returns that descriptor. The file has
+built from. `GET /athena/concept-map` returns that descriptor. The file has
 one row per FHIR system and code — `source_system_uri VARCHAR,
 source_code VARCHAR, concept_id INTEGER`, zstd, sorted by system and code —
 and its rows are exactly what `ConceptMap/$translate` answers for that

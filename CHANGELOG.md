@@ -9,15 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **The OMOP code to concept_id map as one Parquet file.**
+- **The athena concept map (FHIR system + code to OMOP `concept_id`) as one
+  Parquet file.** The file is a bulk export of the map behind `$translate` on
+  `urn:medterm4ds:athena-conceptmap`; it is served outside `/fhir` and is
+  not a resource read (FHIR R4 cannot page a resource this large).
   `medterm4ds.services.athena.build_concept_map_parquet(con, path)` writes
   one row per FHIR system and code (`source_system_uri`, `source_code`,
   `concept_id`; sorted, zstd), and `concept_map_metadata` describes the
   file and the snapshot it was built from. Its rows are exactly the
   answers of the athena `$translate`, so the file and the operation cannot
   disagree. The terminology demo Space builds the file at start and serves
-  it: `GET /omop/concept-map` returns the descriptor,
-  `GET /omop/concept-map/<release>.parquet` the file (byte ranges and
+  it: `GET /athena/concept-map` returns the descriptor,
+  `GET /athena/concept-map/<release>.parquet` the file (byte ranges and
   `If-None-Match` are honoured; a URL that names another snapshot release
   is refused with 404).
 - **`translate_athena_concept(con, system_uri, code)`**: the answer of the

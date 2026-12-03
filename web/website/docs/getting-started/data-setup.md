@@ -177,7 +177,7 @@ translate_athena_concept(terms.engine.con, "http://hl7.org/fhir/sid/cvx", "141")
 
 # The whole map: one row per system and code (source_system_uri,
 # source_code, concept_id), sorted, zstd.
-build_concept_map_parquet(terms.engine.con, "omop_concept_map.parquet")
+build_concept_map_parquet(terms.engine.con, "athena_concept_map.parquet")
 ```
 
 Both take any connection with the `athena_concept` table or view: the
@@ -185,5 +185,6 @@ ingested tables, or the Parquet snapshot (`get_athena_snapshot().con`).
 The file holds the vocabularies above and no others; RxNorm Extension is
 left out because `$translate` leaves it out. The
 [terminology demo Space](https://huggingface.co/spaces/fhir4ds/terminology-demo-server)
-builds this file at start and serves it: `GET /omop/concept-map` returns
-its descriptor and `GET /omop/concept-map/<release>.parquet` the file.
+builds this file at start and serves it outside `/fhir`, as a bulk export:
+`GET /athena/concept-map` returns
+its descriptor and `GET /athena/concept-map/<release>.parquet` the file.

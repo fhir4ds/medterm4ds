@@ -1,5 +1,5 @@
 """The terminology demo Space serves the OMOP code -> concept_id map as one
-Parquet file (`deploy/hf-spaces/terminology-demo/omop_concept_map.py` and the
+Parquet file (`deploy/hf-spaces/terminology-demo/athena_concept_map.py` and the
 routes of its `demo_app.py`, both loaded by path).
 
 The file is built from the athena snapshot the Space has loaded and kept on
@@ -23,8 +23,8 @@ DEPLOY = REPO_ROOT / "deploy" / "hf-spaces" / "terminology-demo"
 
 # The sdist ships tests/ but not deploy/, so in that tree there is no script
 # to load. Skip at module level, as tests/test_space_startup_data.py does.
-if not (DEPLOY / "omop_concept_map.py").is_file():
-    pytest.skip("deploy/hf-spaces/terminology-demo/omop_concept_map.py not present (sdist)",
+if not (DEPLOY / "athena_concept_map.py").is_file():
+    pytest.skip("deploy/hf-spaces/terminology-demo/athena_concept_map.py not present (sdist)",
                 allow_module_level=True)
 
 
@@ -37,7 +37,7 @@ def _load(name: str):
     return module
 
 
-omop = _load("omop_concept_map")
+acm = _load("athena_concept_map")
 
 CVX = "http://hl7.org/fhir/sid/cvx"
 ALLOWED = "https://allowed.example"
@@ -95,10 +95,10 @@ class TestBuildAndCache:
     def test_builds_the_file_and_its_sidecar(self, tmp_path):
         snapshot = _snapshot()
         try:
-            meta = omop.build_and_cache(snapshot, tmp_path)
+            meta = acm.build_and_cache(snapshot, tmp_path)
         finally:
             snapshot.close()
-        target = tmp_path / "omop-concept-map" / "2026.11.16.1"
+        target = tmp_path / "athena-concept-map" / "2026.11.16.1"
         parquet, sidecar = target / "concept_map.parquet", target / "concept_map.json"
         assert parquet.is_file() and sidecar.is_file()
         assert json.loads(sidecar.read_text()) == meta
@@ -116,9 +116,9 @@ class TestBuildAndCache:
     def test_a_matching_cache_is_not_rebuilt(self, tmp_path):
         snapshot = _count_queries(_snapshot())
         try:
-            first = omop.build_and_cache(snapshot, tmp_path)
+            first = acm.build_and_cache(snapshot, tmp_path)
             snapshot.con.queries.clear()
-            again = omop.build_and_cache(snapshot, tmp_path)
+            again = acm.build_and_cache(snapshot, tmp_path)
         finally:
             snapshot.close()
         assert again == first
@@ -128,22 +128,22 @@ class TestBuildAndCache:
         first = _snapshot()
         second = _snapshot(built="2026-12-02T00:00:00Z")
         try:
-            before = omop.build_and_cache(first, tmp_path)
-            after = omop.build_and_cache(second, tmp_path)
+            before = acm.build_and_cache(first, tmp_path)
+            after = acm.build_and_cache(second, tmp_path)
         finally:
             first.close()
             second.close()
         assert before["snapshot"]["fingerprint"] != after["snapshot"]["fingerprint"]
-        assert (tmp_path / "omop-concept-map" / "2026.11.16.1" / "concept_map.json").read_text() != json.dumps(before)
+        assert (tmp_path / "athena-concept-map" / "2026.11.16.1" / "concept_map.json").read_text() != json.dumps(before)
 
     def test_a_damaged_file_is_rebuilt(self, tmp_path):
         snapshot = _snapshot()
         try:
-            meta = omop.build_and_cache(snapshot, tmp_path)
-            parquet = omop.cached_file(tmp_path, meta, omop.PARQUET_NAME)
+            meta = acm.build_and_cache(snapshot, tmp_path)
+            parquet = acm.cached_file(tmp_path, meta, acm.PARQUET_NAME)
             with parquet.open("r+b") as fh:
                 fh.truncate(parquet.stat().st_size // 2)
-            again = omop.build_and_cache(snapshot, tmp_path)
+            again = acm.build_and_cache(snapshot, tmp_path)
         finally:
             snapshot.close()
         assert again["md5"] == meta["md5"]
@@ -152,10 +152,10 @@ class TestBuildAndCache:
     def test_a_file_without_its_sidecar_is_rebuilt(self, tmp_path):
         snapshot = _count_queries(_snapshot())
         try:
-            meta = omop.build_and_cache(snapshot, tmp_path)
-            omop.cached_file(tmp_path, meta, omop.SIDECAR_NAME).unlink()
+            meta = acm.build_and_cache(snapshot, tmp_path)
+            acm.cached_file(tmp_path, meta, acm.SIDECAR_NAME).unlink()
             snapshot.con.queries.clear()
-            omop.build_and_cache(snapshot, tmp_path)
+            acm.build_and_cache(snapshot, tmp_path)
         finally:
             snapshot.close()
         assert any("COPY" in sql for sql in snapshot.con.queries)
@@ -163,22 +163,22 @@ class TestBuildAndCache:
     def test_the_map_of_another_release_is_dropped(self, tmp_path):
         old, new = _snapshot(release="2026.10.01.1"), _snapshot(release="2026.11.16.1")
         try:
-            omop.build_and_cache(old, tmp_path)
-            omop.build_and_cache(new, tmp_path)
+            acm.build_and_cache(old, tmp_path)
+            acm.build_and_cache(new, tmp_path)
         finally:
             old.close()
             new.close()
-        assert [p.name for p in (tmp_path / "omop-concept-map").iterdir()] == ["2026.11.16.1"]
+        assert [p.name for p in (tmp_path / "athena-concept-map").iterdir()] == ["2026.11.16.1"]
 
     def test_a_failed_build_leaves_no_file_behind(self, tmp_path):
         snapshot = _snapshot()
         snapshot.con.execute("DROP TABLE athena_concept")
         try:
             with pytest.raises(duckdb.CatalogException):
-                omop.build_and_cache(snapshot, tmp_path)
+                acm.build_and_cache(snapshot, tmp_path)
         finally:
             snapshot.close()
-        target = tmp_path / "omop-concept-map" / "2026.11.16.1"
+        target = tmp_path / "athena-concept-map" / "2026.11.16.1"
         assert not (target / "concept_map.parquet").exists()
         assert not (target / "concept_map.json").exists()
 
@@ -191,8 +191,8 @@ class TestEnsure:
             raise athena_snapshot.AthenaSnapshotAbsentError("not provisioned")
 
         monkeypatch.setattr(athena_snapshot, "get_athena_snapshot", absent)
-        assert omop.ensure_omop_concept_map(tmp_path) is None
-        assert not (tmp_path / "omop-concept-map").exists()
+        assert acm.ensure_athena_concept_map(tmp_path) is None
+        assert not (tmp_path / "athena-concept-map").exists()
 
     def test_with_a_snapshot_the_map_is_ready(self, tmp_path, monkeypatch):
         from medterm4ds.services import athena_snapshot
@@ -200,7 +200,7 @@ class TestEnsure:
         snapshot = _snapshot()
         monkeypatch.setattr(athena_snapshot, "get_athena_snapshot", lambda: snapshot)
         try:
-            meta = omop.ensure_omop_concept_map(tmp_path)
+            meta = acm.ensure_athena_concept_map(tmp_path)
         finally:
             snapshot.close()
         assert meta["row_count"] == 2
@@ -214,7 +214,7 @@ class TestEnsure:
         snapshot.con.execute("DROP TABLE athena_concept")
         monkeypatch.setattr(athena_snapshot, "get_athena_snapshot", lambda: snapshot)
         try:
-            assert omop.ensure_omop_concept_map(tmp_path) is None
+            assert acm.ensure_athena_concept_map(tmp_path) is None
         finally:
             snapshot.close()
 
@@ -243,7 +243,7 @@ def demo(tmp_path_factory):
             else:
                 os.environ[key] = value
     (root / "cache").mkdir()
-    module.app.state.omop_concept_map = None
+    module.app.state.athena_concept_map = None
     yield module
     sys.modules.pop("demo_app", None)
 
@@ -255,35 +255,38 @@ def served(demo, tmp_path):
 
     snapshot = _snapshot()
     try:
-        meta = omop.build_and_cache(snapshot, Path(demo.CACHE_DIR))
+        meta = acm.build_and_cache(snapshot, Path(demo.CACHE_DIR))
     finally:
         snapshot.close()
-    demo.app.state.omop_concept_map = meta
+    demo.app.state.athena_concept_map = meta
     yield TestClient(demo.app), meta
-    demo.app.state.omop_concept_map = None
+    demo.app.state.athena_concept_map = None
 
 
 class TestRoutes:
     def test_no_map_is_a_503_that_names_the_reason(self, demo):
         from starlette.testclient import TestClient
 
-        r = TestClient(demo.app).get("/omop/concept-map")
+        r = TestClient(demo.app).get("/athena/concept-map")
         assert r.status_code == 503
         assert "athena snapshot" in r.json()["detail"]
 
     def test_descriptor_names_the_release_the_file_and_the_snapshot(self, served):
         client, meta = served
-        r = client.get("/omop/concept-map")
+        r = client.get("/athena/concept-map")
         assert r.status_code == 200
         body = r.json()
-        assert body["parquet_url"] == "/omop/concept-map/2026.11.16.1.parquet"
-        assert body["json_url"] == "/omop/concept-map/2026.11.16.1.json"
+        assert body["parquet_url"] == "/athena/concept-map/2026.11.16.1.parquet"
+        assert body["json_url"] == "/athena/concept-map/2026.11.16.1.json"
         assert body["row_count"] == 2 and body["md5"] == meta["md5"]
         assert body["snapshot"]["release"] == "2026.11.16.1"
+        # The file is the bulk export of the map $translate serves.
+        assert body["concept_map_url"] == "urn:medterm4ds:athena-conceptmap"
+        assert body["format"] == "medterm4ds-athena-concept-map-v1"
 
     def test_parquet_is_served_immutable_with_its_checksum(self, served):
         client, meta = served
-        r = client.get("/omop/concept-map/2026.11.16.1.parquet")
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet")
         assert r.status_code == 200
         assert r.headers["content-type"] == "application/vnd.apache.parquet"
         assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
@@ -293,58 +296,58 @@ class TestRoutes:
 
     def test_sidecar_json_is_served(self, served):
         client, meta = served
-        r = client.get("/omop/concept-map/2026.11.16.1.json")
+        r = client.get("/athena/concept-map/2026.11.16.1.json")
         assert r.status_code == 200
         assert r.headers["content-type"] == "application/json"
         assert r.json() == meta
 
     def test_first_kilobyte_by_range(self, served):
         client, _ = served
-        full = client.get("/omop/concept-map/2026.11.16.1.parquet").content
+        full = client.get("/athena/concept-map/2026.11.16.1.parquet").content
         assert len(full) > 512
-        r = client.get("/omop/concept-map/2026.11.16.1.parquet", headers={"Range": "bytes=0-511"})
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet", headers={"Range": "bytes=0-511"})
         assert r.status_code == 206
         assert len(r.content) == 512
         assert r.content == full[:512]
         assert r.headers["content-range"] == f"bytes 0-511/{len(full)}"
         # a range past the end of the file is cut to the file, as RFC 9110 asks
-        r = client.get("/omop/concept-map/2026.11.16.1.parquet", headers={"Range": "bytes=600-5000"})
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet", headers={"Range": "bytes=600-5000"})
         assert r.status_code == 206
         assert r.content == full[600:]
         assert r.headers["content-range"] == f"bytes 600-{len(full) - 1}/{len(full)}"
 
     def test_a_cached_copy_is_not_sent_again(self, served):
         client, meta = served
-        etag = client.get("/omop/concept-map/2026.11.16.1.parquet").headers["etag"]
-        r = client.get("/omop/concept-map/2026.11.16.1.parquet", headers={"If-None-Match": etag})
+        etag = client.get("/athena/concept-map/2026.11.16.1.parquet").headers["etag"]
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet", headers={"If-None-Match": etag})
         assert r.status_code == 304
         assert r.content == b""
         assert r.headers["etag"] == f'"{meta["md5"]}"'
 
     def test_head_gives_the_length_without_the_body(self, served):
         client, meta = served
-        r = client.head("/omop/concept-map/2026.11.16.1.parquet")
+        r = client.head("/athena/concept-map/2026.11.16.1.parquet")
         assert r.status_code == 200
         assert r.content == b""
         assert int(r.headers["content-length"]) == meta["size_bytes"]
         assert r.headers["etag"] == f'"{meta["md5"]}"'
-        assert client.head("/omop/concept-map/2026.10.01.1.parquet").status_code == 404
+        assert client.head("/athena/concept-map/2026.10.01.1.parquet").status_code == 404
 
     def test_another_release_is_refused(self, served):
         client, _ = served
         for suffix in (".parquet", ".json"):
-            r = client.get(f"/omop/concept-map/2026.10.01.1{suffix}")
+            r = client.get(f"/athena/concept-map/2026.10.01.1{suffix}")
             assert r.status_code == 404, suffix
             assert "'2026.11.16.1'" in r.json()["detail"] and "'2026.10.01.1'" in r.json()["detail"]
 
     def test_allowed_origin_gets_cors_headers_others_are_refused(self, served):
         client, _ = served
-        r = client.get("/omop/concept-map/2026.11.16.1.parquet", headers={"Origin": ALLOWED})
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet", headers={"Origin": ALLOWED})
         assert r.status_code == 200
         assert r.headers["access-control-allow-origin"] == ALLOWED
         assert "ETag" in r.headers["access-control-expose-headers"]
         assert r.headers["vary"] == "Origin"
-        r = client.get("/omop/concept-map/2026.11.16.1.parquet", headers={"Origin": "https://other.example"})
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet", headers={"Origin": "https://other.example"})
         assert r.status_code == 403
         assert "access-control-allow-origin" not in r.headers
         assert not r.content.startswith(b"PAR1")
@@ -356,7 +359,7 @@ class TestRoutes:
         demo._rate_limiter = limiter
         try:
             statuses = [
-                client.get("/omop/concept-map/2026.11.16.1.parquet",
+                client.get("/athena/concept-map/2026.11.16.1.parquet",
                            headers={"Range": f"bytes={i * 10}-{i * 10 + 9}"}).status_code
                 for i in range(8)
             ]
@@ -369,4 +372,4 @@ class TestRoutes:
     def test_capabilities_name_the_map(self, served):
         client, _ = served
         body = client.get("/capabilities").json()
-        assert body["omop_concept_map"] == {"url": "/omop/concept-map", "release": "2026.11.16.1"}
+        assert body["athena_concept_map"] == {"url": "/athena/concept-map", "release": "2026.11.16.1"}

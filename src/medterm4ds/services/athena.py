@@ -454,7 +454,8 @@ def concept_map_metadata(path: str | Path, rows: int, snapshot: dict[str, Any]) 
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
     return {
-        "format": "medterm4ds-omop-concept-map-v1",
+        "format": "medterm4ds-athena-concept-map-v1",
+        "concept_map_url": CONCEPT_MAP_URL,
         "release": str(snapshot.get("release")),
         "snapshot": {
             "release": str(snapshot.get("release")),

@@ -45,8 +45,8 @@ from pathlib import Path
 from typing import Any
 
 # The OMOP code -> concept_id map the Space serves next to the FHIR API
-# (omop_concept_map.py): built at start from the athena snapshot it loads.
-import omop_concept_map as _omop_map
+# (athena_concept_map.py): built at start from the athena snapshot it loads.
+import athena_concept_map as _athena_map
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -243,7 +243,7 @@ async def lifespan(app: FastAPI):
         app.state.search_ready = False
         app.state.warm_error = None
         # Before the first request: the map routes answer from this state.
-        app.state.omop_concept_map = _omop_map.ensure_omop_concept_map(CACHE_DIR)
+        app.state.athena_concept_map = _athena_map.ensure_athena_concept_map(CACHE_DIR)
         threading.Thread(
             target=_warm_up, args=(app,), name="demo-warmup", daemon=True
         ).start()
@@ -253,7 +253,7 @@ async def lifespan(app: FastAPI):
             app.state.db_ready = False
             app.state.search_ready = False
             app.state.warm_error = None
-            app.state.omop_concept_map = None
+            app.state.athena_concept_map = None
 
 
 app = FastAPI(
@@ -307,13 +307,13 @@ async def origin_allowlist_and_rate_limit(request: Request, call_next):
         )
 
     # 3. Per-IP rate limit (sliding window). /health stays open for probes
-    #    and for the docs page's readiness polling. The OMOP concept map
+    #    and for the docs page's readiness polling. The athena concept map
     #    files stay outside it too: a Parquet reader opens one file with
     #    many small range requests. The origin allow-list above still
     #    applies to them, and a file is immutable, so a browser fetches it
     #    once.
     map_file = (
-        request.url.path.startswith(_omop_map.URL_PREFIX + "/")
+        request.url.path.startswith(_athena_map.URL_PREFIX + "/")
         and request.method in ("GET", "HEAD")
     )
     if request.url.path != "/health" and not map_file:
@@ -442,15 +442,15 @@ async def capabilities(request: Request) -> dict[str, Any]:
             "rate_limit_per_minute_per_ip": RATE_LIMIT_PER_MINUTE,
         },
         "allowed_origins": list(ALLOWED_ORIGINS),
-        "omop_concept_map": {
-            "url": _omop_map.URL_PREFIX,
-            "release": (getattr(request.app.state, "omop_concept_map", None) or {}).get("release"),
+        "athena_concept_map": {
+            "url": _athena_map.URL_PREFIX,
+            "release": (getattr(request.app.state, "athena_concept_map", None) or {}).get("release"),
         },
     }
 
 
 # ---------------------------------------------------------------------------
-# OMOP concept map: the Parquet file of FHIR system + code -> OMOP
+# athena concept map: the Parquet file of FHIR system + code -> OMOP
 # concept_id, built from the athena snapshot this Space serves. Anonymous
 # like every other route, behind the same origin allow-list. A URL names
 # the snapshot release, so it is immutable and a client can keep it; a
@@ -458,90 +458,90 @@ async def capabilities(request: Request) -> dict[str, Any]:
 # map built from a different snapshot.
 # ---------------------------------------------------------------------------
 
-_OMOP_MAP_CACHE_CONTROL = "public, max-age=31536000, immutable"
+_ATHENA_MAP_CACHE_CONTROL = "public, max-age=31536000, immutable"
 
 
-def _omop_map_state(request: Request):
+def _athena_map_state(request: Request):
     """(sidecar, None) or (None, refusal response)."""
-    meta = getattr(request.app.state, "omop_concept_map", None)
+    meta = getattr(request.app.state, "athena_concept_map", None)
     if meta is None:
         return None, JSONResponse(
             status_code=503,
             headers={"Retry-After": "600"},
             content={
-                "detail": "The OMOP concept map is not served by this server: "
+                "detail": "The athena concept map is not served by this server: "
                 "the athena snapshot it is built from is not loaded."
             },
         )
     return meta, None
 
 
-def _omop_map_file_response(meta: dict[str, Any], name: str, media_type: str, request: Request):
+def _athena_map_file_response(meta: dict[str, Any], name: str, media_type: str, request: Request):
     etag = f'"{meta["md5"]}"'
-    headers = {"Cache-Control": _OMOP_MAP_CACHE_CONTROL, "ETag": etag}
+    headers = {"Cache-Control": _ATHENA_MAP_CACHE_CONTROL, "ETag": etag}
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers=headers)
     return FileResponse(
-        _omop_map.cached_file(CACHE_DIR, meta, name),
+        _athena_map.cached_file(CACHE_DIR, meta, name),
         media_type=media_type,
         headers=headers,
     )
 
 
-@app.get(_omop_map.URL_PREFIX)
-async def omop_concept_map(request: Request):
+@app.get(_athena_map.URL_PREFIX)
+async def athena_concept_map(request: Request):
     """Which map this server serves, and where: the descriptor of the
     Parquet file (release, rows, checksum, the snapshot it was built from)."""
-    meta, refusal = _omop_map_state(request)
+    meta, refusal = _athena_map_state(request)
     if refusal is not None:
         return refusal
     return {
         **meta,
-        "parquet_url": f"{_omop_map.URL_PREFIX}/{meta['release']}.parquet",
-        "json_url": f"{_omop_map.URL_PREFIX}/{meta['release']}.json",
+        "parquet_url": f"{_athena_map.URL_PREFIX}/{meta['release']}.parquet",
+        "json_url": f"{_athena_map.URL_PREFIX}/{meta['release']}.json",
     }
 
 
-@app.get(_omop_map.URL_PREFIX + "/{release}.parquet")
-async def omop_concept_map_parquet(release: str, request: Request):
-    meta, refusal = _omop_map_state(request)
+@app.get(_athena_map.URL_PREFIX + "/{release}.parquet")
+async def athena_concept_map_parquet(release: str, request: Request):
+    meta, refusal = _athena_map_state(request)
     if refusal is not None:
         return refusal
     if release != meta["release"]:
-        return _omop_map_other_release(release, meta)
-    return _omop_map_file_response(meta, _omop_map.PARQUET_NAME, "application/vnd.apache.parquet", request)
+        return _athena_map_other_release(release, meta)
+    return _athena_map_file_response(meta, _athena_map.PARQUET_NAME, "application/vnd.apache.parquet", request)
 
 
-@app.head(_omop_map.URL_PREFIX + "/{release}.parquet")
-async def omop_concept_map_parquet_head(release: str, request: Request):
+@app.head(_athena_map.URL_PREFIX + "/{release}.parquet")
+async def athena_concept_map_parquet_head(release: str, request: Request):
     """Length and validators without the body (a reader may ask before
     it fetches ranges)."""
-    return await omop_concept_map_parquet(release, request)
+    return await athena_concept_map_parquet(release, request)
 
 
-@app.get(_omop_map.URL_PREFIX + "/{release}.json")
-async def omop_concept_map_json(release: str, request: Request):
-    meta, refusal = _omop_map_state(request)
+@app.get(_athena_map.URL_PREFIX + "/{release}.json")
+async def athena_concept_map_json(release: str, request: Request):
+    meta, refusal = _athena_map_state(request)
     if refusal is not None:
         return refusal
     if release != meta["release"]:
-        return _omop_map_other_release(release, meta)
-    return _omop_map_file_response(meta, _omop_map.SIDECAR_NAME, "application/json", request)
+        return _athena_map_other_release(release, meta)
+    return _athena_map_file_response(meta, _athena_map.SIDECAR_NAME, "application/json", request)
 
 
-def _omop_map_other_release(release: str, meta: dict[str, Any]) -> JSONResponse:
+def _athena_map_other_release(release: str, meta: dict[str, Any]) -> JSONResponse:
     return JSONResponse(
         status_code=404,
         content={
-            "detail": "This server serves the OMOP concept map of athena snapshot "
+            "detail": "This server serves the athena concept map of athena snapshot "
             f"release {meta['release']!r}, not {release!r}. "
-            f"GET {_omop_map.URL_PREFIX} names the current release.",
+            f"GET {_athena_map.URL_PREFIX} names the current release.",
         },
     )
 
 
 # Mount the real FHIR app at the root. Routes registered above (/health,
-# /capabilities, the OMOP concept map, the OPTIONS preflight) take
+# /capabilities, the athena concept map, the OPTIONS preflight) take
 # precedence; every /fhir/* path is served by the unmodified FHIR app.
 app.mount("/", fhir_app)
 
