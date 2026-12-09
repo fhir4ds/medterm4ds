@@ -276,10 +276,13 @@ def test_h02_pf_entry_not_a_dict_does_not_crash_when_code_absent(historian_clien
         "/fhir/CodeSystem/$lookup",
         params={"system": SNOMED_URI, "code": "9999999999"},  # not in pf_cache
     )
-    assert r.status_code == 200, (
-        f"Lookup for code absent from pf_cache MUST return 200 (no error); "
-        f"got {r.status_code}. Body: {r.text[:200]}"
+    # MEDTE-5: the code is not seeded, so the answer is 400 + issue code
+    # not-found (was 200 with the same outcome) — a clean miss, not a crash.
+    assert r.status_code == 400, (
+        f"Lookup for code absent from pf_cache MUST return a clean not-found "
+        f"400 (no crash); got {r.status_code}. Body: {r.text[:200]}"
     )
+    assert r.json()["issue"][0]["code"] == "not-found"
 
 
 # ---------------------------------------------------------------------------

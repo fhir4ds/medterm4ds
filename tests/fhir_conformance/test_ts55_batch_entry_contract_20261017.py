@@ -163,7 +163,12 @@ class TestTS55Controls:
             },
         ])
         statuses = [e["response"]["status"] for e in r.json()["entry"]]
-        assert statuses == ["200", "400", "200"]
+        # MEDTE-5: the third entry is an unknown code in a known system —
+        # now a per-entry 400 (was 200).
+        assert statuses == ["200", "400", "400"]
+        assert (
+            r.json()["entry"][2]["resource"]["issue"][0]["code"] == "not-found"
+        )
 
     def test_c11_duplicates_independent(self, fhir_client):
         r = _batch(fhir_client, [

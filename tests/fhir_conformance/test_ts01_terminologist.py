@@ -142,10 +142,14 @@ def test_t05_lookup_resolves_canonical_hcpcs_uri(fhir_client):
         "/fhir/CodeSystem/$lookup",
         params={"system": canonical, "code": "NONEXISTENT_QA_PROBE"},
     )
-    # The code doesn't exist in the synthetic DB, so the response is 200
-    # OperationOutcome 'not-found' — but the system URI was accepted.
-    # A 400 here would mean the URI was rejected, indicating regression.
-    assert r.status_code == 200, (
+    # The code doesn't exist in the synthetic DB, so the response is 400
+    # OperationOutcome 'not-found' — the system URI was accepted. (MEDTE-5:
+    # was 200 with the same outcome.) An unrecognised URI would answer 400
+    # with issue code "processing" / "Unrecognized system URI".
+    assert r.status_code == 400, (
         f"$lookup with canonical HCPCS URI returned HTTP {r.status_code}; "
         f"the URI should be recognized. Body: {r.text}"
+    )
+    assert r.json()["issue"][0]["code"] == "not-found", (
+        f"the URI should be recognized, not rejected. Body: {r.text}"
     )

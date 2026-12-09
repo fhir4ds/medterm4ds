@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Extraction no longer codes a lab mention as a medication.** A mention
+  is first searched within its label's categories and, when nothing clears
+  the grade floor, again with no category constraint. Through that second
+  search a lab abbreviation with no lab anchor was coded as the best anchor
+  of any category: "CBC and CMP drawn." coded CMP as the chemotherapy drug
+  cyclophosphamide. The second search now keeps two restrictions: a lab or
+  vital-sign mention cannot resolve to a medication or drug-class anchor, and
+  an immunization mention cannot resolve to a drug-class anchor. A dose
+  denominator typed as a lab ("m2" in "500 mg/m2") is no longer coded as a
+  lab. A mention that needs the second search still resolves through it.
+- **A `Terminology` instance is safe when several threads use it.** The
+  facade holds one database connection, which keeps one result set at a time;
+  overlapping calls used to return rows of another call or raise. Every public
+  method now serves one call at a time per instance (a re-entrant lock owned by
+  the instance: a method may call another of the same instance, and two
+  instances never wait for each other). Callers that need parallel queries
+  still open one instance per thread.
+- **`$lookup` for an unknown code answers HTTP 400.** FHIR R4 shows the
+  case as an error: 400 Bad Request with an OperationOutcome whose issue
+  code is `not-found`. The operation answered 200 with that same
+  OperationOutcome, so a client that branched on the status took a missing
+  code for a hit. The body is unchanged; a batch entry carries the 400 and
+  the outcome in its own response. `$validate-code` is unchanged: there an
+  unknown code is a successful answer of `result=false`.
+
 ## [0.0.16] - 2026-12-02
 
 ### Added
