@@ -106,10 +106,46 @@ def test_a_dose_denominator_read_as_a_lab_is_dropped(text):
     assert [s.text for s in kept] == ["CMP"]
 
 
-@pytest.mark.parametrize("text", ["500 mg/m2", "mg/m2", "1.5 mL/h"])
+@pytest.mark.parametrize("text", ["500 mg/m2", "mg/m2", "1.5 mL/h", "120/80 mmHg", "7.2 g/dL"])
 def test_a_unit_expression_read_as_a_lab_is_dropped(text):
     spans = [ex.FilteredSpan(text=text, entity_type="lab test")]
     assert ex._drop_dose_denominators(spans) == []
+
+
+@pytest.mark.parametrize("label", ["lab test", "panel", "vital sign"])
+@pytest.mark.parametrize(
+    "text",
+    ["PaO2/FiO2", "Hgb/Hct", "Ca/Phos", "Bun/Cr", "IgE/IgG", "Bili/Alb", "inr/pt", "In/Hg",
+     "Hgb 7.2 g/dL", "Phos 3.1 mg/dL", "Trop 0.05 ng/mL", "BP 120/80", "CBC/CMP"],
+)
+def test_a_measurement_that_contains_a_slash_is_kept(label, text):
+    spans = [ex.FilteredSpan(text=text, entity_type=label)]
+    assert ex._drop_dose_denominators(spans) == spans
+
+
+# -- conjunction parts ----------------------------------------------------------------
+
+ATC_CLASS = _result("VAL-DRUGCLASS-ATC-M05BC", "ATC", "M05BC", "Bone morphogenetic proteins", 1.0, "exact")
+
+
+def test_a_conjunction_part_takes_no_medication_from_the_fallback():
+    lab = ex.FilteredSpan(text="CBC and CMP", entity_type="lab test")
+    assert ex._fallback_refuses(lab, None, None, CYCLOPHOSPHAMIDE)
+    assert not ex._fallback_refuses(lab, None, ["lab"], CYCLOPHOSPHAMIDE), "the constrained attempt"
+    assert not ex._fallback_refuses(lab, None, None, PANEL)
+    assert not ex._fallback_refuses(lab, {"VAL-MED-"}, None, CYCLOPHOSPHAMIDE), "explicit result_types"
+    shot = ex.FilteredSpan(text="BMP", entity_type="immunization")
+    assert ex._fallback_refuses(shot, None, None, ATC_CLASS)
+    assert not ex._fallback_refuses(shot, None, None, METFORMIN)
+
+
+def test_every_conjunction_split_site_consults_the_rule():
+    # Three sites select a split part inline (canonical single-text, legacy,
+    # canonical pooled batch); each must apply the fallback rule.
+    import inspect
+
+    source = inspect.getsource(ex)
+    assert source.count("if _fallback_refuses(span, result_type_prefixes, part_rt, r):") == 3
 
 
 def test_an_immunization_label_never_takes_a_drug_class_from_the_fallback():

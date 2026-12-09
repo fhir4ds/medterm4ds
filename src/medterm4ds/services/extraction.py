@@ -1756,23 +1756,30 @@ def _drop_unsearchable(spans: list[FilteredSpan]) -> list[FilteredSpan]:
     return [s for s in spans if len(s.text.strip()) <= MAX_QUERY_CHARS]
 
 
-# A dose denominator or a unit expression typed as a lab or a vital sign:
-# "m2", "mg/m2", or the whole "500 mg/m2". A search for it lands on an
-# unrelated short LOINC anchor ("mg/m2" was coded as the anchor "M1").
+# A dose or a unit expression typed as a lab or a vital sign: "m2", the
+# denominator of "500 mg/m2", or the whole "500 mg/m2". A search for it lands
+# on an unrelated short LOINC anchor ("mg/m2" was coded as the anchor "M1").
+# A span is a unit expression only when EVERY word in it is a unit: a span
+# that also names a measurement ("Hgb 7.2 g/dL", "PaO2/FiO2") is a mention.
 _DOSE_DENOMINATORS = frozenset({"m2", "m²", "m^2"})
-_LEADING_VALUE = re.compile(r"^[\d.,]+\s*")
+_UNITS = frozenset({
+    "mcg", "mg", "g", "kg", "ng", "pg", "ml", "l", "dl", "cl", "iu", "u", "unit", "units",
+    "m", "m2", "m²", "cm", "mm", "h", "hr", "hrs", "hour", "hours", "min", "mins", "sec",
+    "mmol", "meq", "mmhg", "puff", "puffs", "drop", "drops", "gtt", "dose", "actuat",
+})
+_LEADING_VALUE = re.compile(r"^[\d.,/]+\s*")
 _UNIT_TOKEN = re.compile(r"[A-Za-zµμ²^0-9]+")
 
 
 def _is_unit_expression(text: str) -> bool:
     """True for a compound unit such as "mg/m2", with or without the value
-    in front of it. An abbreviation made of capitals ("CBC/CMP") is not one."""
+    in front of it, and for nothing that names a measurement."""
     stripped = _LEADING_VALUE.sub("", text.strip())
     tokens = _UNIT_TOKEN.findall(stripped)
     return (
-        "/" in stripped
+        "/" in text
         and bool(tokens)
-        and all(len(token) <= 5 and not token.isupper() for token in tokens)
+        and all(token.casefold() in _UNITS for token in tokens)
     )
 
 
@@ -1951,6 +1958,39 @@ def _qualifier_ambiguous(chosen, runner_up) -> bool:
     )
 
 
+def _fallback_excluded_prefixes(span: FilteredSpan, result_type_prefixes) -> set[str] | None:
+    """Anchor families the fallback pass of this span may not take.
+
+    The fallback keeps one restriction for two labels. A lab-side label
+    may not take a medication or drug-class anchor: without this it coded a
+    lab abbreviation that has no lab anchor as the best anchor of any
+    category ("CBC and CMP drawn." coded CMP as the medication
+    Cyclophosphamide). The immunization label may not take a drug-class
+    anchor (GLiNER types lab abbreviations as immunizations: "BMP" was coded
+    as the ATC class of bone morphogenetic proteins); its known mislabel of
+    oral drugs reaches medication anchors and is not touched. An explicit
+    caller result_types wins over both (QC-153).
+    """
+    if result_type_prefixes:
+        return None
+    families = _span_effective_families(span)
+    if families and families <= _LAB_SIDE_CATEGORIES:
+        return _categories_to_prefixes(sorted(_MEDICATION_SIDE_CATEGORIES))
+    if families == {"vaccine"}:
+        return _categories_to_prefixes("drug_class")
+    return None
+
+
+def _fallback_refuses(span: FilteredSpan, result_type_prefixes, attempt, result) -> bool:
+    """True when a conjunction-split part's unfiltered attempt (``attempt``
+    is None) reaches an anchor the span's fallback may not take."""
+    if attempt is not None or result_type_prefixes:
+        return False
+    excluded = _fallback_excluded_prefixes(span, result_type_prefixes)
+    canonical_id = getattr(result, "canonical_id", "") or ""
+    return bool(excluded) and any(canonical_id.startswith(p) for p in excluded)
+
+
 def _first_matching_concept(
     span: FilteredSpan,
     results: list,
@@ -1987,22 +2027,7 @@ def _first_matching_concept(
         None if result_type_prefixes
         else _categories_to_prefixes(_span_search_categories(span))
     )
-    # The fallback pass keeps one restriction for two labels. A lab-side
-    # label may not take a medication or drug-class anchor: without this it
-    # coded a lab abbreviation that has no lab anchor as the best anchor of
-    # any category ("CBC and CMP drawn." coded CMP as the medication
-    # Cyclophosphamide). The immunization label may not take a drug-class
-    # anchor (GLiNER types lab abbreviations as immunizations: "BMP" was
-    # coded as the ATC class of bone morphogenetic proteins); its known
-    # mislabel of oral drugs reaches medication anchors and is untouched.
-    # An explicit caller result_types wins over both (QC-153).
-    fallback_excludes = None
-    if not result_type_prefixes:
-        families = _span_effective_families(span)
-        if families and families <= _LAB_SIDE_CATEGORIES:
-            fallback_excludes = _categories_to_prefixes(sorted(_MEDICATION_SIDE_CATEGORIES))
-        elif families == {"vaccine"}:
-            fallback_excludes = _categories_to_prefixes("drug_class")
+    fallback_excludes = _fallback_excluded_prefixes(span, result_type_prefixes)
     # Composed spans never take the unfiltered fallback: a composed phrase may
     # only resolve within its label's categories (same result_type — iteration
     # (c) lesson: label-only constraints reintroduced type drift on mislabeled
@@ -2691,6 +2716,8 @@ class ExtractionService:
                                     continue
                                 if _GRADE_ORDER.get(r.match_grade, 2) > _GRADE_ORDER.get(grade_threshold, 0):
                                     continue
+                                if _fallback_refuses(span, result_type_prefixes, part_rt, r):
+                                    continue
                                 canonical_id = getattr(r, "canonical_id", "") or ""
                                 combination_members = getattr(r, "combination_members", None) or []
                                 concepts.append(ExtractedConcept(
@@ -2887,6 +2914,8 @@ class ExtractionService:
                                     continue
                                 if _GRADE_ORDER.get(r.match_grade, 2) > _GRADE_ORDER.get(grade_threshold, 0):
                                     continue
+                                if _fallback_refuses(span, result_type_prefixes, part_rt, r):
+                                    continue
                                 canonical_id = getattr(r, "canonical_id", "") or ""
                                 combination_members = getattr(r, "combination_members", None) or []
                                 concepts.append(ExtractedConcept(
@@ -3052,6 +3081,8 @@ class ExtractionService:
                                 if _qualifier_inverted(part, r.display):
                                     continue
                                 if _GRADE_ORDER.get(r.match_grade, 2) > _GRADE_ORDER.get(grade_threshold, 0):
+                                    continue
+                                if _fallback_refuses(span, result_type_prefixes, part_rt, r):
                                     continue
                                 canonical_id = getattr(r, "canonical_id", "") or ""
                                 combination_members = getattr(r, "combination_members", None) or []
