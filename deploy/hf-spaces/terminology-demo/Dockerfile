@@ -51,6 +51,8 @@ ENV MEDTERM4DS_DB=/data/lookup.duckdb \
     DEMO_DB_THREADS=2 \
     DEMO_PROVISION_DATA=true
 
+COPY athena_concept_map.py /app/athena_concept_map.py
+COPY origin_allowlist.py /app/origin_allowlist.py
 COPY demo_app.py /app/demo_app.py
 COPY startup_data.py /app/startup_data.py
 
