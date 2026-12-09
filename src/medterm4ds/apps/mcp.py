@@ -85,8 +85,13 @@ class McpSettings:
 
 
 class McpRuntime:
-    """Owns the configured DuckDB connection and local DuckDB engine."""
+    """Owns the configured DuckDB connection and local DuckDB engine.
 
+    The runtime is not a thread-safe client. Its tools run every call on
+    ``db_executor`` (one worker); code that calls a method of this runtime
+    from several threads must do the same, or open one runtime per thread.
+    The ``Terminology`` facade serialises its own calls; this class does not.
+    """
     def __init__(self, settings: McpSettings):
         self.settings = settings
         self.con = None

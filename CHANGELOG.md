@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A `Terminology` instance is safe when several threads use it.** The
+  facade holds one database connection, which keeps one result set at a time;
+  overlapping calls used to return rows of another call or raise. Every public
+  method now serves one call at a time per instance (a re-entrant lock owned by
+  the instance: a method may call another of the same instance, and two
+  instances never wait for each other). Callers that need parallel queries
+  still open one instance per thread.
 - **`$lookup` for an unknown code answers HTTP 400.** FHIR R4 shows the
   case as an error: 400 Bad Request with an OperationOutcome whose issue
   code is `not-found`. The operation answered 200 with that same
