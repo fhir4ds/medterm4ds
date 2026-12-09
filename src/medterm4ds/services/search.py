@@ -1874,6 +1874,13 @@ class SearchService:
         "posterior pituitary hormones",
     })
 
+    # The one surface where a LAB anchor outranks its drug-family twin on an
+    # equal-score tie (owner ruling, Joel 2026-12-09: "i'd prioritize the
+    # panel for bmp"). Bare "BMP" is the basic metabolic panel; its anchor
+    # and the ATC class of bone morphogenetic proteins embed identically.
+    # Matched by canonical id, so the exception is this anchor alone.
+    LAB_PREFERRED_ANCHORS = frozenset({"VAL-LAB-LOINC-24321-2"})
+
     @classmethod
     def _tie_type_rank(cls, canonical_id: str) -> tuple[int, str]:
         typ = canonical_id.split("-")[1] if "-" in canonical_id else ""
@@ -1907,6 +1914,10 @@ class SearchService:
              class terms in CLASS_PREFERRED_TERMS ('estrogens',
              'belladonna alkaloids', 'posterior pituitary hormones'),
              the DRUGCLASS anchor outranks the ingredient within the tie
+             EXCEPTION (owner ruling, Joel 2026-12-09): the anchors in
+             LAB_PREFERRED_ANCHORS (the basic metabolic panel, for bare
+             "BMP") outrank their drug-family twin; a VAX twin keeps its
+             rank above them
           4. order-only: nothing is dropped, non-tied ordering unchanged;
              both type variants always survive the tie (downstream
              consumers see them all)
@@ -1937,7 +1948,23 @@ class SearchService:
                 in cls.CLASS_PREFERRED_TERMS
                 for r in group
             )
-            if class_preferred:
+            lab_preferred = any(
+                r.canonical_id in cls.LAB_PREFERRED_ANCHORS for r in group
+            )
+            if lab_preferred:
+                # LAB_PREFERRED_ANCHORS first; VAX twins keep their rank
+                # above it (safety-relevant), every other member keeps the
+                # type priority.
+                group = sorted(
+                    group,
+                    key=lambda r: (
+                        0 if r.canonical_id in cls.LAB_PREFERRED_ANCHORS
+                        else (0 if cls._tie_type_rank(r.canonical_id)[0] == 0 else 1),
+                        *cls._tie_type_rank(r.canonical_id),
+                        r.canonical_id,
+                    ),
+                )
+            elif class_preferred:
                 # EV02-QA-02 (run 2): DRUGCLASS first, but keep the type
                 # priority for the non-class members of the group (a VAX
                 # twin must not be demoted below the class anchor).
