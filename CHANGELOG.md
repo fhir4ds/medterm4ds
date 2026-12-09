@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The default terminology release is 2026.12.9.1** (was 2026.11.14.2). It
+  adds bare `CMP` on the comprehensive metabolic panel and bare `BMP` on the
+  basic metabolic panel. The encoder space and the render policy are
+  unchanged, so no other artifact moves. Set
+  `MEDTERM4DS_TERMINOLOGY_RELEASE` to stay on the previous release.
+
 ## [0.0.16] - 2026-12-02
 
 ### Added

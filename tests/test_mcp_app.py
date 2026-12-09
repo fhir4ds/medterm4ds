@@ -947,10 +947,11 @@ class TestEv08ExplorerCorners:
 
     def test_health_terminology_pin_reflects_current_release_ev08explorer(self):
         """The terminology release default advertised by health() is the
-        current canonical release (2026.11.14.2 per repo state)."""
+        current published release (2026.12.9.1: bare CMP and BMP on the
+        metabolic panels)."""
         from medterm4ds.core.terminology import DEFAULT_TERMINOLOGY_RELEASE
 
-        assert DEFAULT_TERMINOLOGY_RELEASE == "2026.11.14.2"
+        assert DEFAULT_TERMINOLOGY_RELEASE == "2026.12.9.1"
 
 
 # =============================================================================
