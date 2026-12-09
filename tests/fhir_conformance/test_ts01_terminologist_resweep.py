@@ -265,11 +265,16 @@ class TestLens2CrossEndpointUriConsistency:
             params={"system": alias, "code": "NONEXISTENT_T21"},
         )
         # The code doesn't exist in the synthetic DB, but the URI was
-        # recognized → 200 OperationOutcome 'not-found' (NOT 400 'unknown
-        # system URI'). A 400 here would mean the alias isn't recognized.
-        assert r.status_code == 200, (
+        # recognized → OperationOutcome issue code 'not-found'. MEDTE-5: it
+        # is now a 400 (was 200); an unrecognized alias would give issue
+        # code 'processing' ("Unrecognized system URI").
+        assert r.status_code == 400, (
             f"$lookup with alias {alias!r} for {source} returned HTTP "
             f"{r.status_code} — the alias should be recognized. Body: {r.text}"
+        )
+        assert r.json()["issue"][0]["code"] == "not-found", (
+            f"alias {alias!r} for {source} should be recognized, not "
+            f"rejected. Body: {r.text}"
         )
 
 

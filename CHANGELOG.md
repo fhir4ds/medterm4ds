@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`$lookup` for an unknown code answers HTTP 400.** FHIR R4 shows the
+  case as an error: 400 Bad Request with an OperationOutcome whose issue
+  code is `not-found`. The operation answered 200 with that same
+  OperationOutcome, so a client that branched on the status took a missing
+  code for a hit. The body is unchanged; a batch entry carries the 400 and
+  the outcome in its own response. `$validate-code` is unchanged: there an
+  unknown code is a successful answer of `result=false`.
+
 ## [0.0.16] - 2026-12-02
 
 ### Added

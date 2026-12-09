@@ -547,7 +547,9 @@ def test_e60_lookup_one_char_code_no_500(fhir_client):
         "/fhir/CodeSystem/$lookup",
         params={"system": "http://snomed.info/sct", "code": "X"},
     )
-    assert r.status_code in (200, 404), f"1-char code → {r.status_code}"
+    # MEDTE-5: an unknown code answers 400 + issue code not-found (was 200).
+    assert r.status_code == 400, f"1-char code → {r.status_code}"
+    assert r.json()["issue"][0]["code"] == "not-found"
 
 
 def test_e61_lookup_long_code_no_500(fhir_client):
@@ -559,10 +561,12 @@ def test_e61_lookup_long_code_no_500(fhir_client):
         "/fhir/CodeSystem/$lookup",
         params={"system": "http://snomed.info/sct", "code": long_code},
     )
-    # Expect 404 OperationOutcome; accept 200 (unlikely); reject 5xx.
-    assert r.status_code in (200, 404), (
-        f"long code → {r.status_code}; expected 2xx/4xx, NOT 5xx. body={r.text[:200]}"
+    # MEDTE-5: an unknown code answers 400 + issue code not-found (was 200).
+    assert r.status_code == 400, (
+        f"long code → {r.status_code}; expected 400 not-found, NOT 5xx. "
+        f"body={r.text[:200]}"
     )
+    assert r.json()["issue"][0]["code"] == "not-found"
 
 
 def test_e62_lookup_code_with_special_chars_no_500(fhir_client):
@@ -572,7 +576,9 @@ def test_e62_lookup_code_with_special_chars_no_500(fhir_client):
         "/fhir/CodeSystem/$lookup",
         params={"system": "http://snomed.info/sct", "code": "code with spaces & special?chars=1"},
     )
-    assert r.status_code in (200, 404)
+    # MEDTE-5: an unknown code answers 400 + issue code not-found (was 200).
+    assert r.status_code == 400
+    assert r.json()["issue"][0]["code"] == "not-found"
 
 
 def test_e63_lookup_code_with_embedded_uri_no_500(fhir_client):
@@ -586,7 +592,9 @@ def test_e63_lookup_code_with_embedded_uri_no_500(fhir_client):
             "code": "http://example.com/some/code",
         },
     )
-    assert r.status_code in (200, 404)
+    # MEDTE-5: an unknown code answers 400 + issue code not-found (was 200).
+    assert r.status_code == 400
+    assert r.json()["issue"][0]["code"] == "not-found"
 
 
 # ---------------------------------------------------------------------------
@@ -681,12 +689,17 @@ def test_e80_lookup_on_all_advertised_systems(fhir_client):
             "/fhir/CodeSystem/$lookup",
             params={"system": uri, "code": code},
         )
-        assert r.status_code in (200, 404), (
+        # MEDTE-5: an unseeded code answers 400 + OperationOutcome issue code
+        # not-found (was 200); an unrecognised system URI would give "processing".
+        expected_status = 200 if source in seeded_codes else 400
+        assert r.status_code == expected_status, (
             f"$lookup {source} ({uri}) → {r.status_code}; expected 200 (seeded) "
-            f"or 404 OperationOutcome (not seeded). Body: {r.text[:200]}"
+            f"or 400 OperationOutcome not-found (not seeded). Body: {r.text[:200]}"
         )
         body = r.json()
         assert body.get("resourceType") in ("Parameters", "OperationOutcome")
+        if expected_status == 400:
+            assert body["issue"][0]["code"] == "not-found"
 
 
 def test_e81_capabilitystatement_advertises_all_8_systems(fhir_client):

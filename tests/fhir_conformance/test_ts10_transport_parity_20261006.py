@@ -323,7 +323,8 @@ class TestTransportParityControls:
                 ],
             },
         )
-        assert r.status_code == 200
+        # MEDTE-5: miss encodes as 400 + not-found OperationOutcome (was 200).
+        assert r.status_code == 400
         assert r.json()["resourceType"] == "OperationOutcome"
         assert any(
             i.get("code") == "not-found"
