@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Bare "BMP" returns the basic metabolic panel first.** The abbreviation
+  is on both the lab panel and the ATC class of bone morphogenetic proteins,
+  which tie on score; the tie rule used to put the drug class first. For this
+  one surface the panel now comes first, with the drug class still returned
+  right after it. Every other tie keeps the existing type priority.
+- **The default terminology release is 2026.12.9.1** (was 2026.11.14.2). It
+  adds bare `CMP` on the comprehensive metabolic panel and bare `BMP` on the
+  basic metabolic panel. The encoder space and the render policy are
+  unchanged, so no other artifact moves. Set
+  `MEDTERM4DS_TERMINOLOGY_RELEASE` to stay on the previous release.
+
 ## [0.0.16] - 2026-12-02
 
 ### Added
