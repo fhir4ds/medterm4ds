@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Extraction no longer codes a lab mention as a medication.** A mention
+  is first searched within its label's categories and, when nothing clears
+  the grade floor, again with no category constraint. Through that second
+  search a lab abbreviation with no lab anchor was coded as the best anchor
+  of any category: "CBC and CMP drawn." coded CMP as the chemotherapy drug
+  cyclophosphamide. The second search now keeps two restrictions: a lab or
+  vital-sign mention cannot resolve to a medication or drug-class anchor, and
+  an immunization mention cannot resolve to a drug-class anchor. A dose
+  denominator typed as a lab ("m2" in "500 mg/m2") is no longer coded as a
+  lab. A mention that needs the second search still resolves through it.
 - **A `Terminology` instance is safe when several threads use it.** The
   facade holds one database connection, which keeps one result set at a time;
   overlapping calls used to return rows of another call or raise. Every public
