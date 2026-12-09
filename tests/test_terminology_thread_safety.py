@@ -231,3 +231,27 @@ def test_an_instance_over_a_non_local_engine_keeps_concurrent_calls():
         thread.join(timeout=10)
     assert not errors
     assert engine.met.is_set(), "calls on a remote-style engine were queued"
+
+
+def test_an_instance_built_without_init_gets_its_lock_on_the_first_call():
+    # Tests and callers build a Terminology with object.__new__ to reach the
+    # facade without a database; the first call must not fail on the lock.
+    instance = object.__new__(Terminology)
+    instance.engine = _OneSlotEngine()
+    results: list = []
+    errors: list = []
+    threads = [threading.Thread(target=_lookups(instance, f"T{t}-", 25, results, errors)) for t in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not errors
+    assert all(requested == answered for requested, answered in results)
+    assert instance.engine.peak == 1
+
+
+def test_an_instance_built_without_init_over_a_remote_engine_gets_no_lock():
+    instance = object.__new__(Terminology)
+    instance.engine = _RemoteLikeEngine()
+    assert instance.source_stats() == []
+    assert instance._call_lock is None

@@ -72,12 +72,29 @@ def _one_call_at_a_time(func):
     @functools.wraps(func)
     def call(self, *args, **kwargs):
         lock = self._call_lock
+        if lock is _LOCK_UNSET:
+            lock = _make_call_lock(self)
         if lock is None:
             return func(self, *args, **kwargs)
         with lock:
             return func(self, *args, **kwargs)
 
     return call
+
+
+# An instance built without running ``__init__`` (``object.__new__``) has no
+# lock yet; the first call makes it. ``None`` means "no lock", a remote engine.
+_LOCK_UNSET = object()
+_LOCK_INIT = threading.Lock()
+
+
+def _make_call_lock(instance: Terminology) -> threading.RLock | None:
+    with _LOCK_INIT:
+        if instance._call_lock is _LOCK_UNSET:
+            instance._call_lock = (
+                None if isinstance(instance.engine, RemoteApiEngine) else threading.RLock()
+            )
+        return instance._call_lock
 
 
 class Terminology:
@@ -100,6 +117,9 @@ class Terminology:
     FHIR servers use (``apps/_asyncutil.run_db``). The lock covers the facade
     only: an engine passed to threads directly is still one connection.
     """
+
+    # Not set until the first call on an instance built without ``__init__``.
+    _call_lock: Any = _LOCK_UNSET
 
     def __init__(self, engine: TerminologyEngine, *, connection: Any | None = None):
         self.engine = engine
