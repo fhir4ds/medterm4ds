@@ -9,7 +9,7 @@ ConceptMap/$translate, resource-level reads, …) is served as-is.
 The wrapper adds ONLY deployment concerns:
 
   - ORIGIN ALLOW-LIST: requests carrying an Origin header are refused with
-    403 unless the origin is allow-listed (DEMO_ALLOWED_ORIGINS, explicit
+    403 unless the origin is allow-listed (DEMO_ALLOWED_ORIGINS, exact
     list — no wildcards). Requests without Origin (curl, servers, HF
     probes) pass but are rate-limited. NOTE: Origin is browser-supplied
     and trivially spoofed — this is a speed bump against other sites'
@@ -49,6 +49,7 @@ from typing import Any
 import athena_concept_map as _athena_map
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
+from origin_allowlist import is_allowed, parse_allowed_origins
 
 from medterm4ds import __version__, create_fhir_app
 from medterm4ds.apps.fhir_api import FhirApiSettings
@@ -86,17 +87,16 @@ DB_PATH = os.getenv("MEDTERM4DS_DB", "/data/lookup.duckdb")
 CACHE_DIR = os.getenv("MEDTERM4DS_CACHE_DIR", "/data/cache")
 MEMORY_PROFILE = os.getenv("MEDTERM4DS_MEMORY_PROFILE", "low")
 DB_THREADS = int(os.getenv("DEMO_DB_THREADS", "2"))
-ALLOWED_ORIGINS = tuple(
-    o.strip()
-    for o in os.getenv(
-        "DEMO_ALLOWED_ORIGINS",
-        "https://terminology.fhir4ds.com,https://fhir4ds.com,https://www.fhir4ds.com,"
-        "http://localhost:3000,http://127.0.0.1:3000,"
-        "http://localhost:3001,http://127.0.0.1:3001,"
-        "http://localhost:46201,https://localhost:46201,https://fhir4ds.github.io",
-    ).split(",")
-    if o.strip()
-)
+# DEMO_ALLOWED_ORIGINS: exact origins or port ranges (origin_allowlist.py).
+# A malformed entry stops the Space at start.
+ALLOWED_RULES = parse_allowed_origins(os.getenv("DEMO_ALLOWED_ORIGINS"))
+ALLOWED_ORIGINS = tuple(rule.text for rule in ALLOWED_RULES)
+
+
+def origin_is_allowed(origin: str | None) -> bool:
+    return is_allowed(ALLOWED_RULES, origin)
+
+
 RATE_LIMIT_PER_MINUTE = int(os.getenv("DEMO_RATE_LIMIT_PER_MINUTE", "30"))
 MAX_REQUEST_BODY_BYTES = 1_000_000
 
@@ -289,7 +289,7 @@ async def origin_allowlist_and_rate_limit(request: Request, call_next):
     #    spoofed — this is a speed bump against other sites' browsers,
     #    NOT authentication.
     origin = request.headers.get("origin")
-    if origin is not None and origin not in ALLOWED_ORIGINS:
+    if origin is not None and not origin_is_allowed(origin):
         # Spec-correct refusal: 403 with NO access-control-allow-origin
         # (absence IS the refusal). NOTE (verified live): the hf.space
         # platform edge nonetheless injects an echoed ACAO onto this
@@ -302,7 +302,7 @@ async def origin_allowlist_and_rate_limit(request: Request, call_next):
         # that into an immediately diagnosable allowlist refusal.
         return JSONResponse(
             status_code=403,
-            headers={"X-Allowlist-Expected": f"{len(ALLOWED_ORIGINS)} origins"},
+            headers={"X-Allowlist-Expected": f"{len(ALLOWED_ORIGINS)} origins/ranges"},
             content={"detail": f"Origin {origin!r} is not allowed to call this demo API."},
         )
 
@@ -353,7 +353,7 @@ async def origin_allowlist_and_rate_limit(request: Request, call_next):
     # CORS headers only for allow-listed origins, so the browser page can
     # read responses.
     response = await call_next(request)
-    if origin is not None and origin in ALLOWED_ORIGINS:
+    if origin is not None and origin_is_allowed(origin):
         response.headers["Access-Control-Allow-Origin"] = origin
         # A browser client of the concept map reads these (duckdb-wasm checks
         # the file's length and validators its checksum).
@@ -368,7 +368,7 @@ async def origin_allowlist_and_rate_limit(request: Request, call_next):
 async def preflight(rest_of_path: str, request: Request):
     """Explicit CORS preflight. Cheap: no engine, model or DB touch."""
     origin = request.headers.get("origin")
-    if origin is None or origin not in ALLOWED_ORIGINS:
+    if origin is None or not origin_is_allowed(origin):
         return JSONResponse(status_code=403, content={"detail": "Origin not allowed."})
     return Response(
         status_code=204,
@@ -551,7 +551,7 @@ if __name__ == "__main__":
 
     print(
         "terminology-demo starting — native FHIR R4 API (create_fhir_app) "
-        f"+ demo wrapper; allowed origins (explicit list, DEMO_ALLOWED_ORIGINS): "
+        f"+ demo wrapper; allowed origins (exact entries or port ranges, DEMO_ALLOWED_ORIGINS): "
         f"{', '.join(ALLOWED_ORIGINS) or '(none)'}; "
         f"rate limit {RATE_LIMIT_PER_MINUTE}/min per IP"
     )
