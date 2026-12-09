@@ -66,6 +66,8 @@ def test_unknown_code_in_xml_is_a_not_found_error(client):
 def test_unknown_system_stays_a_400(client):
     r = client.get("/fhir/CodeSystem/$lookup", params={"system": "http://example.org/nope", "code": KNOWN})
     assert r.status_code == 400 and r.json()["resourceType"] == "OperationOutcome"
+    # told from an unknown code by the issue code
+    assert r.json()["issue"][0]["code"] == "processing"
 
 
 def test_known_code_is_unchanged(client):

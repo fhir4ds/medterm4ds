@@ -19,6 +19,7 @@ import pytest
 
 from medterm4ds.client import Terminology
 from medterm4ds.core.models import CodeInfo, CodeRef
+from medterm4ds.engines.api.engine import RemoteApiEngine
 
 
 def _info(code: str) -> CodeInfo:
@@ -191,3 +192,42 @@ def test_public_methods_carry_the_serialisation(method):
     instance = Terminology(_OneSlotEngine())
     for name in public:
         assert getattr(instance, name).__wrapped__ is not None, f"{name} is not serialised"
+
+
+
+class _RemoteLikeEngine(RemoteApiEngine):
+    """Answers over HTTP like its base, with no shared state: its calls must
+    overlap. Built without the base initialiser, so no transport is made."""
+
+    def __init__(self) -> None:
+        self.barrier = threading.Barrier(2, timeout=3)
+        self.met = threading.Event()
+
+    def get_source_stats(self, *args, **kwargs):
+        try:
+            self.barrier.wait()
+            self.met.set()
+        except threading.BrokenBarrierError:
+            pass
+        return []
+
+
+def test_an_instance_over_a_non_local_engine_keeps_concurrent_calls():
+    engine = _RemoteLikeEngine()
+    instance = Terminology(engine)
+    assert instance._call_lock is None
+    errors = []
+
+    def call() -> None:
+        try:
+            instance.source_stats()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=call) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    assert engine.met.is_set(), "calls on a remote-style engine were queued"

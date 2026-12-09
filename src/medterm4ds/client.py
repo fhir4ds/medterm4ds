@@ -60,16 +60,21 @@ def _as_source_list(sources):
 def _one_call_at_a_time(func):
     """Serve one call at a time on the instance it is called on.
 
-    A ``Terminology`` holds one database connection, and a connection keeps
-    one result set at a time: two calls in flight together return rows of
-    each other or raise. The lock is a re-entrant lock owned per instance,
-    so a public method may call another public method of the same instance,
-    and two instances never wait for each other.
+    A ``Terminology`` over a local engine holds one database connection, and
+    a connection keeps one result set at a time: two calls in flight together
+    return rows of each other or raise. The lock is a re-entrant lock owned
+    per instance, so a public method may call another public method of the
+    same instance, and two instances never wait for each other. A remote
+    engine answers over HTTP and has no shared state: its calls stay
+    concurrent.
     """
 
     @functools.wraps(func)
     def call(self, *args, **kwargs):
-        with self._call_lock:
+        lock = self._call_lock
+        if lock is None:
+            return func(self, *args, **kwargs)
+        with lock:
             return func(self, *args, **kwargs)
 
     return call
@@ -99,7 +104,10 @@ class Terminology:
     def __init__(self, engine: TerminologyEngine, *, connection: Any | None = None):
         self.engine = engine
         self._connection = connection
-        self._call_lock = threading.RLock()
+        # One lock per instance, except over a remote engine: that one
+        # answers over HTTP and shares no state, and without a lock the
+        # instance can still be pickled or copied.
+        self._call_lock = None if isinstance(engine, RemoteApiEngine) else threading.RLock()
 
     @_one_call_at_a_time
     def close(self) -> None:
