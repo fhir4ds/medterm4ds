@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Collection
 from datetime import date, datetime, timezone
 from typing import Any
@@ -34,6 +35,8 @@ MATCH_GRADE_EXTENSION_URL = "http://fhir4ds.org/fhir/StructureDefinition/match-g
 CANONICAL_ID_EXTENSION_URL = "http://medterm4ds.org/fhir/StructureDefinition/canonical-id"
 CANONICAL_RESULT_TYPE_EXTENSION_URL = "http://medterm4ds.org/fhir/StructureDefinition/canonical-result-type"
 CANONICAL_COMBINATION_MEMBERS_EXTENSION_URL = "http://medterm4ds.org/fhir/StructureDefinition/canonical-combination-members"
+
+logger = logging.getLogger(__name__)
 
 
 def _param(name: str, value: Any, type_name: str = "valueString") -> dict[str, Any]:
@@ -71,16 +74,30 @@ def build_parameters_lookup(
         _param("display", code_info.name or code_info.code.code),
         _param("abstract", False, "valueBoolean"),
     ]
+    # Each property code appears once. ``properties`` holds the engine's
+    # value for cui/tty/aui; a custom property of the same code does not
+    # add a second part — the engine's value wins, because it describes the
+    # atom the ``display`` parameter was taken from (EV5642-1: an artifact
+    # ``tty`` used to be appended next to the engine's).
+    properties: dict[str, str] = {}
     if code_info.cui:
-        params.append(_property_param("cui", code_info.cui))
+        properties["cui"] = code_info.cui
     if code_info.tty:
-        params.append(_property_param("tty", code_info.tty))
+        properties["tty"] = code_info.tty
     if code_info.aui:
-        params.append(_property_param("aui", code_info.aui))
-    if custom_properties:
-        for key, val in custom_properties.items():
-            if val is not None:
-                params.append(_property_param(key, val))
+        properties["aui"] = code_info.aui
+    for key, val in (custom_properties or {}).items():
+        if val is None:
+            continue
+        if key in properties and properties[key] != str(val):
+            logger.warning(
+                "build_parameters_lookup: custom property %r=%r dropped; the "
+                "engine's value %r is emitted", key, val, properties[key],
+            )
+            continue
+        properties.setdefault(key, str(val))
+    for key, val in properties.items():
+        params.append(_property_param(key, val))
     return {"resourceType": "Parameters", "parameter": params}
 
 

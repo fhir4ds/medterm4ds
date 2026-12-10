@@ -40,6 +40,7 @@ from medterm4ds.core.models import CodeRef
 from medterm4ds.core.paths import DEFAULT_FHIR4PX_BASELINE_DIR, cache_dir, env_pin
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.engines.fhir import (
+    _SAB_LABEL_TO_SOURCE,
     PSEUDO_SYSTEM_SOURCES,
     SYSTEM_TO_FHIR_URI,
     canonical_system_uri,
@@ -1046,11 +1047,13 @@ class _PatientFriendlyCache:
     def load(self, db_path: Path) -> dict[str, Any]:
         """Load patient_friendly JSONs. Returns a summary dict for the banner.
 
-        The source tuple covers every artifact shipped under
-        ``reports/fhir4px/patient_friendly_<source>.json``. CR-009/021: this
-        list previously omitted cpt/hcpcs/icd10pcs even though those JSONs
-        exist, silently disabling patient-friendly enrichment for three
-        code systems on the $lookup surface.
+        One slot per registered code system (``SYSTEM_TO_FHIR_URI``) and per
+        artifact label (``_SAB_LABEL_TO_SOURCE``), so a source added to the
+        registry is loaded or reported missing. CR-009/021: a hand-kept list
+        omitted cpt/hcpcs/icd10pcs whose JSONs exist; EV5643-2: it then
+        omitted ATC/ICD10/ICD9CM/NDC, whose artifacts were invisible.
+        A file is stored under the source its name means: the artifacts
+        write ``icd10`` for ICD-10-CM (QA-043, architect QC-01).
         """
         # AMUX-44: env var -> cache-derived reports root -> loud WARNING when
         # missing (the historical /mnt/d default silently disabled patient-
@@ -1067,19 +1070,25 @@ class _PatientFriendlyCache:
                 "patient_friendly_<source>.json to enable it.",
                 baseline,
             )
-        sources = (
-            "snomedct_us", "rxnorm", "icd10cm", "icd10pcs",
-            "lnc", "cpt", "hcpcs", "cvx",
-        )
-        loaded: list[str] = []
-        missing: list[str] = []
+        sources = _patient_friendly_artifact_names()
+        # Ordered sets: the source a file serves (icd10cm for the icd10
+        # label) is what is reported, and two files can serve one source.
+        loaded_by_source: dict[str, None] = {}
+        missing_by_source: dict[str, None] = {}
         for source_lower in sources:
+            served = _SAB_LABEL_TO_SOURCE.get(
+                source_lower, source_lower.upper()
+            ).lower()
             json_path = baseline / f"patient_friendly_{source_lower}.json"
             if json_path.exists():
                 try:
                     with json_path.open() as f:
                         data = json.load(f)
-                except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+                except (
+                    json.JSONDecodeError, UnicodeDecodeError, OSError, RecursionError,
+                ) as exc:
+                    # EV5642-4: nesting past the recursion limit is as
+                    # unreadable a file as a truncated one.
                     # CR-004/CR-015: this failure degrades $lookup output
                     # (no patient-friendly custom properties for this source).
                     # GLOBAL_RULES "Silent Fallbacks" requires WARNING+ for
@@ -1091,7 +1100,7 @@ class _PatientFriendlyCache:
                         "Re-generate the artifact to restore enrichment.",
                         json_path, type(exc).__name__, exc, source_lower,
                     )
-                    missing.append(source_lower)
+                    missing_by_source[served] = None
                     continue
                 if not isinstance(data, dict):
                     # EV1510-1: valid JSON that is not a code -> entry object.
@@ -1104,19 +1113,27 @@ class _PatientFriendlyCache:
                         "artifact to restore enrichment.",
                         json_path, type(data).__name__, source_lower,
                     )
-                    missing.append(source_lower)
+                    missing_by_source[served] = None
                     continue
-                self._data[source_lower] = data
-                loaded.append(source_lower)
+                self._data[served] = data
+                loaded_by_source[served] = None
             else:
-                missing.append(source_lower)
+                missing_by_source[served] = None
+        loaded = list(loaded_by_source)
+        missing = list(missing_by_source)
         return {"loaded": loaded, "missing": missing, "dir": str(baseline)}
-
-
 
     def get(self, source: str, code: str) -> dict[str, Any] | None:
         """Look up pre-computed patient-friendly data for a code."""
         return self._data.get(source.lower(), {}).get(code)
+
+
+def _patient_friendly_artifact_names() -> tuple[str, ...]:
+    """The ``patient_friendly_<name>.json`` files the loader looks for."""
+    names = {source.lower() for source in SYSTEM_TO_FHIR_URI} - {
+        source.lower() for source in PSEUDO_SYSTEM_SOURCES
+    }
+    return tuple(sorted(names | set(_SAB_LABEL_TO_SOURCE)))
 
 
 _PF_STRING_FIELDS = ("name", "match_type", "canonical_code", "canonical_system", "tty")
@@ -3486,7 +3503,11 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             (CS-01 SKEPTIC QA-043; HISTORIAN QA-044 added the WARNING log
             on translation failure).
           * ``tty`` (code) — raw UMLS term-type vocabulary (e.g. ``PT``,
-            ``SCD``, ``LN``) of the resolved atom.
+            ``SCD``, ``LN``) of the resolved atom. The artifact carries a
+            ``tty`` too, but it is not emitted: it describes the atom of the
+            patient-friendly crosswalk, not the one ``display`` came from,
+            and a property code appears once (EV5642-1). A value that
+            differs from the engine's is logged at WARNING.
         """
         source = fhir_uri_to_system(system_uri)
         if source is None:
@@ -3542,8 +3563,13 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             )
             pf = None
         if isinstance(pf, dict):
-            custom_props["patient-friendly"] = pf.get("name")
-            custom_props["match-type"] = pf.get("match_type")
+            # EV5642-3: an empty string is a missing value, like the null
+            # ``_malformed_patient_friendly_entry`` admits — it is not a
+            # property with an empty value.
+            if pf.get("name"):
+                custom_props["patient-friendly"] = pf["name"]
+            if pf.get("match_type"):
+                custom_props["match-type"] = pf["match_type"]
             if pf.get("canonical_code"):
                 custom_props["canonical-code"] = pf.get("canonical_code")
                 # Translate the raw UMLS SAB label (e.g. "icd10") stored in the

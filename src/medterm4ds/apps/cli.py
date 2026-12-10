@@ -64,6 +64,7 @@ from medterm4ds.services.inventory import (
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.optimize import optimize_codes
+from medterm4ds.services.patient_friendly import MAX_PATIENT_FRIENDLY_DEPTH
 from medterm4ds.services.resolution import ALLOWED_RESOLVE_MODES, resolve_codes
 from medterm4ds.services.search import CANONICAL_RESULT_TYPES, SEARCH_CATEGORIES
 
@@ -588,7 +589,7 @@ def _add_patient_friendly_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--batch-size", type=_positive_int, default=5000, help="Codes per resolution batch (default: 5000).")
     parser.add_argument("--fetch-size", type=_positive_int, default=10_000, help="Rows fetched per source-code scan (default: 10000).")
-    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
+    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5, at most 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
     parser.add_argument("--limit", type=_positive_int, default=None, help="Optional total code limit (must be >= 1).")
     parser.add_argument(
         "--no-prepare-cache",
@@ -769,7 +770,7 @@ def _add_bulk_hierarchy_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_bulk_patient_friendly_args(parser: argparse.ArgumentParser) -> None:
     _add_bulk_record_args(parser)
-    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
+    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5, at most 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
 
 
 def _add_lookup_args(parser: argparse.ArgumentParser) -> None:
@@ -1117,7 +1118,11 @@ def _add_data_verify_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _validate_cli_max_depth(
-    args: argparse.Namespace, *, warn_on_zero: bool = False, min_depth: int = 0
+    args: argparse.Namespace,
+    *,
+    warn_on_zero: bool = False,
+    min_depth: int = 0,
+    max_value: int | None = None,
 ) -> None:
     # QC-079/QC-083/QC-084/QC-085 (MEDIUM): pre-fix, ``--max-depth -5`` on
     # ``conceptmap mapping`` raised a raw Python traceback (ValueError from
@@ -1139,6 +1144,10 @@ def _validate_cli_max_depth(
     # write_checkpointed_rows AFTER a 0-byte output artifact existed (the
     # QC-377 validate-before-filesystem family). Patient-friendly keeps 0
     # ("no hierarchy walk"); mapping keeps 0 ("no ancestor walk").
+    #
+    # EV5644-1 (MEDIUM): ``max_value`` is the service's own bound
+    # (MAX_PATIENT_FRIENDLY_DEPTH); the patient-friendly surfaces pass it so
+    # the bound is refused here, before the DB or any artifact.
     max_depth = getattr(args, "max_depth", None)
     if max_depth is None:
         return
@@ -1153,18 +1162,24 @@ def _validate_cli_max_depth(
             f"Error: max_depth must be at least {min_depth} "
             f"for this command (got {max_depth})"
         )
+    if max_value is not None and max_depth > max_value:
+        raise SystemExit(
+            f"Error: --max-depth must be at most {max_value} for this "
+            f"command (got {max_depth})"
+        )
     if max_depth == 0 and warn_on_zero:
         # patient_friendly surface: max_depth=0 silently skips the broader
         # walk (the hierarchy fallback). The service logs a WARNING, but for the CLI
         # bulk path the WARNING may be missed — surface it on stderr too so
         # operators building conceptmap exports see the degraded run. The
-        # RxNorm group/ingredient ladder does not read max_depth and still
-        # answers (QC-04 EV1511-1).
+        # matches that do not read max_depth still answer (QC-04 EV1511-1,
+        # EV5643-4).
         import sys
         print(
             "Warning: --max-depth 0 skips the broader walk (hierarchy "
-            "fallback); only exact/same_cui matches and the RxNorm "
-            "group/ingredient ladder will be returned.",
+            "fallback); still returned are exact/same_cui matches, the "
+            "RxNorm group/ingredient ladder, LOINC first_axis matches and "
+            "CVX cvx_group matches.",
             file=sys.stderr,
         )
 
@@ -1196,7 +1211,9 @@ def run_patient_friendly_conceptmap(args: argparse.Namespace) -> int:
 
     # QC-079/QC-083: validate max_depth before opening the DB / running the
     # query so invalid values exit cleanly without partial output.
-    _validate_cli_max_depth(args, warn_on_zero=True)
+    _validate_cli_max_depth(
+        args, warn_on_zero=True, max_value=MAX_PATIENT_FRIENDLY_DEPTH
+    )
 
     db_path = _require_db_file(Path(args.db))
 
@@ -1479,6 +1496,7 @@ def run_bulk_patient_friendly(args: argparse.Namespace) -> int:
         cache_sources=sources,
         command="bulk patient-friendly",
         allow_resume=True,
+        max_depth_limit=MAX_PATIENT_FRIENDLY_DEPTH,
         row_factory=lambda codes, engine: iter_patient_friendly_bulk(
             codes,
             engine=engine,
@@ -2528,6 +2546,7 @@ def _run_bulk_record_export(
     row_factory,
     allow_resume: bool,
     metadata: dict[str, object] | None = None,
+    max_depth_limit: int | None = None,
 ) -> int:
     try:
         import duckdb
@@ -2546,7 +2565,7 @@ def _run_bulk_record_export(
     # sidecar behind. run_patient_friendly_conceptmap /
     # run_mapping_conceptmap already validated (cli.py:842/961); the four
     # run_bulk_* wrappers all route through here.
-    _validate_cli_max_depth(args)
+    _validate_cli_max_depth(args, max_value=max_depth_limit)
 
     db_path = _require_db_file(Path(args.db))
 
@@ -2579,6 +2598,19 @@ def _run_bulk_record_export(
                     "resuming after "
                     f"{resume_position.last_code.source}:{resume_position.last_code.code} "
                     f"({resume_position.rows:,} existing rows)"
+                )
+
+        # EV5643-3 (QC-377 family): an explicitly named source that has no
+        # active code in this database is a wrong name, not an empty export.
+        # Say so before any output or checkpoint file exists.
+        if sources is not None:
+            counts = count_source_codes(con, sources)
+            absent = [source for source in sources if not counts.get(source)]
+            if absent:
+                raise SystemExit(
+                    f"Error: source(s) {', '.join(absent)} have no active "
+                    "codes in this database. Use `medterm4ds sources --db "
+                    f"{db_path}` to list the vocabularies it carries."
                 )
 
         engine = LocalDuckDBEngine(
