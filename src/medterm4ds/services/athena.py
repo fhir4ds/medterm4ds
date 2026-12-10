@@ -63,15 +63,16 @@ ATHENA_VOCAB_TO_FHIR: dict[str, str] = {
 # consumers filtering equivalence=equal silently dropped the entire
 # vocabulary. Identity rows are equal regardless of the S flag.
 NATIVE_IDENTITY_VOCABS = frozenset({
-    "ICD10CM", "ICD10PCS", "ATC", "HCPCS", "NDC", "ICD10", "ICD9CM",
+    "ICD10CM", "ICD10PCS", "ATC", "HCPCS", "NDC", "ICD10", "ICD9CM", "ICD9Proc",
 })
 
 # The default vocabulary list of the ingest command and of the FHIR
-# ConceptMap builders.
-DEFAULT_VOCABULARIES = (
-    "SNOMED", "RxNorm", "RxNorm Extension", "LOINC",
-    "ICD10CM", "ICD10PCS", "CPT4", "HCPCS", "ATC", "NDC",
-)
+# ConceptMap builders: every vocabulary the code -> concept_id map serves
+# (one list, so a default ingest, a default export and the athena
+# $translate cover the same vocabularies). An operator narrows it with
+# ``--vocabularies``; the export's default intersects it with what the
+# database carries.
+DEFAULT_VOCABULARIES: tuple[str, ...] = tuple(ATHENA_VOCAB_TO_FHIR)
 
 # The vocabularies of the code -> concept_id map: every vocabulary that
 # has a FHIR system URI, except RxNorm Extension. Its codes are non-standard
@@ -365,8 +366,15 @@ def translate_athena_concept(con, source_uri: str, code: str) -> tuple | None:
     ingested tables or the Parquet snapshot). Returns the row
     ``(concept_id, concept_name, standard_concept, invalid_reason,
     vocabulary_id)`` or None when the code is unknown there. Raises
-    ValueError for a system URI with no athena vocabulary.
+    ValueError for a system URI with no athena vocabulary and TypeError for
+    a code that is not a string (EV5633-3: DuckDB otherwise types the
+    comparison from the value and raises a ConversionException that quotes
+    an unrelated row).
     """
+    if not isinstance(code, str):
+        raise TypeError(
+            f"code must be a string, got {type(code).__name__} ({code!r})"
+        )
     vocabs = athena_vocabularies(source_uri)
     if not vocabs:
         raise ValueError(

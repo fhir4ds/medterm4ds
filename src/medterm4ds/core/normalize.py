@@ -52,6 +52,8 @@ SOURCE_MAP = {
     "ICD10-CM": "ICD10CM",
     "ICD-10-CM": "ICD10CM",  # official spelling of the code system name (EV1503-1)
     "ICD10PCS": "ICD10PCS",
+    "ICD9CM": "ICD9CM",  # UMLS SAB (ICD-9-CM diagnoses and procedures)
+    "ICD-9-CM": "ICD9CM",  # official spelling of the code system name (EV5634-3)
     "ICD10-PCS": "ICD10PCS",
     "ICD-10-PCS": "ICD10PCS",
     "SNOMED": "SNOMEDCT_US",

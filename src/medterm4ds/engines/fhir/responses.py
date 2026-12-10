@@ -767,6 +767,11 @@ _SYSTEM_DISPLAY_NAMES = {
     # without extending this sibling display-name registry, so $lookup Out
     # `name` emitted the raw URI for ATC.
     "http://www.whocc.no/atc": "Anatomical Therapeutic Chemical (ATC) Classification System",
+    # EV5633-1: the systems served through the athena map (registry entries
+    # added the same day; this map moves in lockstep with them).
+    "http://hl7.org/fhir/sid/icd-9-cm": "International Classification of Diseases, Ninth Revision, Clinical Modification",
+    "http://hl7.org/fhir/sid/icd-10": "International Classification of Diseases, Tenth Revision",
+    "http://hl7.org/fhir/sid/ndc": "National Drug Codes",
 }
 
 

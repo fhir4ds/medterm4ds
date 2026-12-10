@@ -465,15 +465,19 @@ def _athena_map_state(request: Request):
     """(sidecar, None) or (None, refusal response)."""
     meta = getattr(request.app.state, "athena_concept_map", None)
     if meta is None:
-        return None, JSONResponse(
-            status_code=503,
-            headers={"Retry-After": "600"},
-            content={
-                "detail": "The athena concept map is not served by this server: "
-                "the athena snapshot it is built from is not loaded."
-            },
-        )
+        return None, _athena_map_not_served()
     return meta, None
+
+
+def _athena_map_not_served() -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": "600"},
+        content={
+            "detail": "The athena concept map is not served by this server: "
+            "the athena snapshot it is built from is not loaded."
+        },
+    )
 
 
 def _if_none_match_hits(header: str | None, etag: str) -> bool:
@@ -488,6 +492,12 @@ def _if_none_match_hits(header: str | None, etag: str) -> bool:
 
 
 def _athena_map_file_response(meta: dict[str, Any], name: str, media_type: str, request: Request):
+    # The file is checked when it is served, not only at startup: a volume
+    # that lost it (eviction, a second container dropping older releases on
+    # a shared volume) is the "not served" state, not a 500 — and a
+    # conditional request cannot 304 a file that is not there.
+    if not _athena_map.cached_file(CACHE_DIR, meta, name).is_file():
+        return _athena_map_not_served()
     etag = f'"{meta["md5"]}"'
     headers = {"Cache-Control": _ATHENA_MAP_CACHE_CONTROL, "ETag": etag}
     if _if_none_match_hits(request.headers.get("if-none-match"), etag):

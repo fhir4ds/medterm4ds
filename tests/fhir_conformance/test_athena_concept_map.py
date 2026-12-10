@@ -20,11 +20,13 @@ from medterm4ds.services.athena import (  # noqa: E402
     ATHENA_VOCAB_TO_FHIR,
     CONCEPT_MAP_VOCABULARIES,
     NATIVE_IDENTITY_VOCABS,
+    build_concept_map,
     build_concept_map_parquet,
     concept_map_metadata,
     concept_map_row_count,
     concept_map_system_counts,
     ingest_athena,
+    iter_thin_concept_map_rows,
     translate_athena_concept,
 )
 
@@ -35,6 +37,7 @@ ICD10 = "http://hl7.org/fhir/sid/icd-10"
 HCPCS = "http://www.cms.gov/Medicare/Coding/HCPCSReleaseCodeSets"
 NDC = "http://hl7.org/fhir/sid/ndc"
 RXNORM = "http://www.nlm.nih.gov/research/umls/rxnorm"
+SNOMED = "http://snomed.info/sct"
 
 # concept_id, name, domain, vocabulary, class, standard, code, invalid_reason
 ROWS = [
@@ -173,6 +176,64 @@ class TestTranslateSelection:
     def test_rxnorm_extension_codes_do_not_answer_from_rxnorm(self, ingested):
         assert translate_athena_concept(ingested, RXNORM, "RXE-1") is None
         assert translate_athena_concept(ingested, RXNORM, "6809")[0] == 21060909
+
+    # EV5633-3: a non-string code typed the DuckDB comparison and raised a
+    # ConversionException quoting an unrelated row's code.
+    @pytest.mark.parametrize("bad_code", [44054006, ["44054006"], ("44054006",), None])
+    def test_non_string_code_is_a_type_error(self, ingested, bad_code):
+        with pytest.raises(TypeError, match="code must be a string"):
+            translate_athena_concept(ingested, SNOMED, bad_code)
+
+    def test_string_codes_are_looked_up_as_before(self, ingested):
+        assert translate_athena_concept(ingested, SNOMED, "44054006")[0] == 201826
+
+
+class TestEv5634_1Icd9ProcIdentity:
+    """ICD-9 Procedure is a native-identity vocabulary (the release carries
+    it as standard): its non-standard rows answer equal, like ICD10PCS."""
+
+    @pytest.mark.parametrize(
+        "resource",
+        [
+            # each builder, reduced to the (code, equivalence) rows of ICD-9
+            lambda con: [
+                (e["code"], e["target"][0]["equivalence"])
+                for g in build_concept_map(con)["group"] if g["source"] == ICD9
+                for e in g["element"]
+            ],
+            lambda con: [
+                (e["code"], e["target"][0]["equivalence"])
+                for r in iter_thin_concept_map_rows(con) if r["group"][0]["source"] == ICD9
+                for e in r["group"][0]["element"]
+            ],
+        ],
+        ids=["resource", "thin"],
+    )
+    def test_resource_builders_answer_equal_for_icd9proc(self, ingested, resource):
+        icd9 = dict(resource(ingested))
+        # standard and non-standard ICD-9 Procedure rows alike
+        assert icd9["38.93"] == "equal"
+        assert icd9["DUP-9"] == "equal"
+        # the diagnosis vocabulary answers as before
+        assert icd9["250.00"] == "equal"
+
+
+class TestEv5634_2DefaultExportCoversTheMap:
+    """The default export and the map one URL names carry the same systems."""
+
+    def test_default_resource_covers_every_carried_map_vocabulary(self, ingested):
+        from medterm4ds.services.athena import DEFAULT_VOCABULARIES
+
+        sources = {g["source"] for g in build_concept_map(ingested)["group"]}
+        assert sources == {
+            uri for vocab, uri in ATHENA_VOCAB_TO_FHIR.items()
+            if vocab in VOCABS and vocab in DEFAULT_VOCABULARIES
+        }
+        assert {CVX, ICD9, ICD10, NDC} <= sources
+
+    def test_default_thin_export_covers_every_carried_map_vocabulary(self, ingested):
+        sources = {r["group"][0]["source"] for r in iter_thin_concept_map_rows(ingested)}
+        assert {CVX, ICD9, ICD10, NDC} <= sources
 
 
 class TestConceptMapParquet:

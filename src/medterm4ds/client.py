@@ -980,7 +980,20 @@ def _code_refs_from_args(
         # EV1501-2:: bytes/bytearray are Iterables of
         # ints, so they passed as "a sequence of codes" and were answered
         # with one not-found row per byte.
+        if isinstance(code, Mapping):
+            # EV5633-5: a mapping iterates as its keys, which read as one
+            # not-found code per key.
+            raise TypeError(
+                f"code must be a string or a sequence of strings, got "
+                f"{type(code).__name__} ({code!r})"
+            )
         if isinstance(code, Iterable) and not isinstance(code, (str, bytes, bytearray)):
+            for value in code:
+                if isinstance(value, Mapping):
+                    raise TypeError(
+                        "code must be a string or a sequence of strings, got "
+                        f"{type(value).__name__} ({value!r})"
+                    )
             return [CodeRef(source=source_or_codes, code=value) for value in code], False
         if isinstance(code, (bytes, bytearray)):
             hint = "; decode bytes to str before passing them"

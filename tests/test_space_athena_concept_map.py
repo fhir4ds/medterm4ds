@@ -271,6 +271,41 @@ class TestRoutes:
         assert r.status_code == 503
         assert "athena snapshot" in r.json()["detail"]
 
+    def test_no_map_is_the_same_503_on_every_route(self, demo):
+        from starlette.testclient import TestClient
+
+        client = TestClient(demo.app)
+        for method, path in (
+            ("GET", "/athena/concept-map/2026.11.16.1.parquet"),
+            ("HEAD", "/athena/concept-map/2026.11.16.1.parquet"),
+            ("GET", "/athena/concept-map/2026.11.16.1.json"),
+        ):
+            r = client.request(method, path)
+            assert r.status_code == 503, (method, path)
+            assert r.headers["retry-after"] == "600"
+
+    def test_a_file_removed_while_serving_is_the_map_not_served_503(self, served, demo):
+        """EV5635-2: the file is checked when it is served, not only at
+        startup; a conditional request cannot 304 a file that is gone."""
+        client, meta = served
+        directory = acm.map_dir(demo.CACHE_DIR, meta["release"])
+        for name, path in (
+            (acm.PARQUET_NAME, "/athena/concept-map/2026.11.16.1.parquet"),
+            (acm.SIDECAR_NAME, "/athena/concept-map/2026.11.16.1.json"),
+        ):
+            file = directory / name
+            moved = directory / f"{name}.moved"
+            file.rename(moved)
+            try:
+                for method in ("GET", "HEAD") if name == acm.PARQUET_NAME else ("GET",):
+                    r = client.request(method, path, headers={"If-None-Match": f'"{meta["md5"]}"'})
+                    assert r.status_code == 503, (method, path)
+                    assert r.headers["retry-after"] == "600"
+            finally:
+                moved.rename(file)
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet")
+        assert r.status_code == 200
+
     def test_descriptor_names_the_release_the_file_and_the_snapshot(self, served):
         client, meta = served
         r = client.get("/athena/concept-map")

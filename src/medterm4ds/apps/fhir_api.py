@@ -572,10 +572,20 @@ def resolve_concept_map_url(
             a ``|version`` suffix, which is itself rejected as N2: the
             map is unversioned), or conceptMapVersion is present.
     """
+    # EV5633-4: a version error names the map the request selected, not
+    # the crosswalk it never mentioned.
+    named_map = (
+        url.partition("|")[0]
+        if url is not None and url.partition("|")[0] in (
+            IMPLICIT_CONCEPT_MAP_URL, ATHENA_CONCEPT_MAP_URL,
+            ASSOCIATIONS_CONCEPT_MAP_URL,
+        )
+        else IMPLICIT_CONCEPT_MAP_URL
+    )
     if concept_map_version:
         raise ValueError(
-            f"conceptMapVersion is not supported: the implicit ConceptMap "
-            f"{IMPLICIT_CONCEPT_MAP_URL!r} is unversioned. Omit the "
+            f"conceptMapVersion is not supported: the ConceptMap "
+            f"{named_map!r} is unversioned. Omit the "
             "parameter to translate via the crosswalk."
         )
     if url is None:
@@ -584,7 +594,7 @@ def resolve_concept_map_url(
     if sep:
         raise ValueError(
             f"Versioned ConceptMap references are not supported: the "
-            f"implicit map {IMPLICIT_CONCEPT_MAP_URL!r} is unversioned "
+            f"ConceptMap {named_map!r} is unversioned "
             f"(got {url!r})."
         )
     if url not in (
@@ -2744,8 +2754,10 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     batch_url = params.get("url")
                     batch_ver = params.get("conceptMapVersion")
                 else:
+                    # QC-251 contract: the entry's query string is the
+                    # default, the body wins (EV5633-2).
                     batch_p = (
-                        _parse_parameters(body_resource)
+                        {**params, **_parse_parameters(body_resource)}
                         if body_resource else {}
                     )
                     batch_url = batch_p.get("url")
@@ -4257,8 +4269,15 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             )
         # N1/N2 fix: map-selection params resolve on POST exactly as GET
         # (url must be the implicit map; version/conceptMapVersion
-        # rejected — the map is unversioned).
-        post_params = _parse_parameters(body)
+        # rejected — the map is unversioned). QC-251 contract: the query
+        # string is the default, the Parameters body wins (EV5633-2: the
+        # query url was accepted — it is a declared parameter — and then
+        # ignored, so an athena-map request was answered from the
+        # crosswalk).
+        post_params = {
+            **request.query_params,
+            **_parse_parameters(body),
+        }
         try:
             resolve_concept_map_url(
                 post_params.get("url"), post_params.get("conceptMapVersion"),
@@ -4341,6 +4360,11 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             translate_athena_concept,
         )
 
+        # QC-324 empty-code family, as on the crosswalk branch of
+        # _do_translate: this branch returns before that check, so a blank
+        # code answered 200 result=false here (EV5635-1).
+        if not str(code).strip():
+            return _fhir_error(400, f"code must be a non-empty string, got {code!r}")
         source_uri = canonical_system_uri(source_uri) or source_uri
         if target_uri != "urn:athena:concept-id":
             return _fhir_error(

@@ -59,6 +59,8 @@ class TestUriMapping:
         expected = {
             "SNOMEDCT_US", "RXNORM", "ICD10CM", "ICD10PCS", "LNC", "CPT",
             "HCPCS", "CVX", "ATC", "PATIENT_FRIENDLY",
+            # EV5633-1: served by the athena map, now registered
+            "ICD9CM", "ICD10", "NDC",
         }
         assert expected == set(SYSTEM_TO_FHIR_URI.keys())
         assert len(FHIR_URI_TO_SYSTEM) == len(SYSTEM_TO_FHIR_URI)
