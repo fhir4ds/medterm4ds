@@ -2778,6 +2778,16 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     resolve_concept_map_url(batch_url, batch_ver)
                 except ValueError as exc:
                     return _batch_error_entry(400, str(exc))
+                # EV5637-2: the direct routes refuse a translation without
+                # a target system; a batch entry must not widen to every
+                # target (cross-handler parity).
+                if not targetsystem:
+                    return _batch_error_entry(
+                        400,
+                        "targetSystem is required: this server translates only "
+                        "against an explicit target system (R4 §4.9.13.1 declares "
+                        "it 1..1).",
+                    )
                 # T1 fix: reverse honored in $batch entries too — GET
                 # params carry it; POST body carries valueBoolean (read
                 # raw; the scalar parse drops booleans).
@@ -4385,9 +4395,11 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 f"Source system {source_uri!r} has no Athena "
                 "vocabulary correspondence.",
             )
+        from medterm4ds.services.athena_snapshot import AthenaSnapshotError
+
         try:
             con = _athena_provider_con(engine)
-        except Exception:
+        except AthenaSnapshotError:
             # Present-but-invalid snapshot: loud 503, not the absent
             # remedy (silent-fallback prohibition — a corrupted
             # snapshot must never masquerade as "no athena data").
@@ -4397,6 +4409,16 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             return _fhir_error(
                 503,
                 "The pinned athena snapshot is present but invalid — "
+                "re-run 'medterm4ds data cache-refresh --athena'.",
+            )
+        except duckdb.Error:
+            # The attach itself failed on the database side (EV5637-3):
+            # the same loud 503, naming where it failed. A programming
+            # bug (TypeError, ...) is neither and propagates.
+            logger.warning("athena snapshot attach failed for $translate", exc_info=True)
+            return _fhir_error(
+                503,
+                "The pinned athena snapshot could not be attached — "
                 "re-run 'medterm4ds data cache-refresh --athena'.",
             )
         if con is None:

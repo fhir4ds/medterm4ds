@@ -3,10 +3,16 @@
 The Space builds the map at container start from the athena snapshot it
 serves, keeps it on the volume beside a sidecar that names the snapshot it
 was built from, and serves it as one Parquet file. A cache whose sidecar
-does not describe the loaded snapshot is rebuilt, never served: the rows
-are the answers of the athena ``$translate`` (one shared selection in
-``medterm4ds.services.athena``), and that operation reads the loaded
-snapshot.
+does not describe the loaded snapshot AND the code's selection is rebuilt,
+never served: the rows are the answers of the athena ``$translate`` (one
+shared selection in ``medterm4ds.services.athena``), and that operation
+reads the loaded snapshot. A selection that changes between two builds of
+one release (a vocabulary added to the code) changes those rows, so the
+snapshot alone does not identify a valid cache.
+
+Each build stages its files under a name of its own and removes them on
+every exit. A process killed mid-build cannot; the next build removes the
+staged files whose process is gone.
 """
 
 from __future__ import annotations
@@ -17,8 +23,11 @@ import logging
 import os
 import resource
 import time
+import uuid
 from pathlib import Path
 from typing import Any
+
+from medterm4ds.core.staging import pid_is_running
 
 logger = logging.getLogger("terminology-demo")
 
@@ -41,14 +50,44 @@ def _file_md5(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _describes(sidecar: dict[str, Any], release: str, fingerprint: str) -> bool:
+_FORMAT = "medterm4ds-athena-concept-map-v2"
+
+
+def _describes(
+    sidecar: dict[str, Any], release: str, fingerprint: str, selection: str,
+) -> bool:
     snapshot = sidecar.get("snapshot")
     return (
-        sidecar.get("format") == "medterm4ds-athena-concept-map-v2"
+        sidecar.get("format") == _FORMAT
         and sidecar.get("release") == release
         and isinstance(snapshot, dict)
         and snapshot.get("fingerprint") == fingerprint
+        and sidecar.get("selection") == selection
     )
+
+
+def _staged_path(target: Path, name: str) -> Path:
+    """A staged file only this build writes to: the pid says which process
+    owns it, the random tail tells two builds of one process apart."""
+    return target / f".{name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+
+
+def _sweep_dead_staged(target: Path) -> list[Path]:
+    """Remove the staged files ``.<name>.tmp-<pid>-...`` of processes that
+    no longer exist. A staged file of a running process belongs to a build
+    in flight and stays; a name of another shape is not ours and stays."""
+    removed: list[Path] = []
+    for path in target.iterdir():
+        for name in (PARQUET_NAME, SIDECAR_NAME):
+            prefix = f".{name}.tmp-"
+            if not path.name.startswith(prefix) or path.is_dir():
+                continue
+            pid = path.name[len(prefix):].split("-", 1)[0]
+            # ``isdecimal``, not ``isdigit``: int() rejects a digit it admits.
+            if pid.isdecimal() and 0 < len(pid) <= 7 and not pid_is_running(int(pid)):
+                path.unlink(missing_ok=True)
+                removed.append(path)
+    return removed
 
 
 def build_and_cache(snapshot: Any, cache_root: str | os.PathLike[str]) -> dict[str, Any]:
@@ -58,17 +97,21 @@ def build_and_cache(snapshot: Any, cache_root: str | os.PathLike[str]) -> dict[s
     ``snapshot`` is the loaded ``AthenaSnapshot`` (release, manifest and the
     connection the server answers from). The sidecar is written after the
     file, so a sidecar that exists always describes a complete file; a file
-    whose checksum no longer matches is rebuilt too.
+    whose checksum no longer matches is rebuilt too, as is one built by
+    another selection of the code.
     """
     from medterm4ds.services.athena import (
         build_concept_map_parquet,
         concept_map_metadata,
+        concept_map_selection_fingerprint,
         concept_map_system_counts,
+        concept_map_vocabulary_counts,
         manifest_fingerprint,
     )
 
     release = str(snapshot.release)
     fingerprint = manifest_fingerprint(snapshot.manifest)
+    selection = concept_map_selection_fingerprint()
     target = map_dir(cache_root, release)
     parquet, sidecar = target / PARQUET_NAME, target / SIDECAR_NAME
     if parquet.is_file() and sidecar.is_file():
@@ -78,25 +121,37 @@ def build_and_cache(snapshot: Any, cache_root: str | os.PathLike[str]) -> dict[s
             cached = None
         if (
             isinstance(cached, dict)
-            and _describes(cached, release, fingerprint)
+            and _describes(cached, release, fingerprint, selection)
             and cached.get("md5") == _file_md5(parquet)
         ):
             return cached
-        logger.info("athena concept map cache for release %s does not match the snapshot; rebuilding", release)
+        logger.info("athena concept map cache for release %s does not match the snapshot and the selection; rebuilding", release)
 
     target.mkdir(parents=True, exist_ok=True)
-    staged = target / f".{PARQUET_NAME}.tmp-{os.getpid()}"
+    for path in _sweep_dead_staged(target):
+        logger.info("removed the staged athena concept map file of a process that is gone: %s", path)
+    staged_parquet = _staged_path(target, PARQUET_NAME)
+    staged_sidecar = _staged_path(target, SIDECAR_NAME)
     try:
-        build_concept_map_parquet(snapshot.con, staged)
-        counts = concept_map_system_counts(snapshot.con, staged)
-        meta = concept_map_metadata(staged, sum(counts.values()), snapshot.manifest, counts)
-        os.replace(staged, parquet)
+        build_concept_map_parquet(snapshot.con, staged_parquet)
+        counts = concept_map_system_counts(snapshot.con, staged_parquet)
+        meta = concept_map_metadata(
+            staged_parquet, sum(counts.values()), snapshot.manifest, counts,
+            concept_map_vocabulary_counts(snapshot.con, staged_parquet),
+        )
+        staged_sidecar.write_text(
+            json.dumps(meta, indent=1, sort_keys=True) + "\n", encoding="utf-8",
+        )
+        # The file goes first: a sidecar that exists always describes a
+        # complete file, so a failure between the two leaves no sidecar
+        # naming a file that is not there (the next start rebuilds).
+        os.replace(staged_parquet, parquet)
+        os.replace(staged_sidecar, sidecar)
     finally:
-        if staged.exists():
-            staged.unlink()
-    staged_sidecar = target / f".{SIDECAR_NAME}.tmp-{os.getpid()}"
-    staged_sidecar.write_text(json.dumps(meta, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(staged_sidecar, sidecar)
+        # BaseException-safe: an interrupt or a kill by signal that Python
+        # still handles removes what this build staged.
+        for staged in (staged_parquet, staged_sidecar):
+            staged.unlink(missing_ok=True)
 
     _drop_other_releases(target)
     return meta
@@ -156,3 +211,12 @@ def ensure_athena_concept_map(cache_root: str | os.PathLike[str]) -> dict[str, A
 def cached_file(cache_root: str | os.PathLike[str], meta: dict[str, Any], name: str) -> Path:
     """Path of a served file for the map described by ``meta``."""
     return map_dir(cache_root, meta["release"]) / name
+
+
+def files_present(cache_root: str | os.PathLike[str], meta: dict[str, Any]) -> bool:
+    """Whether the Parquet file and the sidecar of the map described by
+    ``meta`` are both on the volume."""
+    return all(
+        cached_file(cache_root, meta, name).is_file()
+        for name in (PARQUET_NAME, SIDECAR_NAME)
+    )

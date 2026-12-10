@@ -77,7 +77,13 @@ DEFAULT_VOCABULARIES: tuple[str, ...] = tuple(ATHENA_VOCAB_TO_FHIR)
 # The vocabularies of the code -> concept_id map: every vocabulary that
 # has a FHIR system URI, except RxNorm Extension. Its codes are non-standard
 # source codes that map to the RxNorm system; the athena $translate leaves
-# it out, and the map follows $translate so the two cannot disagree.
+# it out, and the map follows $translate so the two cannot disagree (owner
+# ruling 2026-12-02). The ConceptMap RESOURCE of ``build_concept_map`` and
+# ``iter_thin_concept_map_rows`` is the other resource under the same url:
+# the fhir4ds join source of design note §3, one group per vocabulary with
+# display and equivalence per element, RxNorm Extension included. The two
+# differ by that vocabulary alone because both read ATHENA_VOCAB_TO_FHIR;
+# they are not two exports of one map.
 CONCEPT_MAP_VOCABULARIES: tuple[tuple[str, str], ...] = tuple(
     (vocab, uri) for vocab, uri in ATHENA_VOCAB_TO_FHIR.items()
     if vocab != "RxNorm Extension"
@@ -420,6 +426,19 @@ def _concept_map_parameters() -> list[object]:
     return [item for pair in CONCEPT_MAP_VOCABULARIES for item in pair]
 
 
+def concept_map_selection_fingerprint() -> str:
+    """A short identity of what decides the rows of a built map: the
+    vocabularies with their system URIs, the columns and the selection
+    SQL. Two builds of one snapshot give the same rows only while this is
+    the same, so a cache keeps it and compares it beside the snapshot."""
+    selection = json.dumps(
+        [CONCEPT_MAP_COLUMNS, CONCEPT_MAP_VOCABULARIES, concept_map_selection_sql(),
+         _concept_map_parameters()],
+        sort_keys=True,
+    )
+    return hashlib.sha256(selection.encode("utf-8")).hexdigest()[:32]
+
+
 def build_concept_map_parquet(con, path: str | Path) -> None:
     """Write the code -> concept_id map to ``path`` as a zstd Parquet file.
 
@@ -469,6 +488,32 @@ def concept_map_system_counts(con: Any, path: str | Path) -> dict[str, int]:
     return counts
 
 
+def concept_map_vocabulary_counts(con, path: str | Path) -> dict[str, int]:
+    """Rows of a built map per vocabulary, read from the file itself.
+
+    Two vocabularies can share one system URI (ICD-9-CM and ICD-9
+    Procedure), so a count per system cannot say which of them the file
+    holds rows for. A row counts for a vocabulary when the snapshot
+    carries its concept under that system and code; a code both carry
+    counts for both. Every map vocabulary is reported, 0 when it has no
+    row."""
+    vocabs = [item for pair in CONCEPT_MAP_VOCABULARIES for item in pair]
+    values = ", ".join("(?, ?)" for _ in CONCEPT_MAP_VOCABULARIES)
+    counts = dict.fromkeys((vocab for vocab, _ in CONCEPT_MAP_VOCABULARIES), 0)
+    for vocab, rows in con.execute(
+        "SELECT vocabulary_id, count(*) FROM ("
+        "SELECT DISTINCT p.source_system_uri, p.source_code, v.vocabulary_id "
+        "FROM read_parquet(?) p "
+        "JOIN athena_concept c ON c.concept_code = p.source_code "
+        f"JOIN (VALUES {values}) AS v(vocabulary_id, uri) "
+        "ON v.vocabulary_id = c.vocabulary_id AND v.uri = p.source_system_uri"
+        ") GROUP BY 1",
+        [str(path), *vocabs],
+    ).fetchall():
+        counts[vocab] = int(rows)
+    return counts
+
+
 # Why a vocabulary with a FHIR system URI has no rows in a built map.
 ABSENT_VOCABULARY_REASONS = {
     "CPT4": "Excluded from the athena snapshot: AMA CPT needs a licence even through athena.",
@@ -478,14 +523,17 @@ _ABSENT_DEFAULT = "No codes of this vocabulary are in the athena snapshot."
 
 def concept_map_metadata(
     path: str | Path, rows: int, snapshot: dict[str, Any],
-    system_counts: dict[str, int],
+    system_counts: dict[str, int], vocabulary_counts: dict[str, int],
 ) -> dict[str, Any]:
     """The sidecar of a built map: what it holds and which snapshot it was
     built from. ``vocabularies`` lists only the vocabularies the file holds
-    rows for, ``system_row_counts`` gives the rows per system URI and
-    ``absent_vocabularies`` names the vocabularies without rows. A server
-    must not answer with a map whose sidecar does not match the snapshot it
-    has loaded."""
+    rows for (by ``vocabulary_counts``, not by system: two vocabularies
+    can share one), ``system_row_counts`` gives the rows per system URI and
+    ``absent_vocabularies`` names the vocabularies without rows.
+    ``selection`` is the identity of the code's selection that built the
+    file (``concept_map_selection_fingerprint``). A server must not answer
+    with a map whose sidecar does not match the snapshot it has loaded and
+    the selection its ``$translate`` serves."""
     digest = hashlib.md5()
     with Path(path).open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
@@ -499,17 +547,19 @@ def concept_map_metadata(
             "release": str(snapshot.get("release")),
             "fingerprint": manifest_fingerprint(snapshot),
         },
+        "selection": concept_map_selection_fingerprint(),
         "row_count": rows,
         "columns": list(CONCEPT_MAP_COLUMNS),
         "md5": digest.hexdigest(),
         "size_bytes": Path(path).stat().st_size,
         "vocabularies": {
-            vocab: uri for vocab, uri in CONCEPT_MAP_VOCABULARIES if held.get(uri, 0) > 0
+            vocab: uri for vocab, uri in CONCEPT_MAP_VOCABULARIES
+            if vocabulary_counts.get(vocab, 0) > 0
         },
         "system_row_counts": dict(held),
         "absent_vocabularies": {
             vocab: ABSENT_VOCABULARY_REASONS.get(vocab, _ABSENT_DEFAULT)
-            for vocab, uri in CONCEPT_MAP_VOCABULARIES if held.get(uri, 0) == 0
+            for vocab, _ in CONCEPT_MAP_VOCABULARIES if vocabulary_counts.get(vocab, 0) == 0
         },
     }
 
@@ -521,7 +571,14 @@ def build_concept_map(
     include_internal: bool = False,
 ) -> dict[str, Any]:
     """Convert the ingested CONCEPT table into a FHIR ConceptMap
-    resource (the fhir4ds OMOP VD join source; design note §3)."""
+    resource (the fhir4ds OMOP VD join source; design note §3).
+
+    This is the per-vocabulary resource with display and equivalence per
+    element, every vocabulary with a FHIR system URI included. It is not
+    the code -> concept_id map behind ``$translate`` and the Parquet file
+    (CONCEPT_MAP_VOCABULARIES): the two share one url and differ by
+    RxNorm Extension, which this resource carries and ``$translate`` does
+    not answer (see the note at CONCEPT_MAP_VOCABULARIES)."""
     vocab_set = set(vocabularies)
     groups: list[dict[str, Any]] = []
     vocab_versions = dict(
@@ -637,6 +694,9 @@ def iter_thin_concept_map_rows(
     (code, system URI) in an ON clause. Nested elements inside a
     monolithic resource are unreachable by that join; this form is
     the reference shape their curated supplements already use.
+
+    Same resource and vocabulary set as ``build_concept_map`` (thin form):
+    not the map behind ``$translate``; RxNorm Extension is included.
     """
     vocab_set = set(vocabularies)
     vocab_versions = dict(

@@ -442,9 +442,11 @@ async def capabilities(request: Request) -> dict[str, Any]:
             "rate_limit_per_minute_per_ip": RATE_LIMIT_PER_MINUTE,
         },
         "allowed_origins": list(ALLOWED_ORIGINS),
+        # A map whose files left the volume is not served (503 below), so
+        # it is not advertised either.
         "athena_concept_map": {
             "url": _athena_map.URL_PREFIX,
-            "release": (getattr(request.app.state, "athena_concept_map", None) or {}).get("release"),
+            "release": _athena_map_release(request),
         },
     }
 
@@ -461,22 +463,45 @@ async def capabilities(request: Request) -> dict[str, Any]:
 _ATHENA_MAP_CACHE_CONTROL = "public, max-age=31536000, immutable"
 
 
+def _athena_map_release(request: Request) -> str | None:
+    """The release of the map this server can serve now, or None. The
+    state is set once at start; the files can leave the volume afterwards
+    (eviction, a second container dropping releases on a shared volume)."""
+    meta = getattr(request.app.state, "athena_concept_map", None)
+    if meta is None or not _athena_map.files_present(CACHE_DIR, meta):
+        return None
+    return str(meta["release"])
+
+
 def _athena_map_state(request: Request):
     """(sidecar, None) or (None, refusal response)."""
     meta = getattr(request.app.state, "athena_concept_map", None)
     if meta is None:
-        return None, _athena_map_not_served()
+        return None, _athena_map_not_served(
+            "the athena snapshot it is built from is not loaded."
+        )
+    if not _athena_map.files_present(CACHE_DIR, meta):
+        return None, _athena_map_files_gone(meta)
     return meta, None
 
 
-def _athena_map_not_served() -> JSONResponse:
+def _athena_map_not_served(reason: str) -> JSONResponse:
     return JSONResponse(
         status_code=503,
         headers={"Retry-After": "600"},
         content={
             "detail": "The athena concept map is not served by this server: "
-            "the athena snapshot it is built from is not loaded."
+            + reason
         },
+    )
+
+
+def _athena_map_files_gone(meta: dict[str, Any]) -> JSONResponse:
+    return _athena_map_not_served(
+        "the map built at start from athena snapshot release "
+        f"{meta['release']!r} are no longer in this server's cache "
+        "(its files were removed or evicted); it is served again after "
+        "a restart."
     )
 
 
@@ -497,7 +522,7 @@ def _athena_map_file_response(meta: dict[str, Any], name: str, media_type: str, 
     # a shared volume) is the "not served" state, not a 500 — and a
     # conditional request cannot 304 a file that is not there.
     if not _athena_map.cached_file(CACHE_DIR, meta, name).is_file():
-        return _athena_map_not_served()
+        return _athena_map_files_gone(meta)
     etag = f'"{meta["md5"]}"'
     headers = {"Cache-Control": _ATHENA_MAP_CACHE_CONTROL, "ETag": etag}
     if _if_none_match_hits(request.headers.get("if-none-match"), etag):

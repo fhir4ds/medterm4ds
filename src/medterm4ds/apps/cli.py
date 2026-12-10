@@ -2464,6 +2464,7 @@ def run_data_export_conceptmap(args: argparse.Namespace) -> int:
             )
             sys.stdout.write(_json_dumps({
                 "url": url, "form": "thin", "rows": n,
+                "vocabularies": list(vocabs),
                 "out": str(out),
             }))
             return 0
@@ -2495,6 +2496,9 @@ def run_data_export_conceptmap(args: argparse.Namespace) -> int:
         "form": "monolithic",
         "groups": len(resource["group"]),
         "elements": n_elements,
+        # EV5637-1: the resource and the served map share this url and
+        # differ by vocabulary, so the summary names what it wrote.
+        "vocabularies": list(vocabs),
         "out": str(out),
     }))
     return 0

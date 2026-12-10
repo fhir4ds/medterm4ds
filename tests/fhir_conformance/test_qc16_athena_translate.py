@@ -221,3 +221,127 @@ class TestEv5635_1BlankCode:
         entry = client.post("/fhir", json=batch).json()["entry"][0]
         assert entry["response"]["status"] == "400"
         assert "code must be a non-empty string" in _outcome_text(entry["resource"])
+
+
+class TestQc02Remediation:
+    """QC-02 (EV5636-3/5, EV5637-2/3)."""
+
+    def test_batch_translate_without_a_target_is_a_400_entry(self, client):
+        """EV5637-2: the direct routes refuse a translation without a
+        target system; the batch entry must not widen to every target."""
+        for method, entry in (
+            ("GET", {"request": {"method": "GET", "url": (
+                "ConceptMap/$translate?system=http://snomed.info/sct&code=44054006")}}),
+            ("POST", {"request": {"method": "POST", "url": "ConceptMap/$translate"},
+                      "resource": _athena_body("44054006", url=CROSSWALK)}),
+        ):
+            if method == "POST":
+                entry["resource"]["parameter"] = [
+                    p for p in entry["resource"]["parameter"] if p["name"] != "targetsystem"]
+            batch = {"resourceType": "Bundle", "type": "batch", "entry": [entry]}
+            response = client.post("/fhir", json=batch)
+            assert response.status_code == 200, (method, response.text)
+            sent = response.json()["entry"][0]
+            assert sent["response"]["status"] == "400", (method, response.text)
+            text = _outcome_text(sent["resource"])
+            assert "targetSystem is required" in text, (method, text)
+
+    def test_batch_translate_with_a_target_still_answers(self, client):
+        batch = {
+            "resourceType": "Bundle", "type": "batch",
+            "entry": [{
+                "request": {"method": "GET", "url": (
+                    "ConceptMap/$translate?system=http://snomed.info/sct&code=44054006"
+                    f"&targetSystem={ICD10CM}")},
+            }],
+        }
+        entry = client.post("/fhir", json=batch).json()["entry"][0]
+        assert entry["response"]["status"] == "200"
+        assert _target_code(entry["resource"]) == "E11"
+
+    def test_no_canonical_uri_warning_on_a_valid_athena_system(self, client, caplog):
+        """EV5636-3: the athena-only systems are registered; the canonical
+        spelling of their URIs must not log the registry warning."""
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="medterm4ds"):
+            for system in ("http://hl7.org/fhir/sid/icd-9-cm", "http://hl7.org/fhir/sid/icd-10"):
+                r = client.get("/fhir/ConceptMap/$translate", params={
+                    "url": ACM, "system": system, "code": "A00",
+                    "targetsystem": CONCEPT_ID,
+                })
+                assert r.status_code == 200, r.text
+        assert not [rec for rec in caplog.records if "no canonical FHIR URI" in rec.getMessage()]
+
+    @pytest.mark.parametrize("name,value,expected", [
+        ("valueCode", "44054006", True),
+        ("valueInteger", 44054006, True),
+        ("valueString", ["44054006"], False),
+    ])
+    def test_a_wrong_typed_code_is_tolerated_as_on_the_crosswalk(self, client, name, value, expected):
+        """EV5636-5 (pinned, not athena-specific): the shared Parameters
+        reader stringifies a scalar of another type and drops a list; every
+        ``$translate`` branch reads the body the same way."""
+        body = {
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "system", "valueUri": SNOMED},
+                {"name": "code", name: value},
+                {"name": "targetsystem", "valueUri": CONCEPT_ID},
+                {"name": "url", "valueUri": ACM},
+            ],
+        }
+        r = client.post("/fhir/ConceptMap/$translate", json=body)
+        assert r.status_code == 200, r.text
+        assert r.json()["parameter"][0]["valueBoolean"] is expected
+
+
+class TestQc02SnapshotAttach:
+    """EV5637-3: the server without ingested athena tables attaches the
+    pinned snapshot on the request path."""
+
+    @pytest.fixture(scope="class")
+    def client(self, tmp_path_factory):
+        from starlette.testclient import TestClient
+
+        from medterm4ds.apps.fhir_api import FhirApiSettings, create_fhir_app
+
+        from .conftest import _make_conformance_db
+
+        root = tmp_path_factory.mktemp("qc16-attach")
+        db = root / "umls.duckdb"
+        _make_conformance_db(db)
+        app = create_fhir_app(FhirApiSettings(
+            db_path=db, memory_profile="low",
+            search_index_dir=str(root / "noi"), prepare_cache=False,
+        ))
+        with TestClient(app) as c:
+            yield c
+
+    def _get(self, client):
+        return client.get("/fhir/ConceptMap/$translate", params={
+            "url": ACM, "system": SNOMED, "code": "44054006", "targetsystem": CONCEPT_ID,
+        })
+
+    def test_a_programming_bug_in_the_attach_is_not_called_a_corrupt_snapshot(
+        self, client, monkeypatch,
+    ):
+        from medterm4ds.services import athena_snapshot
+
+        def broken():
+            raise TypeError("programming bug in the attach")
+
+        monkeypatch.setattr(athena_snapshot, "get_athena_snapshot", broken)
+        with pytest.raises(TypeError, match="programming bug"):
+            self._get(client)
+
+    def test_a_corrupt_snapshot_still_answers_503_with_the_remedy(self, client, monkeypatch):
+        from medterm4ds.services import athena_snapshot
+
+        def corrupt():
+            raise athena_snapshot.AthenaSnapshotError("manifest violates the contract")
+
+        monkeypatch.setattr(athena_snapshot, "get_athena_snapshot", corrupt)
+        r = self._get(client)
+        assert r.status_code == 503
+        assert "cache-refresh --athena" in _outcome_text(r.json())
