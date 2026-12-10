@@ -474,12 +474,10 @@ def concept_map_metadata(
 ) -> dict[str, Any]:
     """The sidecar of a built map: what it holds and which snapshot it was
     built from. ``vocabularies`` lists only the vocabularies the file holds
-    rows for; ``system_row_counts`` gives the rows per system URI and
-    ``absent_vocabularies`` names the vocabularies without rows. A server must not answer with a map whose sidecar does not
-    match the snapshot it has loaded."""
-    """The sidecar of a built map: what it holds and which snapshot it was
-    built from. A server must not answer with a map whose sidecar does not
-    match the snapshot it has loaded."""
+    rows for, ``system_row_counts`` gives the rows per system URI and
+    ``absent_vocabularies`` names the vocabularies without rows. A server
+    must not answer with a map whose sidecar does not match the snapshot it
+    has loaded."""
     digest = hashlib.md5()
     with Path(path).open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):

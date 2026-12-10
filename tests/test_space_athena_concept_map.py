@@ -373,3 +373,21 @@ class TestRoutes:
         client, _ = served
         body = client.get("/capabilities").json()
         assert body["athena_concept_map"] == {"url": "/athena/concept-map", "release": "2026.11.16.1"}
+
+
+class TestFocusedReviewV0016:
+    """Focused review of the dev changes for 0.0.16 (CR4-001)."""
+
+    @pytest.mark.parametrize("sent", ['W/"{md5}"', '"other", "{md5}"', "*"])
+    def test_a_revalidation_a_browser_may_send_is_answered_304(self, served, sent):
+        # RFC 9110 §13.1.2: If-None-Match takes a list, weak tags and *.
+        client, meta = served
+        url = "/athena/concept-map/2026.11.16.1.parquet"
+        r = client.get(url, headers={"If-None-Match": sent.format(md5=meta["md5"])})
+        assert r.status_code == 304
+        assert r.content == b""
+
+    def test_another_etag_is_sent_again_in_full(self, served):
+        client, _meta = served
+        url = "/athena/concept-map/2026.11.16.1.parquet"
+        assert client.get(url, headers={"If-None-Match": '"not-the-md5"'}).status_code == 200

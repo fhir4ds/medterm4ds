@@ -372,3 +372,21 @@ class TestRealSnapshot:
         con.close()
         assert row is not None
         assert translate_athena_concept(snapshot.con, CVX, "141")[0] == row[0]
+
+
+def test_concept_map_metadata_has_one_docstring_naming_its_parts():
+    # Focused review of the 0.0.16 dev changes (CR4-002): two docstrings
+    # were stacked; the second was a dead string the function never showed.
+    import ast
+    import inspect
+
+    from medterm4ds.services import athena
+
+    fn = ast.parse(inspect.getsource(athena.concept_map_metadata)).body[0]
+    docstrings = [
+        s.value.value for s in fn.body
+        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
+    ]
+    assert len(docstrings) == 1
+    assert "lists only the vocabularies the file holds" in docstrings[0]
+    assert "names the vocabularies without rows" in docstrings[0]

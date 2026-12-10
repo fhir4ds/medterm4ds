@@ -476,10 +476,21 @@ def _athena_map_state(request: Request):
     return meta, None
 
 
+def _if_none_match_hits(header: str | None, etag: str) -> bool:
+    """RFC 9110 §13.1.2: the field takes a list of entity tags (a weak tag
+    compares equal for a GET) or ``*`` for any current representation."""
+    if not header:
+        return False
+    if header.strip() == "*":
+        return True
+    tags = (tag.strip() for tag in header.split(","))
+    return any((t[2:] if t[:2] in ("W/", "w/") else t) == etag for t in tags)
+
+
 def _athena_map_file_response(meta: dict[str, Any], name: str, media_type: str, request: Request):
     etag = f'"{meta["md5"]}"'
     headers = {"Cache-Control": _ATHENA_MAP_CACHE_CONTROL, "ETag": etag}
-    if request.headers.get("if-none-match") == etag:
+    if _if_none_match_hits(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
     return FileResponse(
         _athena_map.cached_file(CACHE_DIR, meta, name),
