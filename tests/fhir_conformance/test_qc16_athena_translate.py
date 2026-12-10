@@ -345,3 +345,38 @@ class TestQc02SnapshotAttach:
         r = self._get(client)
         assert r.status_code == 503
         assert "cache-refresh --athena" in _outcome_text(r.json())
+
+
+class TestQc03BatchSubsumes:
+    """EV5640-2: a codingA/codingB-only body is accepted in a batch entry
+    exactly as on the direct route."""
+
+    BODY = {"parameter": [
+        {"name": "codingA", "valueCoding": {"system": SNOMED, "code": "44054006"}},
+        {"name": "codingB", "valueCoding": {"system": SNOMED, "code": "73211009"}},
+    ]}
+
+    def test_batch_and_direct_route_agree(self, client):
+        direct = client.post("/fhir/CodeSystem/$subsumes", json={
+            "resourceType": "Parameters", **self.BODY})
+        assert direct.status_code == 200, direct.text
+        entry = client.post("/fhir", json={
+            "resourceType": "Bundle", "type": "batch",
+            "entry": [{"request": {"method": "POST", "url": "CodeSystem/$subsumes"},
+                       "resource": {"resourceType": "Parameters", **self.BODY}}],
+        }).json()["entry"][0]
+        assert entry["response"]["status"] == "200", entry
+        assert entry["resource"] == direct.json()
+
+    def test_two_systems_in_the_codings_name_no_system(self, client):
+        body = {"resourceType": "Parameters", "parameter": [
+            {"name": "codingA", "valueCoding": {"system": SNOMED, "code": "44054006"}},
+            {"name": "codingB", "valueCoding": {"system": ICD10CM, "code": "E11"}},
+        ]}
+        entry = client.post("/fhir", json={
+            "resourceType": "Bundle", "type": "batch",
+            "entry": [{"request": {"method": "POST", "url": "CodeSystem/$subsumes"},
+                       "resource": body}],
+        }).json()["entry"][0]
+        assert entry["response"]["status"] == "400"
+        assert "system, codeA, and codeB are required" in _outcome_text(entry["resource"])

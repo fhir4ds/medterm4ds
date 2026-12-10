@@ -3126,14 +3126,19 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # a per-entry 400 on /fhir $batch while succeeding on the direct
         # route (QC-273 — the cross-handler-helper-wiring pattern,
         # GLOBAL_RULES count=4).
-        if not code_a:
-            coding_a_pair = _extract_named_coding_from_parameters(body_resource, "codingA")
-            if coding_a_pair is not None:
-                code_a = coding_a_pair[1]
-        if not code_b:
-            coding_b_pair = _extract_named_coding_from_parameters(body_resource, "codingB")
-            if coding_b_pair is not None:
-                code_b = coding_b_pair[1]
+        coding_a_pair = _extract_named_coding_from_parameters(body_resource, "codingA")
+        coding_b_pair = _extract_named_coding_from_parameters(body_resource, "codingB")
+        if not code_a and coding_a_pair is not None:
+            code_a = coding_a_pair[1]
+        if not code_b and coding_b_pair is not None:
+            code_b = coding_b_pair[1]
+        if not system and coding_a_pair is not None:
+            # EV5640-2: a coding-only body carries its system in the codings
+            # (the direct route derives it the same way). Two codings that
+            # name different systems name no single system.
+            systems = {pair[0] for pair in (coding_a_pair, coding_b_pair) if pair is not None}
+            if len(systems) == 1:
+                system = systems.pop()
         return system, code_a, code_b
 
     def _parse_active_only_body_param(
