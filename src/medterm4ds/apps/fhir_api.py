@@ -4894,9 +4894,11 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     "subsumption between different code systems is not "
                     "defined (use $translate for cross-system mappings).",
                 )
-        # Use BFS with early-exit (stop_at) so the typical case (1 hop) is one
-        # SQL query. The previous recursive get_descendants(max_depth=20) walked
-        # the entire A subtree and timed out for wide SNOMED roots.
+        # Walk UP from the code that would be below (EV5640-1): its
+        # ancestors are few, so a 'no' costs one small query per level. The
+        # downward walk with early-exit explored the whole subtree of a
+        # top-level codeA to depth 20 for every 'no' (6-70 s on the single
+        # database lane, every other engine request waiting behind it).
         # Design §2 (Athena stage 2): when the opt-in flag is set AND the
         # engine's DB carries athena_* tables AND both codes resolve to
         # Athena concept_ids via the code-identity bridge, answer from the

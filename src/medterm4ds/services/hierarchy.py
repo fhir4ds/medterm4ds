@@ -179,8 +179,9 @@ def get_descendants_bfs(
             targets (default active-only, per the QC-238 pruning).
 
     Returns (relations, depth_cap_hit) where depth_cap_hit is True if the BFS
-    reached max_depth with frontier still non-empty AND stop_at (if set) was
-    not found (i.e. there were more descendants beyond the cap).
+    reached max_depth with more descendants beyond the cap (EV5639-3: the
+    codes of the last level are asked for children once more, so a walk that
+    ends on leaves is complete, not truncated).
 
     Each returned relation's ``depth`` field carries the true BFS layer
     (QC-432: the child relations this walk composes from all report depth=1;
@@ -220,8 +221,16 @@ def get_descendants_bfs(
             break
         frontier = new_frontier
     else:
-        # Loop completed without break = depth cap was the limiter
-        if frontier:
+        # Loop completed without break: the depth cap was reached. It
+        # truncated the walk only if a code of the last level has a child
+        # the walk has not seen.
+        if frontier and any(
+            rel.target.code not in visited
+            for rel in get_children(
+                [CodeRef(source=seed.source, code=c) for c in frontier],
+                engine=engine, include_retired=include_retired,
+            )
+        ):
             depth_cap_hit = True
     return results, depth_cap_hit
 
@@ -310,22 +319,22 @@ def is_descendant(
 ) -> bool:
     """Return True if `candidate` is a descendant of `ancestor` (within max_depth).
 
-    Uses get_descendants_bfs with stop_at=candidate.code for early exit, so
-    the typical case (one hop) is one SQL query. The previous implementation
-    via get_descendants(max_depth=20) walked the entire subtree via a slow
-    recursive CTE and timed out for wide SNOMED roots.
+    Answered by walking UP from `candidate` with stop_at=ancestor.code for
+    early exit (EV5640-1): the ancestors of a code are a few dozen at most.
+    The earlier downward walk with stop_at explored the whole subtree of
+    `ancestor` to the depth cap whenever the answer was no — for a top-level
+    SNOMED code that is hundreds of thousands of codes (6-70 s on the single
+    database lane of the FHIR server, every other engine request waiting).
     """
-    if ancestor.code == candidate.code:
+    if ancestor.code == candidate.code or ancestor.source != candidate.source:
         return False
-    if ancestor.source != candidate.source:
-        return False
-    relations, _ = get_descendants_bfs(
-        ancestor,
+    relations, _ = get_ancestors_bfs(
+        candidate,
         engine=engine,
         max_depth=max_depth,
-        stop_at=candidate.code,
+        stop_at=ancestor.code,
     )
-    return any(r.target.code == candidate.code for r in relations)
+    return any(r.target.code == ancestor.code for r in relations)
 
 
 def normalize_hierarchy_direction(direction: str) -> HierarchyDirection:
