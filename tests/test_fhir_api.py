@@ -1308,18 +1308,21 @@ class TestFhirEndpoints:
         }
         with TestClient(fhir_app) as client:
             resp = client.post("/fhir/CodeSystem/$closure", json=body)
-        assert resp.status_code == 200
+            assert resp.status_code == 200
 
-        # Verify the closure table recorded the subsumption
-        manager = get_closure_manager()
-        closure = manager.get("diabetes-closure")
-        assert closure is not None
-        # 73211009 (Diabetes) should subsume 44054006 (Type 2 diabetes)
-        assert closure.check("73211009", "44054006", "SNOMEDCT_US") == "subsumes"
-        # Reverse should be subsumed-by
-        assert closure.check("44054006", "73211009", "SNOMEDCT_US") == "subsumed-by"
-        # Self-subsumption
-        assert closure.check("73211009", "73211009", "SNOMEDCT_US") == "equivalent"
+            # Verify the closure table recorded the subsumption. Read inside
+            # the app's lifetime: the tables are dropped at shutdown
+            # (EV5641-1).
+            manager = get_closure_manager()
+            closure = manager.get("diabetes-closure")
+            assert closure is not None
+            # 73211009 (Diabetes) should subsume 44054006 (Type 2 diabetes)
+            assert closure.check("73211009", "44054006", "SNOMEDCT_US") == "subsumes"
+            # Reverse should be subsumed-by
+            assert closure.check("44054006", "73211009", "SNOMEDCT_US") == "subsumed-by"
+            # Self-subsumption
+            assert closure.check("73211009", "73211009", "SNOMEDCT_US") == "equivalent"
+        assert manager.get("diabetes-closure") is None
 
     def test_closure_all_malformed_concepts_rejected_not_reset_qc264(self, fhir_app):
         """QC-264 (HIGH): a POST whose concept entries are ALL malformed must

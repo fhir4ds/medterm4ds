@@ -29,6 +29,7 @@ from medterm4ds.services.hierarchy import (
     get_code_relations,
     get_descendants_bfs,
     normalize_hierarchy_direction,
+    seeds_with_ancestors_beyond,
 )
 from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, sources_from_env
 from medterm4ds.services.lookup import get_code_infos
@@ -566,9 +567,16 @@ class McpRuntime:
         # therefore every DB-backed tool) indefinitely. Route through the
         # layer-bounded BFS (the same contract FHIR $expand uses) with a
         # result cap. Ancestors walk upward and stay small, so only the
-        # descendants direction needs the rerouting.
-        if normalize_hierarchy_direction(direction) == "descendants":
+        # descendants direction needs the rerouting. Both carry a
+        # "truncated" signal (EV5640-3: the ancestors walk was cut at
+        # max_depth without one).
+        normalized = normalize_hierarchy_direction(direction)
+        if normalized == "descendants":
             return self._descendants_bounded(
+                refs, max_depth=max_depth, limit=limit, include_retired=include_retired,
+            )
+        if normalized == "ancestors":
+            return self._ancestors_signalled(
                 refs, max_depth=max_depth, limit=limit, include_retired=include_retired,
             )
         relations = get_code_relations(
@@ -738,6 +746,42 @@ class McpRuntime:
         return self._descendants_bounded(
             refs, max_depth=max_depth, limit=limit, include_retired=include_retired,
         )
+
+    def _ancestors_signalled(
+        self,
+        refs: Sequence[CodeRef],
+        *,
+        max_depth: int,
+        limit: int | None = None,
+        include_retired: bool = False,
+    ) -> dict[str, Any]:
+        """Ancestor walk with a truncation signal (EV5640-3).
+
+        ``{"results", "truncated"}`` like ``_descendants_bounded``: True when
+        ancestors lie beyond ``max_depth``, or beyond the row cap. One row
+        past the cap is fetched so a walk that ends exactly at the cap is
+        not flagged (the CR-055 rule).
+        """
+        relations = get_code_relations(
+            refs,
+            engine=self._engine(),
+            direction="ancestors",
+            max_depth=max_depth,
+            limit=limit + 1 if limit is not None else None,
+            include_retired=include_retired,
+        )
+        truncated = limit is not None and len(relations) > limit
+        if truncated:
+            relations = relations[:limit]
+        if seeds_with_ancestors_beyond(
+            refs, relations, engine=self._engine(),
+            max_depth=max_depth, include_retired=include_retired,
+        ):
+            truncated = True
+        return {
+            "results": [relation.to_dict() for relation in relations],
+            "truncated": truncated,
+        }
 
     def _descendants_bounded(
         self,
@@ -1328,7 +1372,9 @@ def create_mcp_server(
 
         Descendant requests are layer-bounded (BFS) with a per-code result
         cap (default 1000); the response carries "truncated": true when more
-        descendants existed beyond the cap or the depth limit.
+        descendants existed beyond the cap or the depth limit. Ancestor
+        requests carry the same key, true when ancestors lie beyond
+        max_depth or the cap.
 
         include_retired: include retired/editorial-suppressed concepts as
         walk targets (default active-only)."""
@@ -1403,6 +1449,9 @@ def create_mcp_server(
         include_retired: bool = False,
     ) -> dict[str, Any]:
         """Return ancestor relationships for clinical codes.
+
+        The response carries "truncated": true when ancestors lie beyond
+        max_depth or the 1000-row cap.
 
         include_retired: include retired/editorial-suppressed concepts as
         walk targets (default active-only)."""

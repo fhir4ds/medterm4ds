@@ -54,7 +54,7 @@ from medterm4ds.services.discovery import (
     sample_source_codes,
     search_names,
 )
-from medterm4ds.services.hierarchy import get_code_relations
+from medterm4ds.services.hierarchy import get_code_relations, seeds_with_ancestors_beyond
 from medterm4ds.services.inventory import (
     DEFAULT_INVENTORY_SOURCES,
     count_source_codes,
@@ -1621,6 +1621,9 @@ def run_hierarchy(args: argparse.Namespace) -> int:
         query_chunk_size=args.query_chunk_size,
     )
     refs = _code_source_pairs(args.code, args.source)
+    # EV5640-3: codes whose ancestors lie beyond --max-depth (none for
+    # parents/children/descendants).
+    cut_ancestors: list[CodeRef] = []
     con = _connect_read_only(db_path, output=getattr(args, "output", None))
     try:
         engine = LocalDuckDBEngine(con, config=config)
@@ -1635,10 +1638,22 @@ def run_hierarchy(args: argparse.Namespace) -> int:
                 direction=args.direction,
                 max_depth=args.max_depth,
             )
+            if args.direction == "ancestors":
+                cut_ancestors = seeds_with_ancestors_beyond(
+                    refs, relations, engine=engine, max_depth=args.max_depth,
+                )
         except (ValueError, TypeError) as exc:
             raise SystemExit(f"Error: {exc}") from exc
     finally:
         con.close()
+    if cut_ancestors:
+        import sys
+        print(
+            f"Warning: the ancestors of {join_limited([f'{ref.source}/{ref.code}' for ref in cut_ancestors])} "
+            f"were cut at --max-depth {args.max_depth}; more ancestors lie "
+            "beyond (raise --max-depth).",
+            file=sys.stderr,
+        )
 
     # QC-058 (HIGH): the engine forces ``max_depth=1`` for parents/children
     # (they are 1-hop by definition). If the user explicitly passed

@@ -6,9 +6,9 @@ and descendants (via existing hierarchy services) and records which concepts
 subsume which. Subsequent subsumption checks are O(1) dict lookups instead
 of O(depth) hierarchy walks.
 
-The closure tables are in-memory (lost on server restart). Clients should
-re-initialize on each session. This is appropriate for the localhost-only
-deployment model.
+The closure tables are in-memory and end with the server's lifetime: the
+FHIR app drops them when it shuts down. Clients should re-initialize on each
+session. This is appropriate for the localhost-only deployment model.
 """
 
 from __future__ import annotations
@@ -109,11 +109,18 @@ class ClosureTable:
         # CR-057: limit= bounds each walk — unbounded per-concept BFS on
         # huge hierarchies could walk the whole source; a cap hit is
         # surfaced like a transient failure (WARNING + incomplete_since)
-        # so $subsumes callers can detect the degraded closure.
+        # so $subsumes callers can detect the degraded closure. The walk's
+        # flag reports the depth cap only (EV5639-1: a walk that stopped at
+        # the limit came back without one, a silent false not-subsumed), so
+        # one row past the limit is requested: a row over it proves the
+        # walk was cut.
         try:
             ancestors, cap_hit = get_ancestors_bfs(
-                seed, engine=engine, max_depth=20, limit=_WALK_LIMIT,
+                seed, engine=engine, max_depth=20, limit=_WALK_LIMIT + 1,
             )
+            if len(ancestors) > _WALK_LIMIT:
+                cap_hit = True
+                ancestors = ancestors[:_WALK_LIMIT]
             if cap_hit:
                 logger.warning(
                     "Ancestor walk capped at %d relations for %s in closure %s "
@@ -124,9 +131,11 @@ class ClosureTable:
             for rel in ancestors:
                 anc_key = (source, rel.target.code)
                 if anc_key in self.concepts:
-                    # ancestor subsumes this code
+                    # ancestor subsumes this code. The reverse entry is
+                    # only defaulted: when each code is an ancestor of the
+                    # other, the other walk records True there (EV5639-2).
                     self._subsumes[(anc_key, key)] = True
-                    self._subsumes[(key, anc_key)] = False
+                    self._subsumes.setdefault((key, anc_key), False)
                     new_relations.add(rel.target.code)
         except duckdb.Error as exc:
             # Transient DuckDB issue — log at WARNING (not DEBUG) so an
@@ -142,8 +151,11 @@ class ClosureTable:
         # Walk descendants: codes this one subsumes.
         try:
             descendants, cap_hit = get_descendants_bfs(
-                seed, engine=engine, max_depth=20, limit=_WALK_LIMIT,
+                seed, engine=engine, max_depth=20, limit=_WALK_LIMIT + 1,
             )
+            if len(descendants) > _WALK_LIMIT:
+                cap_hit = True
+                descendants = descendants[:_WALK_LIMIT]
             if cap_hit:
                 logger.warning(
                     "Descendant walk capped at %d relations for %s in closure "
@@ -157,7 +169,7 @@ class ClosureTable:
                 if desc_key in self.concepts:
                     # this code subsumes descendant
                     self._subsumes[(key, desc_key)] = True
-                    self._subsumes[(desc_key, key)] = False
+                    self._subsumes.setdefault((desc_key, key), False)
                     new_relations.add(rel.target.code)
         except duckdb.Error as exc:
             logger.warning(
@@ -219,6 +231,9 @@ class ClosureTable:
         can never be conflated into a false relationship.
 
         Returns: "equivalent", "subsumes", "subsumed-by", "not-subsumed".
+        When each code subsumes the other (two concepts that are parents of
+        each other in the hierarchy), the answer is "equivalent" (EV5639-2),
+        the same answer ``$subsumes`` gives.
         """
         with self._lock:
             if code_a == code_b:
@@ -226,18 +241,24 @@ class ClosureTable:
             if system is not None:
                 key_a = (system, code_a)
                 key_b = (system, code_b)
-                if self._subsumes.get((key_a, key_b)):
-                    return "subsumes"
-                if self._subsumes.get((key_b, key_a)):
-                    return "subsumed-by"
-                return "not-subsumed"
-            systems_a = {s for (s, c) in self.concepts if c == code_a}
-            systems_b = {s for (s, c) in self.concepts if c == code_b}
-            for shared in sorted(systems_a & systems_b):
-                if self._subsumes.get(((shared, code_a), (shared, code_b))):
-                    return "subsumes"
-                if self._subsumes.get(((shared, code_b), (shared, code_a))):
-                    return "subsumed-by"
+                a_subsumes_b = self._subsumes.get((key_a, key_b))
+                b_subsumes_a = self._subsumes.get((key_b, key_a))
+            else:
+                systems_a = {s for (s, c) in self.concepts if c == code_a}
+                systems_b = {s for (s, c) in self.concepts if c == code_b}
+                a_subsumes_b = False
+                b_subsumes_a = False
+                for shared in sorted(systems_a & systems_b):
+                    a_subsumes_b = self._subsumes.get(((shared, code_a), (shared, code_b)))
+                    b_subsumes_a = self._subsumes.get(((shared, code_b), (shared, code_a)))
+                    if a_subsumes_b or b_subsumes_a:
+                        break
+            if a_subsumes_b and b_subsumes_a:
+                return "equivalent"
+            if a_subsumes_b:
+                return "subsumes"
+            if b_subsumes_a:
+                return "subsumed-by"
             return "not-subsumed"
 
     def version_hash(self) -> str:
@@ -317,6 +338,11 @@ class ClosureManager:
     def list_names(self) -> list[str]:
         with self._lock:
             return list(self._tables.keys())
+
+    def clear(self) -> None:
+        """Drop every table (the FHIR app calls this at shutdown, EV5641-1)."""
+        with self._lock:
+            self._tables.clear()
 
 
 # Singleton guarded by a lock so concurrent first-callers don't race on init.

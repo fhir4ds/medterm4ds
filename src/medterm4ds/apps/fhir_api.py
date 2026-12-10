@@ -1772,6 +1772,13 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             db_executor.shutdown(wait=True, cancel_futures=True)
             ner_executor.shutdown(wait=True, cancel_futures=True)
             con.close()
+            # EV5641-1: the closure manager is a process singleton; without
+            # this, a later app in the same process inherited this app's
+            # closure tables (concepts, relations, incomplete flag). The
+            # executors are drained above, so no $closure call is in flight.
+            from medterm4ds.engines.fhir.closure import get_closure_manager
+
+            get_closure_manager().clear()
 
     app = FastAPI(
         title="medterm4ds FHIR Terminology Server",
@@ -4893,6 +4900,20 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         )
         for ref, info in zip((code_a, code_b), infos, strict=True):
             if not info:
+                # EV5639-4: the lookup above is active-only. A code that has
+                # atoms but none active is inactive, not unknown, and the
+                # message says which (one historical lookup on this path).
+                known_inactive = get_code_infos(
+                    [CodeRef(source=source, code=ref)],
+                    engine=engine,
+                    resolve_mode="historical",
+                )[0]
+                if known_inactive:
+                    return _fhir_error(
+                        400,
+                        f"Code {ref!r} is not active in code system {system_uri}; "
+                        "subsumption is tested on active concepts only.",
+                    )
                 return _fhir_error(
                     400,
                     f"Code {ref!r} is not known in code system {system_uri}; "
@@ -4920,7 +4941,14 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 return build_parameters_subsumes(athena_outcome)
         a_ref = CodeRef(source=source, code=code_a)
         b_ref = CodeRef(source=source, code=code_b)
-        if is_descendant(a_ref, b_ref, engine=engine, max_depth=20):
+        a_subsumes_b = is_descendant(a_ref, b_ref, engine=engine, max_depth=20)
+        # EV5639-2: some pairs are parents of each other (978 active mutual
+        # isa pairs in UMLS 2026AA SNOMED). Each then has every property the
+        # other has, which is the R4 definition of "equivalent"; answering
+        # "subsumes" for both orders depended on which test ran first.
+        if a_subsumes_b and is_descendant(b_ref, a_ref, engine=engine, max_depth=20):
+            return build_parameters_subsumes("equivalent")
+        if a_subsumes_b:
             return build_parameters_subsumes("subsumes")
         if is_descendant(b_ref, a_ref, engine=engine, max_depth=20):
             return build_parameters_subsumes("subsumed-by")

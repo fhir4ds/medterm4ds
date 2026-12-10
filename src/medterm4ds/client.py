@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_str
-from medterm4ds.core.models import CodeRef
+from medterm4ds.core.models import CodeRef, CodeRelation
 from medterm4ds.engines.api import RemoteApiEngine
 from medterm4ds.engines.api.engine import DEFAULT_REMOTE_TIMEOUT
 from medterm4ds.engines.base import TerminologyEngine
@@ -27,6 +28,7 @@ from medterm4ds.services.hierarchy import (
     get_code_relations,
     get_descendants,
     get_parents,
+    seeds_with_ancestors_beyond,
 )
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
@@ -239,16 +241,23 @@ class Terminology:
         """Traverse parents, children, ancestors, or descendants.
 
         ``include_retired=True`` includes retired/editorial-suppressed
-        concepts as walk targets (default active-only).
+        concepts as walk targets (default active-only). An ancestors walk
+        cut at ``max_depth`` is logged at WARNING.
         """
-        return get_code_relations(
-            _code_refs_from_args(source_or_codes, code)[0],
+        refs = _code_refs_from_args(source_or_codes, code)[0]
+        relations = get_code_relations(
+            refs,
             engine=self.engine,
             direction=direction,
             max_depth=max_depth,
             limit=limit,
             include_retired=include_retired,
         )
+        if direction == "ancestors":
+            _warn_on_cut_ancestors(
+                refs, relations, self.engine, max_depth=max_depth, include_retired=include_retired,
+            )
+        return relations
 
     def hierarchy_df(
         self,
@@ -330,14 +339,21 @@ class Terminology:
         """Return ancestor relationships.
 
         ``include_retired=True`` includes retired/editorial-suppressed
-        concepts as walk targets (default active-only).
+        concepts as walk targets (default active-only). A walk cut at
+        ``max_depth`` is logged at WARNING: the list is then missing
+        ancestors of the deeper codes.
         """
-        return get_ancestors(
-            _code_refs_from_args(source_or_codes, code)[0],
+        refs = _code_refs_from_args(source_or_codes, code)[0]
+        relations = get_ancestors(
+            refs,
             engine=self.engine,
             max_depth=max_depth,
             include_retired=include_retired,
         )
+        _warn_on_cut_ancestors(
+            refs, relations, self.engine, max_depth=max_depth, include_retired=include_retired,
+        )
+        return relations
 
     def descendants(
         self,
@@ -1053,6 +1069,34 @@ def _coerce_code_input(value: CodeInput) -> CodeRef:
 
 def _as_dicts(rows: Sequence[Any]) -> list[dict[str, Any]]:
     return [row.to_dict() if hasattr(row, "to_dict") else dict(row) for row in rows]
+
+
+logger = logging.getLogger(__name__)
+
+
+def _warn_on_cut_ancestors(
+    refs: Sequence[CodeRef],
+    relations: Sequence[CodeRelation],
+    engine: TerminologyEngine,
+    *,
+    max_depth: int,
+    include_retired: bool = False,
+) -> None:
+    """Log at WARNING when an ancestors walk of ``refs`` was cut (EV5640-3).
+
+    ``ancestors()`` and ``hierarchy()`` return a plain list, so a depth cut
+    has no place in the return value; the warning is the signal.
+    """
+    cut = seeds_with_ancestors_beyond(
+        refs, relations, engine=engine, max_depth=max_depth, include_retired=include_retired,
+    )
+    if cut:
+        logger.warning(
+            "The ancestors of %s were cut at max_depth=%d; more ancestors "
+            "lie beyond (raise max_depth).",
+            ", ".join(f"{ref.source}/{ref.code}" for ref in cut),
+            max_depth,
+        )
 
 
 def _missing_code_info(ref: CodeRef) -> dict[str, Any]:

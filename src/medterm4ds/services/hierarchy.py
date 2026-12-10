@@ -125,6 +125,46 @@ def get_ancestors(
     )
 
 
+def seeds_with_ancestors_beyond(
+    codes: Sequence[CodeRef | tuple[str, str]],
+    relations: Sequence[CodeRelation],
+    engine: HierarchyEngine,
+    *,
+    max_depth: int,
+    include_retired: bool = False,
+) -> list[CodeRef]:
+    """Return the codes of ``codes`` whose ancestors were cut at ``max_depth``.
+
+    ``get_ancestors`` stops at ``max_depth`` and returns a plain list, so a
+    code deeper in the hierarchy loses ancestors without a marker
+    (EV5640-3: 31 of the 33 ancestors of SNOMED 44054006 at the default depth
+    of 5). Pass the seed codes and the relations the walk returned; the codes
+    whose last level still has a parent the walk did not reach come back, in
+    the order of ``relations``. One parent query, made only for a walk that
+    reached ``max_depth``.
+
+    A row ``limit`` applied to the walk is not examined here.
+    """
+    seeds = [
+        item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
+        for item in codes
+    ]
+    by_key = {(seed.source, seed.code): seed for seed in seeds}
+    reached: dict[CodeRef, set[str]] = {seed: {seed.code} for seed in seeds}
+    last_level: dict[CodeRef, list[CodeRef]] = {}
+    for rel in relations:
+        seed = by_key[(rel.source.source, rel.source.code)]
+        reached[seed].add(rel.target.code)
+        if rel.depth == max_depth:
+            last_level.setdefault(seed, []).append(rel.target)
+    cut: list[CodeRef] = []
+    for seed, codes_at_depth in last_level.items():
+        parents = get_parents(codes_at_depth, engine=engine, include_retired=include_retired)
+        if any(parent.target.code not in reached[seed] for parent in parents):
+            cut.append(seed)
+    return cut
+
+
 def get_descendants(
     codes: Sequence[CodeRef | tuple[str, str]],
     engine: HierarchyEngine,
@@ -178,10 +218,14 @@ def get_descendants_bfs(
         include_retired: include retired/editorial-suppressed concepts as walk
             targets (default active-only, per the QC-238 pruning).
 
-    Returns (relations, depth_cap_hit) where depth_cap_hit is True if the BFS
-    reached max_depth with more descendants beyond the cap (EV5639-3: the
+    Returns (relations, depth_cap_hit) where depth_cap_hit is True if the
+    BFS reached max_depth with more descendants beyond the cap (EV5639-3: the
     codes of the last level are asked for children once more, so a walk that
-    ends on leaves is complete, not truncated).
+    ends on leaves is complete, not truncated). The flag is the DEPTH signal
+    only: a walk that stopped at ``limit`` returns without one. Callers that
+    need to know whether the limit cut the walk ask for one row more than
+    they want and compare the row count (the caller's count signal); reading
+    the flag for that left a capped walk silent (EV5639-1).
 
     Each returned relation's ``depth`` field carries the true BFS layer
     (QC-432: the child relations this walk composes from all report depth=1;
@@ -195,6 +239,16 @@ def get_descendants_bfs(
     results: list[CodeRelation] = []
     depth_cap_hit = False
     found_target = False
+
+    def unseen_children_exist(codes: list[str]) -> bool:
+        return any(
+            rel.target.code not in visited
+            for rel in get_children(
+                [CodeRef(source=seed.source, code=c) for c in codes],
+                engine=engine, include_retired=include_retired,
+            )
+        )
+
     for _depth in range(max_depth):
         if not frontier:
             break
@@ -224,13 +278,7 @@ def get_descendants_bfs(
         # Loop completed without break: the depth cap was reached. It
         # truncated the walk only if a code of the last level has a child
         # the walk has not seen.
-        if frontier and any(
-            rel.target.code not in visited
-            for rel in get_children(
-                [CodeRef(source=seed.source, code=c) for c in frontier],
-                engine=engine, include_retired=include_retired,
-            )
-        ):
+        if frontier and unseen_children_exist(frontier):
             depth_cap_hit = True
     return results, depth_cap_hit
 
@@ -268,8 +316,10 @@ def get_ancestors_bfs(
             targets (default active-only, per the QC-238 pruning).
 
     Returns (relations, depth_cap_hit) where depth_cap_hit is True if the
-    BFS reached max_depth with a non-empty frontier and stop_at (if set) was
-    not found.
+    BFS reached max_depth with ancestors it has not seen (the same contract
+    as ``get_descendants_bfs``: the DEPTH signal only; a walk that stopped at
+    ``limit`` returns without one, and callers read the limit from the row
+    count).
     """
     if max_depth < 1:
         return [], False
@@ -278,6 +328,16 @@ def get_ancestors_bfs(
     results: list[CodeRelation] = []
     depth_cap_hit = False
     found_target = False
+
+    def unseen_parents_exist(codes: list[str]) -> bool:
+        return any(
+            rel.target.code not in visited
+            for rel in get_parents(
+                [CodeRef(source=seed.source, code=c) for c in codes],
+                engine=engine, include_retired=include_retired,
+            )
+        )
+
     for _depth in range(max_depth):
         if not frontier:
             break
@@ -304,8 +364,10 @@ def get_ancestors_bfs(
             break
         frontier = new_frontier
     else:
-        # Loop completed without break = depth cap was the limiter
-        if frontier:
+        # Loop completed without break: the depth cap was reached. It
+        # truncated the walk only if a code of the last level has a parent
+        # the walk has not seen.
+        if frontier and unseen_parents_exist(frontier):
             depth_cap_hit = True
     return results, depth_cap_hit
 
