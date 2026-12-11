@@ -340,15 +340,10 @@ class McpRuntime:
         resolve_mode: str = "historical",
         output_format: str = "dict",
     ) -> dict[str, Any] | str:
-        from medterm4ds.services.resolution import effective_code_refs
         refs = build_code_refs(codes, sources)
-        _effective, results = effective_code_refs(
+        results = resolve_codes(
             refs, engine=self._engine(), resolve_mode=resolve_mode
         )
-        if results is None:
-            # active_only fast-path for non-NDC inputs — still return
-            # CodeResolution rows for shape-stability.
-            results = resolve_codes(_effective, engine=self._engine())
         payload = {"results": [result.to_dict() for result in results]}
         # QC-364 (MEDIUM): render ALL rows in table mode, matching the CLI
         # table for the same query (render_table direct call in the CLI is

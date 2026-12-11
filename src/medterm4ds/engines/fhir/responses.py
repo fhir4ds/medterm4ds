@@ -11,6 +11,7 @@ from typing import Any
 from medterm4ds.core.models import CodeInfo, CodeMapping
 from medterm4ds.engines.fhir import (
     SYSTEM_TO_FHIR_URI,
+    fhir_uri_to_system,
     system_to_fhir_uri,
 )
 
@@ -61,16 +62,36 @@ def build_parameters_lookup(
     system_uri: str,
     custom_properties: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a FHIR Parameters resource for CodeSystem $lookup."""
+    """Build a FHIR Parameters resource for CodeSystem $lookup.
+
+    Out ``system`` and ``code`` name ONE code. When the service answers in
+    another system than the one queried (NDC -> RXNORM: an NDC has no atom
+    of its own, the lookup returns the RxNorm concept), ``system`` is the
+    URI of the returned code's source, not the queried URI — the queried
+    URI paired with the RxNorm CUI is a code that does not exist in that
+    system (EV5645-1: it failed the server's own $validate-code). The
+    other surfaces of the same lookup (Python, REST, MCP, CLI) answer
+    ``RXNORM/<rxcui>`` too.
+    """
     if code_info is None:
         return build_operation_outcome(
             "error", "not-found", "Code not found in the specified system."
         )
 
+    out_system_uri = system_uri
+    queried_source = fhir_uri_to_system(system_uri)
+    returned_uri = system_to_fhir_uri(code_info.code.source)
+    if (
+        queried_source is not None
+        and code_info.code.source != queried_source
+        and returned_uri is not None
+    ):
+        out_system_uri = returned_uri
+
     params: list[dict[str, Any]] = [
-        _param("name", _system_display_name(system_uri)),
+        _param("name", _system_display_name(out_system_uri)),
         _param("code", code_info.code.code, "valueCode"),
-        _param("system", system_uri, "valueUri"),
+        _param("system", out_system_uri, "valueUri"),
         _param("display", code_info.name or code_info.code.code),
         _param("abstract", False, "valueBoolean"),
     ]

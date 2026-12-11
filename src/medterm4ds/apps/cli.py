@@ -1552,14 +1552,9 @@ def run_resolve(args: argparse.Namespace) -> int:
     con = _connect_read_only(db_path, output=getattr(args, "output", None))
     try:
         engine = LocalDuckDBEngine(con, config=_local_duckdb_config_from_args(args))
-        from medterm4ds.services.resolution import effective_code_refs
-        _effective, resolutions = effective_code_refs(
+        resolutions = resolve_codes(
             refs, engine=engine, resolve_mode=args.resolve_mode
         )
-        if resolutions is None:
-            # active_only fast-path for non-NDC inputs — still return
-            # CodeResolution rows for shape-stability.
-            resolutions = resolve_codes(_effective, engine=engine)
         rows = [resolution.to_dict() for resolution in resolutions]
     finally:
         con.close()

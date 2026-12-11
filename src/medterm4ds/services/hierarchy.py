@@ -9,6 +9,7 @@ from typing import cast
 from medterm4ds.core.models import CodeRef, CodeRelation
 from medterm4ds.core.normalize import validate_code_nonempty, validate_source_sab
 from medterm4ds.engines.base import HierarchyDirection, HierarchyEngine
+from medterm4ds.services.resolution import effective_code_refs
 
 _DIRECTION_ALIASES = {
     "parent": "parents",
@@ -53,17 +54,7 @@ def get_code_relations(
             raise TypeError(f"limit must be an integer or None, got {type(limit).__name__}")
         if limit < 0:
             raise ValueError("limit must be non-negative")
-    normalized = [
-        item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
-        for item in codes
-    ]
-    # EV1507-1 (MEDIUM): the two canonical guards every other (source, code)
-    # service applies (QC-422/414/431). An empty or URI-form source, or an
-    # empty code, is a caller error, not an empty walk: before this the engine
-    # answered [] and warned that the prepared tables were stale for source ''.
-    for ref in normalized:
-        validate_source_sab(ref.source)
-        validate_code_nonempty(str(ref.code))
+    normalized = hierarchy_code_refs(codes, engine)
     return engine.get_code_relations(
         normalized,
         direction=normalized_direction,
@@ -71,6 +62,42 @@ def get_code_relations(
         limit=limit,
         include_retired=include_retired,
     )
+
+
+def hierarchy_code_refs(
+    codes: Sequence[CodeRef | tuple[str, str]],
+    engine: HierarchyEngine,
+) -> list[CodeRef]:
+    """The codes a hierarchy walk uses, in input order.
+
+    EV1507-1 (MEDIUM): the two canonical guards every other (source, code)
+    service applies (QC-422/414/431). An empty or URI-form source, or an
+    empty code, is a caller error, not an empty walk.
+
+    EV5647-3: an NDC is not a concept of any hierarchy — its lookup answer
+    is the RxNorm concept (services.lookup, mapping and patient_friendly all
+    go through effective_code_refs). Walk that concept, as they do; before
+    this an NDC answered [] here. Only NDC inputs need the translation, so
+    other inputs never touch the resolver. Every consumer that keys results
+    back to the input codes (the facade's cut-at-depth warning) must pass
+    its seeds through here too, or it looks up a code the walk never used.
+    """
+    normalized = [
+        item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
+        for item in codes
+    ]
+    for ref in normalized:
+        validate_source_sab(ref.source)
+        validate_code_nonempty(str(ref.code))
+    ndc_positions = [i for i, ref in enumerate(normalized) if ref.source == "NDC"]
+    if ndc_positions:
+        effective, _resolutions = effective_code_refs(
+            [normalized[i] for i in ndc_positions],
+            engine=engine,
+        )
+        for position, ref in zip(ndc_positions, effective, strict=True):
+            normalized[position] = ref
+    return normalized
 
 
 def get_parents(

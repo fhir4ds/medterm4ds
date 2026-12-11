@@ -215,6 +215,7 @@ class ConceptMapRequest(BaseModel):
 
 class ResolveRequest(BaseModel):
     codes: list[CodeInput] = Field(default_factory=list, max_length=MAX_CODES_PER_REQUEST)
+    resolve_mode: str = "historical"
 
 
 class OptimizeRequest(BaseModel):
@@ -385,6 +386,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             resolve_codes,
             [code.to_ref() for code in payload.codes],
             engine=engine,
+            resolve_mode=payload.resolve_mode,
         )
         return {"results": [result.to_dict() for result in results]}
 

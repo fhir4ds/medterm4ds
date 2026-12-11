@@ -28,6 +28,7 @@ from medterm4ds.services.hierarchy import (
     get_code_relations,
     get_descendants,
     get_parents,
+    hierarchy_code_refs,
     seeds_with_ancestors_beyond,
 )
 from medterm4ds.services.lookup import get_code_infos
@@ -344,6 +345,9 @@ class Terminology:
         ancestors of the deeper codes.
         """
         refs = _code_refs_from_args(source_or_codes, code)[0]
+        # EV5647-3: the walk uses the translated codes (NDC -> RxNorm); the
+        # cut-at-depth check keys its rows by these.
+        refs = hierarchy_code_refs(refs, self.engine)
         relations = get_ancestors(
             refs,
             engine=self.engine,
@@ -391,26 +395,15 @@ class Terminology:
     ):
         """Resolve active, obsolete, historical, and NDC inputs.
 
-        ``resolve_mode`` mirrors the lookup surface and
-        ``effective_code_refs`` semantics: ``active_only`` skips historical
-        resolution for non-NDC inputs (fast path), ``historical`` returns the
-        full resolution rows (input atom + replacement candidates),
-        ``resolve_current`` returns the resolved active replacement. Default
-        ``historical`` preserves prior single-call ``resolve()`` behavior.
+        ``resolve_mode`` (default ``historical``) selects what the rows
+        cover, per :func:`medterm4ds.services.resolution.resolve_codes`:
+        ``historical`` and ``resolve_current`` return the full resolution
+        row of every code (the current code is in ``resolved``);
+        ``active_only`` runs no replacement search — active codes answer
+        ``active``, every other code ``not_found``.
         """
-        from medterm4ds.services.resolution import effective_code_refs
         codes, single = _code_refs_from_args(source_or_codes, code)
-        _effective, rows = effective_code_refs(
-            codes, engine=self.engine, resolve_mode=resolve_mode
-        )
-        if rows is None:
-            # active_only fast-path for non-NDC inputs: still return
-            # CodeResolution objects so the surface stays shape-stable. For
-            # active codes, resolve_codes returns active_exact without
-            # invoking the replacement search; non-active codes fall through
-            # to the historical path (consistent with the active-only
-            # lookup behavior).
-            rows = resolve_codes(_effective, engine=self.engine)
+        rows = resolve_codes(codes, engine=self.engine, resolve_mode=resolve_mode)
         return rows[0] if single else rows
 
     def expand_url(self, url: str, *, count: int = 1000) -> list[CodeRef]:
@@ -1004,13 +997,23 @@ def _code_refs_from_args(
                 f"{type(code).__name__} ({code!r})"
             )
         if isinstance(code, Iterable) and not isinstance(code, (str, bytes, bytearray)):
+            # EV5645-3: one pass over the iterable. The old shape checked
+            # the items in one ``for`` and built the refs in a second
+            # comprehension, which (a) consumed a generator twice — the
+            # second pass saw an empty iterable and answered ``[]`` — and
+            # (b) never checked the item type, so ``[74863000]`` reached the
+            # service and ``[["x"]]`` became the code ``"['x']"``.
+            refs: list[CodeRef] = []
             for value in code:
-                if isinstance(value, Mapping):
+                # EV5633-5: a mapping iterates as its keys, which read as
+                # one not-found code per key.
+                if not isinstance(value, str):
                     raise TypeError(
                         "code must be a string or a sequence of strings, got "
                         f"{type(value).__name__} ({value!r})"
                     )
-            return [CodeRef(source=source_or_codes, code=value) for value in code], False
+                refs.append(CodeRef(source=source_or_codes, code=value))
+            return refs, False
         if isinstance(code, (bytes, bytearray)):
             hint = "; decode bytes to str before passing them"
         else:
@@ -1029,9 +1032,7 @@ def _code_refs_from_args(
     try:
         codes = [_coerce_code_input(item) for item in source_or_codes]
     except TypeError as exc:
-        raise TypeError(
-            "Code inputs must be CodeRef objects or (source, code) tuples."
-        ) from exc
+        raise TypeError(str(exc)) from exc
     return codes, False
 
 
@@ -1064,7 +1065,10 @@ def _coerce_code_input(value: CodeInput) -> CodeRef:
                 f"({code!r}); pass code=\"{code}\" instead"
             )
         return CodeRef(source=source, code=code)
-    raise TypeError
+    raise TypeError(
+        f"Code inputs must be CodeRef objects or (source, code) "
+        f"tuples, got {type(value).__name__} ({value!r})"
+    )
 
 
 def _as_dicts(rows: Sequence[Any]) -> list[dict[str, Any]]:

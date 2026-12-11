@@ -397,6 +397,7 @@ def _code_resolution(row: Mapping[str, Any]) -> CodeResolution:
             for candidate in row.get("candidates", [])
             if isinstance(candidate, Mapping)
         ),
+        candidates_truncated=bool(row.get("candidates_truncated", False)),
         matched_via=_provenance(row.get("matched_via")),
     )
 

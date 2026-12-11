@@ -155,12 +155,16 @@ _HIERARCHY_RELATIONSHIPS = {
     "ancestors": "ancestor",
     "descendants": "descendant",
 }
+# RELAs that make an obsolete code's target its current equivalent. Shared
+# with the code_replacements builder (engines.duckdb.prepared). EV5646-2:
+# ``moved_to`` was removed — every one of its 22,758 SNOMED rows on 2026AA
+# points at a namespace concept ("Extension Namespace 1000009"), so 21,411
+# retired codes answered ``replaced`` by a placeholder.
 _REPLACEMENT_RELAS = (
     "replaced_by",
     "same_as",
     "possibly_replaced_by",
     "mapped_to",
-    "moved_to",
 )
 _DEFAULT_OPTIMIZE_REL = {
     "ICD10CM": "isa",
@@ -447,13 +451,21 @@ def _chunks(values: Sequence[T], size: int) -> Iterator[list[T]]:
     return chunks(values, size)
 
 
+def _is_ascii_digit(ch: str) -> bool:
+    return len(ch) == 1 and "0" <= ch <= "9"
+
+
+def _is_ascii_digits(text: str) -> bool:
+    return bool(text) and all(_is_ascii_digit(ch) for ch in text)
+
+
 def _ndc_candidates(code: str) -> list[str]:
     raw = str(code).strip()
     if not raw:
         return []
     if "-" in raw:
         parts = raw.split("-")
-        if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        if len(parts) != 3 or not all(_is_ascii_digits(part) for part in parts):
             return []
         labeler, product, package = parts
         if (len(labeler), len(product), len(package)) == (4, 4, 2):
@@ -472,7 +484,10 @@ def _ndc_candidates(code: str) -> list[str]:
     # mrsat — caller received ndc_resolved for a malformed input. Whitespace
     # is still stripped because real-world NDC inputs sometimes include
     # cosmetic spaces; letters are NOT (NDC is digits-only by FDA spec).
-    if any(not (ch.isdigit() or ch.isspace()) for ch in raw):
+    # EV5645-4: ``str.isdigit()`` is also true for '²', fullwidth and
+    # Arabic-Indic digits — an NDC label is ASCII digits only, so those are
+    # refused like letters (``invalid_ndc``) instead of being searched for.
+    if any(not (_is_ascii_digit(ch) or ch.isspace()) for ch in raw):
         return []
     digits = re.sub(r"\s", "", raw)
     if len(digits) == 11:
