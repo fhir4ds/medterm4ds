@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from medterm4ds.core.display import join_limited
 from medterm4ds.core.models import CodeRef, NameSearchResult, SourceStats
 from medterm4ds.engines.duckdb._engine_base import *  # noqa: F401,F403
 
@@ -247,9 +248,12 @@ class _DiscoveryOps:
             # database's source presence is static for the process lifetime.
             found_sources = self.sources_present(table_name, source_col, normalized_sources)
             if not found_sources:
+                # EV5658-2 (QC-396 on the sibling surface): 3,000 unknown
+                # names produced a 34,926-character message; capped as
+                # services/discovery.py caps its own.
                 raise ValueError(
                     "source(s) not found in this database: "
-                    + ", ".join(repr(s) for s in normalized_sources)
+                    + join_limited(normalized_sources, repr_values=True)
                 )
             filters.append(f"{source_col} IN ({','.join(['?'] * len(normalized_sources))})")
             filter_params.extend(normalized_sources)

@@ -158,7 +158,10 @@ def validate_source_sab(source: str) -> None:
             "source must be a non-empty vocabulary name (UMLS SAB, "
             f"e.g. SNOMEDCT_US), got {source!r}."
         )
-    if "://" in source or source.lower().startswith("urn:oid:"):
+    # The name is judged on its stripped form: a comma-separated inventory
+    # carries its separators' spaces ('SNOMED, urn:oid:...').
+    stripped = source.strip()
+    if "://" in stripped or stripped.lower().startswith("urn:oid:"):
         raise ValueError(
             f"source expects a UMLS SAB string (e.g. SNOMEDCT_US), got "
             f"{source!r} (looks like a URI/OID). FHIR URIs are not accepted "

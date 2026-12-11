@@ -23,6 +23,12 @@ from pathlib import Path
 from typing import Any
 
 from medterm4ds.core.sql import sql_literal
+from medterm4ds.services.discovery import (
+    MAX_DISCOVERY_LIMIT,
+    MIN_SEARCH_QUERY_CHARS,
+    _require_int,
+    _require_str,
+)
 
 # vocabulary_id -> FHIR system URI correspondence. Seeded from the
 # omoponfhir OmopCodeableConceptMapping enum (the real-consumer seam
@@ -776,6 +782,9 @@ def get_athena_ancestors(
     # search_athena_concepts validation shape.
     if max_depth is not None and max_depth < 1:
         raise ValueError(f"max_depth must be at least 1 (got {max_depth})")
+    # EV5658-4: a non-integer id reached the SQL layer and raised a raw
+    # duckdb.ConversionException.
+    concept_id = _require_int("concept_id", concept_id)
     _check_athena_schema(con)
     sql = """
         SELECT a.ancestor_concept_id, c.concept_name, c.domain_id,
@@ -811,10 +820,14 @@ def get_athena_descendants(
     # ('LIMIT/OFFSET cannot be negative') and max_depth=-1 silently
     # returned []. Mirror the sibling search_athena_concepts validation
     # shape (search_athena_concepts: 'limit must be at least 1').
+    limit = _require_int("limit", limit)
     if limit < 1:
         raise ValueError(f"limit must be at least 1 (got {limit})")
+    if limit > MAX_DISCOVERY_LIMIT:
+        raise ValueError(f"limit must be at most {MAX_DISCOVERY_LIMIT} (got {limit})")
     if max_depth is not None and max_depth < 1:
         raise ValueError(f"max_depth must be at least 1 (got {max_depth})")
+    concept_id = _require_int("concept_id", concept_id)
     _check_athena_schema(con)
     sql = """
         SELECT a.descendant_concept_id, c.concept_name, c.domain_id,
@@ -885,6 +898,11 @@ def athena_subsumes(
     return "not-subsumed"
 
 
+def _like_literal(text: str) -> str:
+    """Escape the ILIKE metacharacters so ``text`` matches literally."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def search_athena_concepts(
     con,
     query: str,
@@ -896,10 +914,21 @@ def search_athena_concepts(
 ) -> list[dict[str, object]]:
     """Search athena_concept names with Athena-native filters
     (design §2): domain_id, vocabulary_id, invalid_reason."""
-    if not str(query).strip():
+    # EV5658-4 (QC-122/217/218 drift): the discovery validators, as on
+    # search_names. None used to be searched as the text "None" and an
+    # unbounded limit materialized the whole table.
+    query = _require_str("query", query)
+    if not query.strip():
         raise ValueError("query must be a non-empty string")
+    if len(query.strip()) < MIN_SEARCH_QUERY_CHARS:
+        raise ValueError(
+            f"query must be at least {MIN_SEARCH_QUERY_CHARS} characters"
+        )
+    limit = _require_int("limit", limit)
     if limit < 1:
         raise ValueError("limit must be at least 1")
+    if limit > MAX_DISCOVERY_LIMIT:
+        raise ValueError(f"limit must be at most {MAX_DISCOVERY_LIMIT} (got {limit})")
     # EV08-QA-01 (MEDIUM, run-2): the last athena query surface without
     # the schema guard (run-1 fixed subsumes only) — on a UMLS-only DB
     # (the standard MCP configuration) a raw duckdb.CatalogException
@@ -936,9 +965,9 @@ def search_athena_concepts(
                concept_class_id, standard_concept, concept_code,
                invalid_reason
         FROM athena_concept
-        WHERE concept_name ILIKE ?
+        WHERE concept_name ILIKE ? ESCAPE '\\'
     """
-    params: list[object] = [f"%{query}%"]
+    params: list[object] = [f"%{_like_literal(query)}%"]
     if domain_id is not None:
         sql += " AND domain_id = ?"
         params.append(domain_id)

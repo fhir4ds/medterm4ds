@@ -151,7 +151,8 @@ class TestEv07SkepticHostileNumbers:
 
     @pytest.mark.parametrize("value", ["0", "-1"])
     def test_athena_negative_limit_clean(self, value, empty_db, capsys):
-        rc = main(["athena-concepts", "--db", str(empty_db), "--query", "x", "--limit", value])
+        # EV5658-4: the query is long enough for the limit check to be the one that fires.
+        rc = main(["athena-concepts", "--db", str(empty_db), "--query", "xy", "--limit", value])
         assert rc == 2
         assert "limit must be at least 1" in capsys.readouterr().err
 
