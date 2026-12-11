@@ -18,6 +18,7 @@ from medterm4ds.domains import evidence as evidence_domain
 from medterm4ds.domains import terminology as terminology_domain
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.outputs import render_output
+from medterm4ds.outputs.render import validate_output_format
 from medterm4ds.services.conceptmap import get_concept_map
 from medterm4ds.services.discovery import (
     get_code_ttys,
@@ -668,6 +669,10 @@ class McpRuntime:
         # flat" — a parameter that does not exist on this surface.
         if rule_format not in {"compact", "flat"}:
             raise ValueError("rule_format must be compact or flat")
+        # EV5655 (recorded, not filed): the render format was refused only
+        # after the whole optimize had run (1.8 s on ICD10CM, far longer on
+        # SNOMED/LNC). Validate it before the query, like rule_format.
+        validate_output_format(output_format)
         result = optimize_codes(
             [CodeRef(source=source, code=code) for code in codes],
             engine=self._engine(),
