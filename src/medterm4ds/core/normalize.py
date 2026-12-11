@@ -38,8 +38,26 @@ SOURCE_SAB_ALIASES: dict[str, tuple[str, ...]] = {
 
 
 def expand_source_aliases(names) -> set[str]:
-    """Uppercase ``names`` and widen each with its pairwise SAB aliases."""
-    widened = {n.upper() for n in names}
+    """Resolve ``names`` to SABs and widen each with its pairwise SAB aliases.
+
+    A name is first resolved through ``SOURCE_MAP`` (the library's own name
+    registry: ``lookup("SNOMED CT", ...)`` and ``lookup("RXN", ...)`` accept
+    them), then widened pairwise. EV5649-1 (QC-16): the search modes used
+    only the pairwise step, so ``sources=["SNOMED CT"]`` / ``["RXN"]`` /
+    ``["ICD-10-CM"]`` silently returned nothing where the SAB served rows.
+
+    A non-string entry is a named ``TypeError`` (EV5648-4): it used to fail
+    on ``.upper()`` with a bare ``AttributeError``.
+    """
+    sab_names = []
+    for position, name in enumerate(names):
+        if not isinstance(name, str):
+            raise TypeError(
+                f"sources[{position}] must be a string, got "
+                f"{type(name).__name__}"
+            )
+        sab_names.append(normalize_source(name.upper()))
+    widened = set(sab_names)
     for name in tuple(widened):
         widened.update(SOURCE_SAB_ALIASES.get(name, ()))
     return widened

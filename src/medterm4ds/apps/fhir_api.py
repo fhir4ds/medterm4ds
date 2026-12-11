@@ -35,7 +35,7 @@ from medterm4ds.apps._request_limits import (
     RequestBodyGuard,
 )
 from medterm4ds.core.config import local_duckdb_config
-from medterm4ds.core.env import env_bool, env_int, env_port, env_str
+from medterm4ds.core.env import env_bool, env_int, env_number, env_port, env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.core.paths import DEFAULT_FHIR4PX_BASELINE_DIR, cache_dir, env_pin
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
@@ -87,6 +87,7 @@ from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, sources_fro
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.search import MAX_QUERY_CHARS as MAX_SEARCH_QUERY_CHARS
+from medterm4ds.services.search import MAX_SEARCH_COUNT
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +102,12 @@ DEFAULT_PORT = 8001
 # crash zone while staying far above real clinical-note sizes. Root cause is
 # upstream (PyFastNER C code); this cap is the mitigation. Operators can still
 # override via MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS but should stay below 70K.
-MAX_EXTRACT_TEXT_CHARS = int(env_str("MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS", "50000"))
+# EV5652-1 (QC-16): a non-numeric or non-positive value used to break
+# ``import medterm4ds`` (every surface); it now warns, naming the variable,
+# and keeps the default (``env_number``, core.env).
+MAX_EXTRACT_TEXT_CHARS = env_number(
+    "MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS", 50000, minimum=1
+)
 # Cap on rendered length of user-supplied strings in error messages. Defends
 # against reflected XSS in EHR clients that render OperationOutcome.diagnostics
 # as HTML, and against log-injection via control chars.
@@ -6039,7 +6045,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # QC-423 (MEDIUM): min_length=1 — an empty system previously passed
         # the `if system:` check and WIDENED to all systems on $search.
         system: str | None = Query(None, min_length=1, description="Restrict to system URI"),
-        count: int = Query(20, ge=1, le=200),
+        count: int = Query(20, ge=1, le=MAX_SEARCH_COUNT),
         searchMode: str = Query("lexical", pattern="^(lexical|hybrid|semantic|canonical)$"),
         resultTypes: str | None = Query(None, description="Comma-separated result types for canonical mode (condition,medication,drug_class,lab,vital,procedure,vaccine,symptom)"),
     ):
@@ -6106,9 +6112,18 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         params = _parse_parameters(body)
         query_text = params.get("query") or params.get("_query")
         system = params.get("system")
-        count = _parse_count_param(params.get("count"), default=20, max_value=200)
+        # EV5648-1 (QC-16): a present-but-empty system fell through
+        # ``if system_uri:`` to sources=None — every system, where the GET
+        # route (min_length=1) rejects it. Same rule as $expand's
+        # _resolve_sources: present means non-empty; absent means all.
+        if system is not None and not system.strip():
+            return _fhir_error_response(
+                request, 400,
+                "system must not be empty; omit it to search every system.",
+            )
+        count = _parse_count_param(params.get("count"), default=20, max_value=MAX_SEARCH_COUNT)
         if count is None:
-            return _fhir_error_response(request, 400, f"count must be an integer in [1, 200] (got {params.get('count')!r}).")
+            return _fhir_error_response(request, 400, f"count must be an integer in [1, {MAX_SEARCH_COUNT}] (got {params.get('count')!r}).")
         search_mode = params.get("searchMode", "lexical")
         if not query_text:
             return _fhir_error_response(request, 400, "query is required.")
@@ -6133,7 +6148,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
     @app.get("/fhir/CodeSystem/$extract")
     async def extract_get(
         request: Request,
-        text: str = Query(..., min_length=1, max_length=MAX_EXTRACT_TEXT_CHARS, description="Free text to extract concepts from"),
+        text: str = Query(..., min_length=1, description="Free text to extract concepts from"),
         format: str = Query("codes", pattern="^(codes|terms|annotated)$"),
         nerLabels: str | None = Query(None, description="Comma-separated NER labels to detect (default: lab test,vital sign,panel,therapeutic agent,therapeutic class,immunization,medical intervention,disorder,symptom)"),
         resultTypes: str | None = Query(None, description="Comma-separated result types to filter (condition,medication,drug_class,lab,vital,procedure,vaccine,symptom)"),
@@ -6162,6 +6177,11 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             )
         except ValueError as exc:
             return _fhir_error_response(request, 400, str(exc))
+        # EV5651-5 (QC-16): the over-length check lives in the handler, not
+        # a Query max_length — FastAPI's 422 here against the POST
+        # handler's 400 was one violation with two statuses (TS-13 W1).
+        if len(text) > MAX_EXTRACT_TEXT_CHARS:
+            return _over_limit_text_response(request, len(text))
         # EV05-QA-05 (QC-122 parity): whitespace-only text passes
         # min_length=1 and burns a full NER pass to return an empty Bundle.
         if not text.strip():
@@ -6274,12 +6294,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 request, 400, "text must not be empty or whitespace-only.",
             )
         if len(text) > MAX_EXTRACT_TEXT_CHARS:
-            return _fhir_error_response(
-                request,
-                400,
-                f"text length {len(text)} exceeds max {MAX_EXTRACT_TEXT_CHARS} chars "
-                f"(set MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS to override).",
-            )
+            return _over_limit_text_response(request, len(text))
         # QC-163/QC-174: GET validates format/mode/minGrade via Query patterns
         # (422 before any NER work); POST validated nothing and burned the full
         # NER pass (23s CPU on a 10K-char note) before the ValueError surfaced
@@ -6291,7 +6306,13 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # (MEDTERM4DS_EXTRACTION_MODE / _MIN_GRADE) rather than hardcoding
         # hybrid/certain — the env vars were documented but silently ignored
         # by every wire surface.
-        mode = params.get("mode") or DEFAULT_EXTRACT_MODE
+        # EV5651-5 (QC-16): ``or`` swallowed a present-but-empty mode into
+        # the default (200) where GET's enum pattern answers 422. Absent
+        # still means the default; an empty value is validated like any
+        # other and refused.
+        mode = params.get("mode")
+        if mode is None:
+            mode = DEFAULT_EXTRACT_MODE
         # EV05-EXPLORER-1: defer to the service default when the client
         # omitted minGrade (see extract_get).
         min_grade = params.get("minGrade")
@@ -6571,6 +6592,17 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 has_boolean = "valueBoolean" in param
                 if has_other_value and not has_boolean:
                     return str(name)
+                # EV5652-3 (QC-16): the key alone is not the type. A
+                # non-boolean under valueBoolean ("true", 1, []) used to
+                # pass here and be skipped by _parse_boolean_parameters,
+                # so the flag silently fell back to false. JSON null stays
+                # "absent" (QC-245 sibling).
+                if (
+                    has_boolean
+                    and param["valueBoolean"] is not None
+                    and not isinstance(param["valueBoolean"], bool)
+                ):
+                    return str(name)
                 continue
             if name not in names:
                 continue
@@ -6642,6 +6674,16 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     break
         return out
 
+    def _over_limit_text_response(request: Request, length: int) -> Response:
+        """400 for a `$extract` text over the cap — one diagnostic for GET
+        and POST (EV5651-5, QC-16; was FastAPI's 422 on GET)."""
+        return _fhir_error_response(
+            request,
+            400,
+            f"text length {length} exceeds max {MAX_EXTRACT_TEXT_CHARS} chars "
+            f"(set MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS to override).",
+        )
+
     def _parse_boolean_parameters(body: dict[str, Any]) -> dict[str, bool]:
         """Extract named boolean parameters (``valueBoolean``) from a FHIR
         Parameters body (CR-032).
@@ -6651,9 +6693,10 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         parameters like $extract's ``includeNegated`` silently inexpressible:
         the entry was dropped and the route defaulted to false with no 400.
         This parallel channel returns them as real bools. Only genuine JSON
-        booleans (and non-null ones, QC-245 sibling) are extracted; garbage
-        types are left out and surface via ``_wrong_typed_parameter``'s
-        ``boolean_names`` 400 upstream.
+        booleans (and non-null ones, QC-245 sibling) are extracted; a null
+        entry means the parameter is absent. Any other value under
+        ``valueBoolean`` is refused with a 400 by ``_wrong_typed_parameter``
+        (EV5652-3), before this function runs.
         """
         out: dict[str, bool] = {}
         for param in _parameter_entries(body):

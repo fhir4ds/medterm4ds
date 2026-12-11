@@ -1020,10 +1020,43 @@ _STAGE_ROMAN_RE = re.compile(r"stage\s+\d+(?:[a-d])?")
 _MARKUP_RE = re.compile(r"[<>{}]|&[a-z]+;")
 
 
+# A lone past participle is the sentence's predicate, not a mention
+# (EV5651-1, QC-16). GLiNER emits the verb of a clinical sentence as an
+# entity of its subject's label ('insulin injected' -> 'injected',
+# therapeutic agent; 'lisinopril prescribed' -> 'prescribed', immunization;
+# 'TSH elevated' -> 'elevated', symptom). SapBERT then maps it onto a
+# look-alike anchor at 'probable': 'injected' -> Intrathecal Injection,
+# 'prescribed' -> LOINC Medication, 'elevated' -> Liver Enzymes Level Above
+# Reference Range. This is an inflection rule (English participle forms),
+# not a word list: any single token ending in the regular participle
+# suffix, plus the closed class of irregular participles.
+_REGULAR_PARTICIPLE_RE = re.compile(r"[a-z]{3,}ed", re.IGNORECASE)
+# Irregular past participles that occur as note predicates. Closed
+# grammatical class; a clinical noun is never one of these. Four-letter
+# -ed words are left alone (Need, Seed, Weed, Feed are nouns).
+_IRREGULAR_PARTICIPLES = frozenset({
+    "given", "taken", "drawn", "seen", "done", "known", "shown", "worn",
+    "written", "eaten", "begun", "ridden", "driven", "blown", "grown",
+})
+
+
+def is_predicate_fragment(text: str) -> bool:
+    """True when ``text`` is a lone past-participle token (a predicate)."""
+    lower = text.lower().strip()
+    if not lower.isalpha():
+        return False
+    return (
+        lower in _IRREGULAR_PARTICIPLES
+        or _REGULAR_PARTICIPLE_RE.fullmatch(lower) is not None
+    )
+
+
 def is_false_positive(text: str) -> bool:
     """Check if an entity mention text is a common non-medical word."""
     lower = text.lower().strip()
     if lower in _FALSE_POSITIVE_WORDS:
+        return True
+    if is_predicate_fragment(lower):
         return True
     # QC-160: 'Pt' (patient abbreviation) and staging fragments ('stage 2',
     # 'stage 3') leak into affirmed output and resolve to LOINC codes.

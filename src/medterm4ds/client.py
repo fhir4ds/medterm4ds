@@ -509,13 +509,15 @@ class Terminology:
         tty_filters: Sequence[str] | str | None = None,
         limit: int = 25,
         mode: str | None = None,
+        result_types: str | Sequence[str] | None = None,
     ):
         """Search active terminology names.
 
         If ``mode`` is specified ('lexical', 'semantic', 'hybrid', or
         'canonical'), uses the intelligent text-to-code search service
         (BM25 + SapBERT, or the canonical artifacts). If ``mode`` is None
-        (default), uses the legacy LIKE-based search.
+        (default), uses the legacy LIKE-based search. Any other ``mode``
+        string, blank included, is rejected by the service.
 
         ``tty_filters`` applies to that legacy search only: it matches atoms,
         while the intelligent modes match codes, so passing it with a
@@ -523,8 +525,12 @@ class Terminology:
         ``sources`` may be one name or any iterable of names; the search
         service rejects an explicitly empty value rather than widening it to
         every vocabulary.
+
+        ``result_types`` filters the intelligent modes service-side (one
+        name or several, as FHIR, MCP and the CLI accept); it applies to no
+        name search.
         """
-        if mode:
+        if mode is not None:
             from medterm4ds.services.search import search as search_service
 
             if tty_filters:
@@ -536,7 +542,16 @@ class Terminology:
             src_list = _as_source_list(sources)
             # QC-400: pass the engine so result displays are canonicalized to
             # the engine preferred term — same convention FHIR $search emits.
-            return search_service(query, mode=mode, sources=src_list, count=limit, engine=self.engine)
+            return search_service(
+                query, mode=mode, sources=src_list, count=limit, engine=self.engine,
+                result_types=result_types,
+            )
+        if result_types:
+            raise ValueError(
+                "result_types applies only to the intelligent modes (mode='lexical', "
+                "'semantic', 'hybrid' or 'canonical'); the default name search "
+                "matches atoms."
+            )
         return search_names(
             query,
             engine=self.engine,

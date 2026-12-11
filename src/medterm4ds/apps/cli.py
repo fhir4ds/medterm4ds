@@ -1903,7 +1903,11 @@ def run_text_search(args: argparse.Namespace) -> int:
     # client-side post-filter ran AFTER the service truncated to --limit and
     # silently discarded the non-matching truncated slots — `search
     # "Potassium" --result-types lab --limit 1` returned 0 results.
-    requested = list(getattr(args, "result_types", None) or [])
+    # EV5650-1 (QC-16): the service matches result types case- and
+    # space-insensitively ('LAB' and ' Lab ' are 'lab', as FHIR and Python
+    # accept); normalise here so the adapter drops nothing the service
+    # would have kept.
+    requested = [t.strip().lower() for t in (getattr(args, "result_types", None) or [])]
     result_types: list[str] | None = None
     if requested:
         if args.mode != "canonical":
@@ -1928,6 +1932,16 @@ def run_text_search(args: argparse.Namespace) -> int:
             # the matchable subset preserves the old "matches nothing →
             # empty result, exit 0" behavior instead of erroring out.
             result_types = [t for t in requested if t in CANONICAL_RESULT_TYPES]
+            # The service would raise on these; the empty-result contract
+            # keeps them out, but not silently.
+            unknown = [t for t in requested if t not in CANONICAL_RESULT_TYPES]
+            if unknown:
+                print(
+                    f"Warning: --result-types values {unknown} are not canonical "
+                    f"result types ({', '.join(CANONICAL_RESULT_TYPES)}); they "
+                    "will match no results.",
+                    file=sys.stderr,
+                )
         if not result_types:
             # Every requested type is outside this mode's type vocabulary —
             # nothing can match, so skip the (expensive) service call.

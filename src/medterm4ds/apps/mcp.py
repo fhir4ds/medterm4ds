@@ -1130,7 +1130,11 @@ def create_mcp_server(
         # The former post-filter ran AFTER the service truncated to count and
         # silently discarded the non-matching truncated slots — the same
         # filter-then-limit bug the CLI had.
-        requested = list(result_types or [])
+        # EV5650-1 (QC-16): the service matches result types case- and
+        # space-insensitively ('LAB' and ' Lab ' are 'lab', as FHIR and
+        # Python accept); normalise here so the adapter drops nothing the
+        # service would have kept.
+        requested = [t.strip().lower() for t in (result_types or [])]
         forwarded: list[str] | None = None
         if requested:
             if mode != "canonical":
@@ -1148,6 +1152,15 @@ def create_mcp_server(
                 # canonical() raises ValueError on unknown types; forwarding
                 # only the matchable subset keeps the empty-result contract.
                 forwarded = [t for t in requested if t in CANONICAL_RESULT_TYPES]
+                # The service would raise on these; the empty-result contract
+                # keeps them out, but not silently.
+                unknown = [t for t in requested if t not in CANONICAL_RESULT_TYPES]
+                if unknown:
+                    warnings.append(
+                        f"result_types values {unknown} are not canonical "
+                        f"result types ({', '.join(CANONICAL_RESULT_TYPES)}); "
+                        "they matched no results."
+                    )
             if not forwarded:
                 # Nothing can match — skip the (expensive) service call.
                 payload: dict[str, Any] = {"results": []}

@@ -29,7 +29,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from medterm4ds.core.env import env_int, env_str
+from medterm4ds.core.env import env_int, env_number, env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.core.normalize import expand_source_aliases, source_label
 from medterm4ds.services.extraction_cues import (
@@ -54,6 +54,9 @@ from medterm4ds.services.extraction_cues import (
 )
 from medterm4ds.services.extraction_cues import (
     is_false_positive as _is_false_positive,
+)
+from medterm4ds.services.extraction_cues import (
+    is_predicate_fragment as _is_predicate_fragment,
 )
 
 # Legacy mention-text fallbacks (design F6/F8): pipeline spans carry
@@ -110,17 +113,32 @@ DEFAULT_NER_CALIBRATION_ID: str = ""
 # via the FAISS concept index, with a 0.70 confidence floor that filters weak
 # matches. Hybrid/lexical modes still available for callers who want raw UMLS.
 DEFAULT_SEARCH_MODE = env_str("MEDTERM4DS_EXTRACTION_MODE", "canonical")
-DEFAULT_MIN_GRADE = env_str("MEDTERM4DS_EXTRACTION_MIN_GRADE", "certain")
+# Assigned below _GRADE_ORDER (validated there): the operator's floor.
+DEFAULT_MIN_GRADE: str
 
 
-def _env_min_grade_override() -> str | None:
-    """MEDTERM4DS_EXTRACTION_MIN_GRADE when the operator set it.
+def _read_min_grade_env() -> str | None:
+    """MEDTERM4DS_EXTRACTION_MIN_GRADE, validated where it is read.
 
     EV05-EXPLORER-1: read at CALL time (not import time) so the canonical
     default-floor resolution below honors operator overrides without a
-    module reload, and stays testable.
+    module reload, and stays testable. EV5652-2 (QC-16): an unknown grade
+    used to import cleanly and then fail every default extraction with a
+    message that did not name the variable; it is refused here, by name.
     """
-    return env_str("MEDTERM4DS_EXTRACTION_MIN_GRADE")
+    value = env_str("MEDTERM4DS_EXTRACTION_MIN_GRADE")
+    if value is not None and value not in _GRADE_ORDER:
+        valid = ", ".join(sorted(_GRADE_ORDER))
+        raise ValueError(
+            f"environment variable MEDTERM4DS_EXTRACTION_MIN_GRADE must be one of "
+            f"{valid}; got {value!r}."
+        )
+    return value
+
+
+def _env_min_grade_override() -> str | None:
+    """MEDTERM4DS_EXTRACTION_MIN_GRADE when the operator set it (validated)."""
+    return _read_min_grade_env()
 
 DEFAULT_SECTIONS = tuple(
     s.strip()
@@ -145,7 +163,12 @@ DEFAULT_LABELS = [
 
 # NER confidence threshold. Lower = more recall, more false positives.
 # 0.15 calibrated by the model team for the knowledgator model + 9-label set.
-DEFAULT_THRESHOLD = float(env_str("MEDTERM4DS_NER_THRESHOLD", "0.15"))
+# EV5652-1 (QC-16): a non-numeric or out-of-range value used to break
+# ``import medterm4ds`` on every surface; it now warns, naming the
+# variable, and keeps the calibrated default.
+DEFAULT_THRESHOLD = env_number(
+    "MEDTERM4DS_NER_THRESHOLD", 0.15, minimum=0.0, maximum=1.0
+)
 
 # Bind the default calibration id now that the calibrated pair is defined.
 DEFAULT_NER_CALIBRATION_ID = _calibration_id(DEFAULT_LABELS, DEFAULT_THRESHOLD)
@@ -527,6 +550,8 @@ _LABEL_TO_SOURCES: dict[str, list[str] | None] = {
 # canonical mode) ranks below "possible" — extraction callers usually don't
 # want lossy broader matches by default. Pass min_grade="broader" to include.
 _GRADE_ORDER = {"certain": 0, "exact": 0, "probable": 1, "possible": 2, "broader": 3}
+
+DEFAULT_MIN_GRADE = _read_min_grade_env() or "certain"
 
 # Regex to strip trailing numeric values and units from span text before
 # search — token-based since AMUX-102 stage 3 (design F6):
@@ -1664,6 +1689,13 @@ def _normalize_annotation_fields(value: str | list[str] | None) -> list[str]:
         return list(_DEFAULT_ANNOTATION_FIELDS)
     if isinstance(value, str):
         value = [v.strip() for v in value.split(",") if v.strip()]
+    elif not isinstance(value, (list, tuple)):
+        # EV5651-4 (QC-16): a bare ``int`` failed later with an unnamed
+        # "'int' object is not iterable".
+        raise TypeError(
+            "annotation_fields must be a string or a list of strings, got "
+            f"{type(value).__name__}."
+        )
     if not value:
         return list(_DEFAULT_ANNOTATION_FIELDS)
     unknown = [f for f in value if f not in _ANNOTATION_FIELDS]
@@ -1730,7 +1762,46 @@ def _drop_unsearchable(spans: list[FilteredSpan]) -> list[FilteredSpan]:
     """
     from medterm4ds.services.search import MAX_QUERY_CHARS
 
-    return [s for s in spans if len(s.text.strip()) <= MAX_QUERY_CHARS]
+    # EV5651-4 (QC-16): a blank hand-built span is the same case — no
+    # search mode can resolve it — and used to abort the whole call with
+    # the search layer's "query must not be empty".
+    return [
+        s for s in spans
+        if s.text.strip() and len(s.text.strip()) <= MAX_QUERY_CHARS
+    ]
+
+
+def _mention_parts(parts: list[str]) -> list[str]:
+    """Conjunction-split parts that can be mentions (EV5653-2, QC-16).
+
+    A split part is derived text that never passed the NER mention filter:
+    '120 mg/dL' splits to a unit part ('dL'), which was then searched and
+    resolved to a melanocytosis anchor. The same boundary as NER-time
+    applies to it.
+    """
+    return [part for part in parts if not _is_false_positive(part)]
+
+
+def _validate_spans(spans: list[FilteredSpan]) -> None:
+    """Name a malformed entry of a caller-supplied span list (EV5651-4).
+
+    ``resolve_spans`` is a public boundary: a bare string, a non-span item
+    or a span without string ``text``/``entity_type`` used to fail deep in
+    the resolver with an unnamed ``AttributeError``.
+    """
+    for position, span in enumerate(spans):
+        if not isinstance(span, FilteredSpan):
+            raise TypeError(
+                f"spans[{position}] must be a FilteredSpan, got "
+                f"{type(span).__name__}"
+            )
+        for field_name in ("text", "entity_type"):
+            value = getattr(span, field_name)
+            if not isinstance(value, str):
+                raise TypeError(
+                    f"spans[{position}].{field_name} must be a string, got "
+                    f"{type(value).__name__}"
+                )
 
 
 def _annotation_marker_values(
@@ -2099,7 +2170,11 @@ def _resolve_composed_multi(
     if composed:
         non_neutral_frags = [
             f for f in (span.composed_from or [])
-            if not (_is_neutral_fragment(f) or _is_assertion_fragment(f))
+            if not (
+                _is_neutral_fragment(f)
+                or _is_assertion_fragment(f)
+                or _is_predicate_fragment(f)
+            )
         ]
     # Corroboration gate (2026-11-09 design): a captured strength's
     # component count must match the composed fragment count — a mismatch
@@ -2191,8 +2266,13 @@ def _resolve_composed_multi(
         else grade_threshold
     )
     for fragment in (span.composed_from or [span.text]):
-        # Values/units and assertion cues are never mentions of their own.
-        if composed and (_is_neutral_fragment(fragment) or _is_assertion_fragment(fragment)):
+        # Values/units, assertion cues and predicate participles
+        # (EV5651-1) are never mentions of their own.
+        if composed and (
+            _is_neutral_fragment(fragment)
+            or _is_assertion_fragment(fragment)
+            or _is_predicate_fragment(fragment)
+        ):
             continue
         fragment_span = replace(
             span, text=fragment, composed_from=None,
@@ -2483,6 +2563,7 @@ class ExtractionService:
         )
 
         search = get_search_service()
+        _validate_spans(spans)
         spans = _drop_unsearchable(spans)
         search_mode = mode or self._search_mode
         # EV05-EXPLORER-1: the canonical-mode default floor is 'probable'
@@ -2595,7 +2676,7 @@ class ExtractionService:
                     else:
                         rt = _span_search_categories(span)
                         rt_attempts = [rt, None] if rt is not None else [None]
-                    for part in parts:
+                    for part in _mention_parts(parts):  # EV5653-2 (QC-16) mention boundary
                         part_resolved = False
                         for part_rt in rt_attempts:
                             part_results = _cached_part_search(part, part_rt, ss)
@@ -2713,7 +2794,17 @@ class ExtractionService:
                         if canon:
                             return canon
                     probe = _strip_trailing_values(text)
-                    attempts = [_rt, None] if result_types is None else [result_types]
+                    if _mode == "canonical":
+                        # EV5653-1 (QC-16): one unfiltered list, as the
+                        # batch path fetches — _first_matching_concept
+                        # applies the label constraint and its fallback to
+                        # the CANDIDATES. A label-first service query that
+                        # came back non-empty (with ineligible rows only)
+                        # used to end the search here, so a span resolved
+                        # alone lost a sibling the same span kept in a batch.
+                        attempts = [result_types]
+                    else:
+                        attempts = [_rt, None] if result_types is None else [result_types]
                     for attempt in attempts:
                         found = _search_span_texts(probe, _ss_key, _ss, attempt)
                         if found:
@@ -2794,7 +2885,7 @@ class ExtractionService:
                     else _split_on_conjunction(search_text)
                 )
                 if parts:
-                    for part in parts:
+                    for part in _mention_parts(parts):  # EV5653-2 (QC-16) mention boundary
                         part_resolved = False
                         for part_rt in rt_attempts:
                             part_results = _search_span_texts(part, ss_key, ss, part_rt)
@@ -2957,7 +3048,7 @@ class ExtractionService:
                     else:
                         rt = _span_search_categories(span)
                         rt_attempts = [rt, None] if rt is not None else [None]
-                    for part in parts:
+                    for part in _mention_parts(parts):  # EV5653-2 (QC-16) mention boundary
                         part_resolved = False
                         for part_rt in rt_attempts:
                             part_results = _cached_part_search(part, part_rt, ss)
@@ -3237,10 +3328,13 @@ class ExtractionService:
         """
         fields = _normalize_annotation_fields(annotation_fields)
 
-        # Build a lookup from matched_text → concept for span metadata enrichment
-        concept_by_text: dict[str, ExtractedConcept] = {}
-        for c in concepts:
-            concept_by_text[c.matched_text.lower()] = c
+        # EV5651-2 (QC-16): a concept is linked to its span by the offsets
+        # the resolver recorded on it (the span it resolved the concept
+        # FROM: the whole span, a conjunction part, or a composed fragment
+        # inside it). The former text key missed every concept whose query
+        # was a variant of the span text ('hemoglobin 12.5 g/dL' is
+        # resolved by 'hemoglobin') and could lend a concept to another
+        # span that shared the text.
 
         # Select non-overlapping spans (greedy longest-first)
         sorted_by_len = sorted(all_spans, key=lambda s: s.span_end - s.span_start, reverse=True)
@@ -3266,15 +3360,19 @@ class ExtractionService:
             result_parts.append(text[last_pos:span.span_start])
             entity_text = text[span.span_start:span.span_end]
 
-            # Look up resolved concept (may also match conjunction-split parts).
-            # The lookup base is the VALUE-STRIPPED text via the legacy
-            # mention helper — NOT search_variants[0] (EV02-HISTORIAN-1
-            # sibling: when the value-strip is a no-op the first ladder
-            # entry is the form/qualifier variant, and a concept keyed by
-            # that variant (e.g. resolved for a different span) would leak
-            # into this span's marker).
-            concept = concept_by_text.get(span.text.lower()) or concept_by_text.get(
-                _strip_trailing_values(span.text).lower()
+            # The concept of THIS span, by the offsets the resolver recorded
+            # on it (EV02-HISTORIAN-1: never by a ladder variant's text — a
+            # concept resolved for a different span must not leak here).
+            concept = next(
+                (
+                    c for c in concepts
+                    if c.span_start == span.span_start
+                    # A non-empty extent: the resolver copies a real
+                    # mention's offsets, so a concept built without any
+                    # (0, 0) belongs to no span.
+                    and span.span_start < c.span_end <= span.span_end
+                ),
+                None,
             )
 
             # Determine the annotation label: prefer result_type (corrected),

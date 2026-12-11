@@ -208,6 +208,9 @@ def _warm_up(app: FastAPI) -> None:
         search_service = get_search_service()
         search_service.lexical("warmup", count=1)
         search_service.semantic("warmup", count=1)
+        # The canonical family (value sets + concepts index) is lazy on the
+        # first canonical call too; search_ready gates every $search mode.
+        search_service.canonical("warmup", count=1)
         # Full extract path (NER + section detection + resolution) —
         # more of the pipeline is lazy beyond find_terms alone.
         get_extraction_service().extract("Patient has diabetes.", format="codes")
