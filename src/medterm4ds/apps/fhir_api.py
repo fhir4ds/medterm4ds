@@ -7,10 +7,13 @@ over standard FHIR R4 HTTP endpoints. Binds to 127.0.0.1 by default
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
+import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -64,10 +67,12 @@ from medterm4ds.engines.fhir.responses import (
     build_valueset_expand,
 )
 from medterm4ds.engines.fhir.xml import to_fhir_xml
+from medterm4ds.services import search as _search_service_module
 
 # Row cap enforced by search_names (QC-217). Used to bound $expand filter-
 # mode fetch windows so deep offsets page to an empty result instead of
 # tripping the cap as a 400 (QC-241).
+from medterm4ds.services.athena_snapshot import AthenaViews
 from medterm4ds.services.discovery import MAX_DISCOVERY_LIMIT as _SEARCH_NAMES_MAX_LIMIT
 from medterm4ds.services.discovery import search_names
 
@@ -943,6 +948,67 @@ def reject_unknown_query_params(
         )
 
 
+def reject_unsupported_closure_params(request: Any, body: dict[str, Any]) -> None:
+    """Raise ``ValueError`` for a ``$closure`` parameter this server does not declare.
+
+    One check for the direct POST route and the batch dispatcher
+    (EV5661-1: the batch accepted ``code``, ``system`` and any unknown name,
+    dropped them and initialised the closure where the direct route answered
+    400). A typo'd name otherwise falls into the reset branch and wipes the
+    closure (TS-19 W4). Query names first, then body names, as on the direct
+    route. ``request`` carries ``query_params``.
+    """
+    reject_unknown_query_params(request, _CLOSURE_KNOWN_PARAMS, "$closure")
+    unknown_body = _parameter_names_present(body) - _CLOSURE_KNOWN_PARAMS
+    if unknown_body:
+        raise ValueError(
+            f"Unsupported $closure parameter(s): "
+            f"{', '.join(sorted(unknown_body))}. This server declares "
+            "name, concept, version."
+        )
+
+
+# The search services the FHIR apps alive in this process have put in the
+# singleton, oldest first. One app's lifespan must not undo another's.
+_search_installs: list[dict[str, Any]] = []
+_search_installs_lock = threading.Lock()
+_search_install_base: Any = None
+
+
+def _claim_search_service(install: Callable[[], Any]) -> dict[str, Any]:
+    """Record what the singleton held, then let an app's lifespan replace it
+    through ``install``."""
+    global _search_install_base
+    with _search_installs_lock:
+        if not _search_installs:
+            _search_install_base = _search_service_module._service
+        entry: dict[str, Any] = {
+            "service": None,
+            "prior": _search_service_module._service,
+            "live": True,
+        }
+        _search_installs.append(entry)
+    entry["service"] = install()
+    return entry
+
+
+def _release_search_service(entry: dict[str, Any]) -> None:
+    """Record that the app that made ``entry`` stopped; put its predecessor
+    back only while it is still the current service (EV5665-1: with two
+    apps alive in one process, the first to stop put back what it had found
+    and dropped the live app's service)."""
+    with _search_installs_lock:
+        entry["live"] = False
+        for other in _search_installs:
+            if other is not entry and other["prior"] is entry["service"]:
+                other["prior"] = entry["prior"]
+        _search_installs.remove(entry)
+        if not _search_installs:
+            _search_service_module._service = _search_install_base
+        elif _search_service_module._service is entry["service"]:
+            _search_service_module._service = entry["prior"]
+
+
 def _terminology_lexical_dir() -> Path | None:
     """Lexical family dir of a locally present terminology release, if any.
 
@@ -1345,6 +1411,12 @@ def deployment_base_url() -> str:
     """
     host = env_str("MEDTERM4DS_API_HOST", "127.0.0.1")
     scheme = env_str("MEDTERM4DS_API_SCHEME", "http").lower()
+    if scheme not in ("http", "https"):
+        # EV5660-2: anything else was spliced in front of the host and
+        # advertised ('https://x' + example.com -> 'https://x:8001//example.com').
+        raise ValueError(
+            "MEDTERM4DS_API_SCHEME must be http or https."
+        )
 
     def unusable() -> ValueError:
         return ValueError(
@@ -1360,6 +1432,10 @@ def deployment_base_url() -> str:
         port = parts.port
     except ValueError:
         raise unusable() from None
+    if port is not None and not 1 <= port <= 65535:
+        # EV5660-2: a port the server itself refuses (MEDTERM4DS_FHIR_API_PORT
+        # is read with the same bounds) was advertised as part of the host.
+        raise unusable()
     if (
         parts.scheme not in ("http", "https")
         or not hostname
@@ -1409,7 +1485,9 @@ def _authority(value: str) -> str | None:
 def _is_wildcard_host(host: str) -> bool:
     """True for a bind-all address (0.0.0.0, ::): nobody can call it."""
     try:
-        hostname = urlsplit(host if "://" in host else f"//{host}").hostname
+        # A bare :: is bracketed: as written it does not parse as an authority.
+        authority = "[::]" if host.strip() == "::" else host
+        hostname = urlsplit(authority if "://" in authority else f"//{authority}").hostname
     except ValueError:
         # Not an address at all; deployment_base_url() reports it.
         return False
@@ -1771,29 +1849,38 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # this, the singleton would lazily initialize from env vars on first
         # $search call — fine in production but breaks test isolation (one
         # test's loaded indexes pollute the next test's "should be 503" case).
-        from medterm4ds.services import search as _search_service_module
         from medterm4ds.services.search import configure_search_service
         # EV05-QA-02: remember the pre-existing singleton so shutdown can
         # restore it. Without the restore, this app's pinned index dir
         # (a nonexistent dir in test fixtures) poisons every later
         # get_search_service() consumer in the same process — an
         # order-dependent failure of tests/test_extraction.py gates.
-        _prior_search_service = _search_service_module._service
-        configure_search_service(search_index_dir=app_settings.search_index_dir)
+        _search_install = _claim_search_service(
+            lambda: configure_search_service(
+                search_index_dir=app_settings.search_index_dir
+            )
+        )
+        app.state.athena_views = AthenaViews()
+        app.state.stopping = False
         _log_startup_banner(app_settings, bm25_summary, pf_summary)
         try:
             yield
         finally:
+            # From here a lane call answers 503 instead of running (see
+            # _run_lane). The call already running is served to the end.
+            app.state.stopping = True
             app.state.ready = False
             # EV05-QA-02: restore the singleton this app replaced (None when
             # there was none — lazy rebuild from env on next use).
-            _search_service_module._service = _prior_search_service
-            # wait=True so any in-flight DuckDB / NER call finishes before
-            # con.close() runs. cancel_futures=True cancels queued work; the
-            # running future is uncancellable, so without wait=True the
-            # connection could be closed out from under it.
-            db_executor.shutdown(wait=True, cancel_futures=True)
-            ner_executor.shutdown(wait=True, cancel_futures=True)
+            _release_search_service(_search_install)
+            # wait=True so the in-flight DuckDB / NER call finishes before
+            # con.close() runs; a call still queued answers 503 on the lane.
+            # The wait runs off the event loop (EV5663-7): on the loop it
+            # stood still — /health, timers, the other lane — for as long as
+            # the call in flight ran.
+            await asyncio.to_thread(db_executor.shutdown, wait=True)
+            await asyncio.to_thread(ner_executor.shutdown, wait=True)
+            app.state.athena_views.close()
             con.close()
             # EV5641-1: the closure manager is a process singleton; without
             # this, a later app in the same process inherited this app's
@@ -1935,6 +2022,42 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
 
     def _ner_executor(request) -> ThreadPoolExecutor:
         return request.app.state.ner_executor
+
+    def _athena_views(request) -> AthenaViews:
+        return request.app.state.athena_views
+
+    def _lane_closed_response(request) -> Response | None:
+        """A 503 when the app is not serving lane work; None when it is.
+
+        Checked before a call is queued and again on the lane, right before
+        it runs (EV5663-6). A call queued when the lifespan exits used to be
+        cancelled and answered 500 text/plain, and a call after exit found a
+        shut executor and answered the same way.
+        """
+        state = request.app.state
+        if getattr(state, "ready", False):
+            return None
+        if getattr(state, "stopping", False):
+            return _fhir_error(503, "Service is shutting down.")
+        return _fhir_error(503, "Service is starting up.")
+
+    async def _run_lane(
+        request: Request, executor: ThreadPoolExecutor, func, *args, **kwargs
+    ):
+        """Run ``func`` on one of the app's single-worker lanes."""
+        closed = _lane_closed_response(request)
+        if closed is not None:
+            return closed
+        state = request.app.state
+
+        def guarded():
+            # A call that waited in the lane queue while the lifespan
+            # exited: it is answered here, on the lane, and does not run.
+            if not getattr(state, "ready", False):
+                return _fhir_error(503, "Service is shutting down.")
+            return func(*args, **kwargs)
+
+        return await _run_db(executor, guarded)
 
     def _fhir_error(status: int, message: str) -> Response:
         # Sanitize: strip control chars + cap length. Defends against reflected
@@ -2552,12 +2675,16 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
 
         Returns (None, {}) on unparseable input.
         """
-        from urllib.parse import parse_qsl, urlparse
+        from urllib.parse import parse_qsl, unquote, urlparse
 
         if not isinstance(url, str) or not url:
             return None, {}
         parsed = urlparse(url)
-        path = parsed.path
+        # EV5660-3: a request path arrives percent-encoded and is decoded
+        # before it is routed; the entry's path was compared while still
+        # encoded ('%24lookup' never matched '$lookup'). Same decoding as
+        # the direct routes (unquote, not form decoding).
+        path = unquote(parsed.path)
         # If absolute, the path begins with /fhir/...; strip it.
         if path.startswith("/fhir/"):
             path = path[len("/fhir"):]
@@ -2582,6 +2709,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         """
         engine = _engine(request)
         executor = _executor(request)
+        athena_views = request.app.state.athena_views
         pf_cache = request.app.state.patient_friendly_cache
 
         # FA2 fix (TS-44/TS-96/TS-97): batch entries previously
@@ -2752,8 +2880,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                             )
                 except ValueError as exc:
                     return _batch_error_entry(400, str(exc))
-                payload = await _run_db(
-                    executor, _do_validate, engine, system, code,
+                payload = await _run_lane(
+                    request, executor, _do_validate, engine, system, code,
                     display=display, codeable_concept_pairs=codeable_pairs,
                 )
             elif path == "/ValueSet/$validate-code":
@@ -2764,8 +2892,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     return _batch_error_entry(
                         400, "system and code are required for $validate-code."
                     )
-                payload = await _run_db(
-                    executor, _do_vs_validate, engine,
+                payload = await _run_lane(
+                    request, executor, _do_vs_validate, engine,
                     url=url_param, code=code, system_uri=system, display=display,
                     codeable_concept_pairs=codeable_pairs,
                 )
@@ -2833,8 +2961,9 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     batch_reverse = _rv is True or (
                         isinstance(_rv, str) and _rv.lower() == "true"
                     )
-                payload = await _run_db(
-                    executor, _do_translate, engine, system, code,
+                payload = await _run_lane(
+                    request, executor, _do_translate, engine, athena_views,
+                    system, code,
                     targetsystem, batch_reverse, batch_map_url,
                 )
             elif path == "/CodeSystem/$lookup":
@@ -2843,8 +2972,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     return _batch_error_entry(
                         400, "system and code are required for $lookup."
                     )
-                payload = await _run_db(
-                    executor, _do_lookup, engine, pf_cache, system, code,
+                payload = await _run_lane(
+                    request, executor, _do_lookup, engine, pf_cache, system, code,
                 )
             elif path == "/CodeSystem/$subsumes":
                 system, code_a, code_b = _extract_subsumes_params(
@@ -2854,8 +2983,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     return _batch_error_entry(
                         400, "system, codeA, and codeB are required for $subsumes."
                     )
-                payload = await _run_db(
-                    executor, _do_subsumes, engine, system, code_a, code_b,
+                payload = await _run_lane(
+                    request, executor, _do_subsumes, engine, system, code_a, code_b,
                 )
             elif path == "/ValueSet/$expand":
                 # Mandatory per §4.7.1.2 — found missing from batch dispatcher
@@ -2882,8 +3011,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 # EV06-QA-03: route through _expand_with_params_echo so the
                 # batch path emits the same expansion.params echo as every
                 # direct $expand route (single-vs-batch parity, R4 §4.9.2).
-                payload = await _run_db(
-                    executor, _expand_with_params_echo, engine,
+                payload = await _run_lane(
+                    request, executor, _expand_with_params_echo, engine,
                     url=url_param, filter_text=filter_text, count=count,
                     system_uri=system_uri, value_set=value_set_body,
                     offset=offset_val, active_only=active_only_val,
@@ -2914,8 +3043,21 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     return _batch_error_entry(
                         400, "name parameter is required for $closure."
                     )
-                payload = await _run_db(
-                    executor, _do_closure, engine, body_resource, name_val,
+                # EV5661-1: the same refusal as the direct route, through the
+                # same function, so neither path accepts a name the other
+                # rejects.
+                class _ClosureQuery:
+                    def __init__(self, entry_params):
+                        self.query_params = entry_params
+
+                try:
+                    reject_unsupported_closure_params(
+                        _ClosureQuery(params), body_resource,
+                    )
+                except ValueError as exc:
+                    return _batch_error_entry(400, str(exc))
+                payload = await _run_lane(
+                    request, executor, _do_closure, engine, body_resource, name_val,
                 )
             else:
                 # QC-297 (MEDIUM): mirror the direct routes' IssueType and
@@ -3385,8 +3527,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 validate_fhir_date(date_qp, "date")
         except ValueError as exc:
             return _fhir_error_response(request, 400, str(exc))
-        payload = await _run_db(
-            _executor(request), _do_lookup, _engine(request),
+        payload = await _run_lane(
+            request, _executor(request), _do_lookup, _engine(request),
             request.app.state.patient_friendly_cache,
             system, code,
         )
@@ -3457,8 +3599,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 validate_fhir_date(str(raw_date), "date")
         except ValueError as exc:
             return _fhir_error_response(request, 400, str(exc))
-        payload = await _run_db(
-            _executor(request), _do_lookup, _engine(request),
+        payload = await _run_lane(
+            request, _executor(request), _do_lookup, _engine(request),
             request.app.state.patient_friendly_cache,
             system, code,
         )
@@ -3667,8 +3809,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 raise ValueError("system is required.")
         except ValueError as exc:
             return _fhir_error_response(request, 400, str(exc))
-        payload = await _run_db(
-            _executor(request), _do_validate, _engine(request),
+        payload = await _run_lane(
+            request, _executor(request), _do_validate, _engine(request),
             system, code, display=display, codeable_concept_pairs=None,
         )
         return _respond(request, payload)
@@ -3749,8 +3891,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 validate_fhir_date(str(body_date), "date")
         except ValueError as exc:
             return _fhir_error_response(request, 400, str(exc))
-        payload = await _run_db(
-            _executor(request), _do_validate, _engine(request),
+        payload = await _run_lane(
+            request, _executor(request), _do_validate, _engine(request),
             system, code, display=display, codeable_concept_pairs=codeable_pairs,
         )
         return _respond(request, payload)
@@ -3937,8 +4079,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # (mirrors CS-03 SKEPTIC QA-049 on the sibling CodeSystem handler).
         # On GET, codeableConcept is a query param (string) — not usable for
         # multi-coding; the POST path carries the structured body. None here.
-        payload = await _run_db(
-            _executor(request), _do_vs_validate, _engine(request),
+        payload = await _run_lane(
+            request, _executor(request), _do_vs_validate, _engine(request),
             url=url, code=code, system_uri=system, display=display,
             codeable_concept_pairs=None,
         )
@@ -4015,8 +4157,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             system_uri = inferred
         if not codeable_pairs and (not code or not system_uri):
             return _fhir_error_response(request, 400, "code and system are required for $validate-code.")
-        payload = await _run_db(
-            _executor(request), _do_vs_validate, _engine(request),
+        payload = await _run_lane(
+            request, _executor(request), _do_vs_validate, _engine(request),
             url=url, code=code, system_uri=system_uri, display=display,
             codeable_concept_pairs=codeable_pairs,
         )
@@ -4294,7 +4436,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         map_url = url if url in (
             ATHENA_CONCEPT_MAP_URL, ASSOCIATIONS_CONCEPT_MAP_URL,
         ) else None
-        payload = await _run_db(_executor(request), _do_translate, _engine(request), system, actual_code, effective_target, reverse, map_url)
+        payload = await _run_lane(request, _executor(request), _do_translate, _engine(request), _athena_views(request), system, actual_code, effective_target, reverse, map_url)
         return _respond(request, payload)
 
     @app.post("/fhir/ConceptMap/$translate")
@@ -4362,10 +4504,10 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         map_url = post_url if post_url in (
             ATHENA_CONCEPT_MAP_URL, ASSOCIATIONS_CONCEPT_MAP_URL,
         ) else None
-        payload = await _run_db(_executor(request), _do_translate, _engine(request), system, code, targetsystem, reverse, map_url)
+        payload = await _run_lane(request, _executor(request), _do_translate, _engine(request), _athena_views(request), system, code, targetsystem, reverse, map_url)
         return _respond(request, payload)
 
-    def _athena_provider_con(engine: LocalDuckDBEngine):
+    def _athena_provider_con(engine: LocalDuckDBEngine, views: AthenaViews):
         """Provider seam (athena FDD decision C): table-backed engine
         DBs win when present (ingest-athena DBs keep working
         UNCHANGED); else the LOCAL Parquet snapshot attaches lazily
@@ -4373,23 +4515,25 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         parquet files — no table copies, no download on the request
         path); else None → the caller's unchanged 400 remedy. A
         present-but-invalid snapshot raises AthenaSnapshotError loud
-        (503 upstream) — never a silent fallback to "no data"."""
+        (503 upstream) — never a silent fallback to "no data".
+
+        ``views`` is this app's own connection (EV5664-1): the snapshot's
+        process-wide one is not safe under two callers, and a second app in
+        the process is a second caller."""
         from medterm4ds.services.athena import _athena_tables_present
 
         if _athena_tables_present(engine.con):
             return engine.con
-        from medterm4ds.services.athena_snapshot import (
-            AthenaSnapshotAbsentError,
-            get_athena_snapshot,
-        )
+        from medterm4ds.services.athena_snapshot import AthenaSnapshotAbsentError
 
         try:
-            return get_athena_snapshot().con
+            return views.con
         except AthenaSnapshotAbsentError:
             return None
 
     def _do_translate_athena(
         engine: LocalDuckDBEngine,
+        views: AthenaViews,
         source_uri: str,
         code: str,
         target_uri: str | None,
@@ -4442,7 +4586,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         from medterm4ds.services.athena_snapshot import AthenaSnapshotError
 
         try:
-            con = _athena_provider_con(engine)
+            con = _athena_provider_con(engine, views)
         except AthenaSnapshotError:
             # Present-but-invalid snapshot: loud 503, not the absent
             # remedy (silent-fallback prohibition — a corrupted
@@ -4703,13 +4847,13 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             source_code=code,
         )
 
-    def _do_translate(engine: LocalDuckDBEngine, source_uri: str, code: str, target_uri: str | None, reverse: bool = False, map_url: str | None = None):
+    def _do_translate(engine: LocalDuckDBEngine, views: AthenaViews, source_uri: str, code: str, target_uri: str | None, reverse: bool = False, map_url: str | None = None):
         # Stage 4b (athena design addendum): the opt-in Athena bridge
         # map — selected ONLY by explicit url; the default crosswalk
         # path below is untouched.
         if map_url == ATHENA_CONCEPT_MAP_URL:
             return _do_translate_athena(
-                engine, source_uri, code, target_uri, reverse
+                engine, views, source_uri, code, target_uri, reverse
             )
         # Associations map (FDD): sibling opt-in branch BEFORE the
         # generic crosswalk path (athena dispatch order).
@@ -4808,7 +4952,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             )
         except ValueError as exc:
             return _fhir_error_response(request, 400, str(exc))
-        payload = await _run_db(_executor(request), _do_subsumes, _engine(request), system, codeA, codeB)
+        payload = await _run_lane(request, _executor(request), _do_subsumes, _engine(request), system, codeA, codeB)
         return _respond(request, payload)
 
     @app.post("/fhir/CodeSystem/$subsumes")
@@ -4905,7 +5049,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 f"codingB system {coding_b_pair[0]!r} differs from subsumption "
                 f"system {system!r}; cross-system relationships are not defined.",
             )
-        payload = await _run_db(_executor(request), _do_subsumes, _engine(request), system, code_a, code_b)
+        payload = await _run_lane(request, _executor(request), _do_subsumes, _engine(request), system, code_a, code_b)
         return _respond(request, payload)
 
     def _do_subsumes(engine: LocalDuckDBEngine, system_uri: str, code_a: str, code_b: str):
@@ -5058,20 +5202,10 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # branch and WIPES the closure. Rejecting unknown names closes
         # the destructive variant at the boundary.
         try:
-            reject_unknown_query_params(
-                request, _CLOSURE_KNOWN_PARAMS, "$closure",
-            )
+            reject_unsupported_closure_params(request, body)
         except ValueError as exc:
             return _fhir_error_response(request, 400, str(exc))
-        unknown_body = _parameter_names_present(body) - _CLOSURE_KNOWN_PARAMS
-        if unknown_body:
-            return _fhir_error_response(
-                request, 400,
-                f"Unsupported $closure parameter(s): "
-                f"{', '.join(sorted(unknown_body))}. This server declares "
-                "name, concept, version.",
-            )
-        payload = await _run_db(_executor(request), _do_closure, _engine(request), body, name)
+        payload = await _run_lane(request, _executor(request), _do_closure, _engine(request), body, name)
         return _respond(request, payload)
 
     def _do_closure(engine: LocalDuckDBEngine, body: dict[str, Any], name: str):
@@ -5236,8 +5370,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 validate_fhir_date(date, "date")
         except ValueError as exc:
             return _fhir_error_response(request, 400, str(exc))
-        payload = await _run_db(
-            _executor(request), _expand_with_params_echo, _engine(request),
+        payload = await _run_lane(
+            request, _executor(request), _expand_with_params_echo, _engine(request),
             url=url, filter_text=filter, count=count, system_uri=system,
             offset=offset, active_only=activeOnly,
             date_param=date or None,
@@ -5313,8 +5447,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     f"{', '.join(sorted(unknown_body))}.",
                 )
         if resource_type == "ValueSet":
-            payload = await _run_db(
-                _executor(request), _expand_with_params_echo,
+            payload = await _run_lane(
+                request, _executor(request), _expand_with_params_echo,
                 _engine(request),
                 value_set=body, count=count, offset=offset,
                 active_only=activeOnly,
@@ -5369,8 +5503,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 inline_active_only = _parse_active_only_body_param(body)
             except ValueError as exc:
                 return _fhir_error_response(request, 400, str(exc))
-            payload = await _run_db(
-                _executor(request), _expand_with_params_echo,
+            payload = await _run_lane(
+                request, _executor(request), _expand_with_params_echo,
                 _engine(request),
                 value_set=inline_vs, count=inline_count, offset=inline_offset,
                 active_only=(
@@ -5431,8 +5565,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             body_active_only = _parse_active_only_body_param(body)
         except ValueError as exc:
             return _fhir_error_response(request, 400, str(exc))
-        payload = await _run_db(
-            _executor(request), _expand_with_params_echo, _engine(request),
+        payload = await _run_lane(
+            request, _executor(request), _expand_with_params_echo, _engine(request),
             url=params.get("url"),
             filter_text=params.get("filter"),
             count=count,
@@ -6064,7 +6198,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         if not query.strip():
             return _fhir_error_response(request, 400, "query must not be empty or whitespace-only.")
         result_types = resultTypes.split(",") if resultTypes else None
-        payload = await _run_db(_executor(request), _do_search, _engine(request), query, system, count, searchMode, result_types)
+        payload = await _run_lane(request, _executor(request), _do_search, _engine(request), query, system, count, searchMode, result_types)
         return _respond(request, payload)
 
     @app.post("/fhir/CodeSystem/$search")
@@ -6138,7 +6272,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             )
         result_types_str = params.get("resultTypes")
         result_types = result_types_str.split(",") if result_types_str else None
-        payload = await _run_db(_executor(request), _do_search, _engine(request), str(query_text), system, count, search_mode, result_types)
+        payload = await _run_lane(request, _executor(request), _do_search, _engine(request), str(query_text), system, count, search_mode, result_types)
         return _respond(request, payload)
 
     # -- CodeSystem $extract (custom: NER + ConText + search) --
@@ -6212,8 +6346,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # CR-001 (milestone-1 review): funnel through _fhir_response so the
         # Content-Type is application/fhir+json (or application/fhir+xml when
         # negotiated), not Starlette's application/json default.
-        payload = await _run_db(
-            _ner_executor(request), _do_extract, text, format, nerLabels,
+        payload = await _run_lane(
+            request, _ner_executor(request), _do_extract, text, format, nerLabels,
             resultTypes, mode, minGrade, includeNegated, includeUncertain,
             includeHistorical, includeFamily, annotation_fields,
         )
@@ -6345,8 +6479,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         )
         if isinstance(annotation_fields, Response):
             return annotation_fields
-        payload = await _run_db(
-            _ner_executor(request), _do_extract, str(text),
+        payload = await _run_lane(
+            request, _ner_executor(request), _do_extract, str(text),
             fmt,
             params.get("nerLabels"),
             params.get("resultTypes"),

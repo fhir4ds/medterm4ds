@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -94,14 +95,25 @@ class McpRuntime:
         self.con = None
         self.engine: LocalDuckDBEngine | None = None
         self.db_executor: ThreadPoolExecutor | None = None
+        self._open_lock = threading.Lock()
 
     @property
     def ready(self) -> bool:
         return self.engine is not None
 
     def open(self) -> None:
+        """Open once. Checked again under a lock (EV5663-5): two threads
+        that called it together each opened a connection and ``close()``
+        closed one of them."""
         if self.ready:
             return
+        with self._open_lock:
+            if self.ready:
+                return
+            self._open()
+
+    def _open(self) -> None:
+        # The caller holds ``_open_lock``.
         # EV08-SKEPTIC-2 (LOW): ``exists()`` passes for directories — a
         # directory (or any non-regular path) as MEDTERM4DS_DB leaked a raw
         # duckdb.IOException from connect(). Named remedy instead (BL2/AF2

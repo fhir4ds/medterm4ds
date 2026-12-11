@@ -1241,10 +1241,21 @@ class NlpPipeline:
         # pre/post-span cue annotations, built once the medspaCy
         # pipeline exists (_ensure_loaded).
         self._cue_annotator = None
+        self._ensure_lock = threading.Lock()
 
     def _ensure_loaded(self):
+        """Load the models once. Double-checked under a lock (EV5663-2): a
+        cold burst ran the load once per caller thread, each replacing the
+        other's pipeline; the callers then share the last one written."""
         if self._nlp is not None:
             return
+        with self._ensure_lock:
+            if self._nlp is not None:
+                return
+            self._load()
+
+    def _load(self):
+        """Load GLiNER, medspaCy and the parser; the caller holds the lock."""
 
         # QC-178: PyRuSH's Cython module imports `from loguru import logger`
         # at MODULE level and emits per-token DEBUG lines containing the full
@@ -3418,12 +3429,21 @@ class ExtractionService:
 
 # Singleton
 _service: ExtractionService | None = None
+_service_lock = threading.Lock()
 
 
 def get_extraction_service() -> ExtractionService:
+    """The process's extraction service, built once.
+
+    Double-checked under a lock (EV5663-3, the shape of
+    ``services.search.get_search_service``): a cold burst built one service
+    per caller, each with its own NlpPipeline.
+    """
     global _service
     if _service is None:
-        _service = ExtractionService()
+        with _service_lock:
+            if _service is None:
+                _service = ExtractionService()
     return _service
 
 

@@ -194,11 +194,28 @@ def _client_ip(request: Request) -> str:
 # Warm-up + readiness
 # ---------------------------------------------------------------------------
 
-def _warm_up(app: FastAPI) -> None:
+def _begin_warm(app: FastAPI) -> object:
+    """Mark the app as up for one warm-up; the token tells the warm-up
+    thread that the lifespan it started in is still running."""
+    app.state.warm_token = object()
+    return app.state.warm_token
+
+
+def _end_warm(app: FastAPI, token: object) -> None:
+    """The lifespan exited: a warm-up started in it no longer speaks."""
+    if getattr(app.state, "warm_token", None) is token:
+        app.state.warm_token = None
+
+
+def _warm_up(app: FastAPI, token: object) -> None:
     """Fully load the search service (BM25, SapBERT, FAISS) and the
     extraction pipeline (GLiNER + medspaCy). Both load their heavy models
     lazily on first USE, so the warm-up runs a tiny query through each
-    rather than just constructing the objects."""
+    rather than just constructing the objects.
+
+    The app's state is written only while ``token`` is still the app's
+    (EV5665-2): a warm-up that outlives its lifespan used to switch
+    ``search_ready`` on for an app that had stopped."""
     try:
         from medterm4ds.services.extraction import get_extraction_service
         from medterm4ds.services.search import get_search_service
@@ -216,7 +233,11 @@ def _warm_up(app: FastAPI) -> None:
         get_extraction_service().extract("Patient has diabetes.", format="codes")
     except Exception as exc:
         logger.exception("terminology-demo warm-up failed; /health stays 'starting'")
-        app.state.warm_error = f"{type(exc).__name__}: {exc}"
+        if getattr(app.state, "warm_token", None) is token:
+            app.state.warm_error = f"{type(exc).__name__}: {exc}"
+        return
+    if getattr(app.state, "warm_token", None) is not token:
+        logger.info("terminology-demo warm-up finished after the app stopped; state left as is")
         return
     app.state.search_ready = True
     logger.info("terminology-demo warm-up complete: search_ready=True")
@@ -247,12 +268,14 @@ async def lifespan(app: FastAPI):
         app.state.warm_error = None
         # Before the first request: the map routes answer from this state.
         app.state.athena_concept_map = _athena_map.ensure_athena_concept_map(CACHE_DIR)
+        warm_token = _begin_warm(app)
         threading.Thread(
-            target=_warm_up, args=(app,), name="demo-warmup", daemon=True
+            target=_warm_up, args=(app, warm_token), name="demo-warmup", daemon=True
         ).start()
         try:
             yield
         finally:
+            _end_warm(app, warm_token)
             app.state.db_ready = False
             app.state.search_ready = False
             app.state.warm_error = None

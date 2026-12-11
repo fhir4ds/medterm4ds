@@ -97,6 +97,15 @@ def _complete_mtime(path: Path) -> float | None:
         return None
 
 
+def _park_again(claim: Path, parked: Path) -> None:
+    """Give a claimed leftover back its parked name (best effort: a name
+    that is taken again is already a parked copy a later reader finds)."""
+    try:
+        claim.rename(parked)
+    except OSError:
+        pass
+
+
 def recover_parked_dir(base: Path) -> bool:
     """Put back a unit that a dead refresh left in ``.stale-<unit>-<pid>``.
 
@@ -119,23 +128,44 @@ def recover_parked_dir(base: Path) -> bool:
             shutil.rmtree(path, ignore_errors=True)
         return False
     newest = max(dated)[1]
+    # EV5663-4: take the leftover before looking at the unit's place. Two
+    # readers can have listed the same leftover; the rename succeeds for
+    # one of them and the other stops here, instead of finding the unit the
+    # first one just put back and removing it as a remnant. The claim is
+    # named after this process, so a reader killed holding it leaves a
+    # dead-pid parked copy that the next reader puts back.
+    claim = base.parent / f"{STALE_PREFIX}{base.name}-{os.getpid()}"
+    try:
+        newest.rename(claim)
+    except OSError:
+        # Another reader put it back first, or this process parks a copy
+        # of the same unit itself: nothing left to do here.
+        return False
+    if is_present(base):
+        # A reader holding another leftover of this unit put a complete one
+        # back while this one was claimed: the place is served.
+        _park_again(claim, newest)
+        return False
     if base.exists() or base.is_symlink():
-        # What sits at the unit's place is not a unit (it has no manifest):
-        # the remnant of a removal or of a download that was interrupted.
-        # It is removed first, so that an interrupt here leaves the parked
-        # unit for the next reader to put back.
+        # What sits at the unit's place is not a complete unit: the remnant
+        # of a removal or of a download that was interrupted. It is removed
+        # first, so that an interrupt here leaves the parked unit for the
+        # next reader to put back.
         if base.is_dir() and not base.is_symlink():
             shutil.rmtree(base, ignore_errors=True)
         else:
             try:
                 base.unlink()
             except OSError:
+                _park_again(claim, newest)
                 return False
     try:
-        newest.rename(base)
+        claim.rename(base)
     except OSError:
-        # Another reader put it back first, or the place could not be
-        # cleared: nothing left to do here.
+        # Another reader put a complete unit back first (an older leftover
+        # listed after this one): the place is taken, and the claim goes
+        # back to where a later reader finds it.
+        _park_again(claim, newest)
         return False
     pid = newest.name.rsplit("-", 1)[1]
     shutil.rmtree(base.parent / f"{TMP_PREFIX}{base.name}-{pid}", ignore_errors=True)
