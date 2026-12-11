@@ -577,7 +577,8 @@ def test_ev5650_2_space_warm_up_loads_every_search_family(monkeypatch):
     monkeypatch.setattr(search_mod, "get_search_service", lambda: _Search())
     monkeypatch.setattr(extraction_mod, "get_extraction_service", lambda: _Extraction())
     app = module.FastAPI()
-    module._warm_up(app)
+    # EV5665-2: the warm-up writes state only while its token is the app's.
+    module._warm_up(app, module._begin_warm(app))
     assert getattr(app.state, "warm_error", None) is None
     assert app.state.search_ready is True
     assert {"lexical", "semantic", "canonical", "extract"} <= set(loaded)
