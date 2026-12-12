@@ -33,7 +33,7 @@ discovery, and the FHIR server.
   and `annotated` offsets; uses per-resource lazy-load locks.
 - **Hierarchy, resolution and patient-friendly names**: `$subsumes` walks
   upward from the descendant (avoiding multi-second stalls on top-level
-  ancestors) and answers `equivalent` on mutual-isa pairs; ancestor walks
+  ancestors with identical results); ancestor walks
   and capped closures signal truncation; FHIR `$lookup` of an NDC returns
   the resolved RxNorm pair; `moved_to` SNOMED links resolve as
   `historical`; patient-friendly `max_depth` is bounded at `5` and

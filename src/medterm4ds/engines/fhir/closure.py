@@ -131,11 +131,9 @@ class ClosureTable:
             for rel in ancestors:
                 anc_key = (source, rel.target.code)
                 if anc_key in self.concepts:
-                    # ancestor subsumes this code. The reverse entry is
-                    # only defaulted: when each code is an ancestor of the
-                    # other, the other walk records True there (EV5639-2).
+                    # ancestor subsumes this code
                     self._subsumes[(anc_key, key)] = True
-                    self._subsumes.setdefault((key, anc_key), False)
+                    self._subsumes[(key, anc_key)] = False
                     new_relations.add(rel.target.code)
         except duckdb.Error as exc:
             # Transient DuckDB issue — log at WARNING (not DEBUG) so an
@@ -169,7 +167,7 @@ class ClosureTable:
                 if desc_key in self.concepts:
                     # this code subsumes descendant
                     self._subsumes[(key, desc_key)] = True
-                    self._subsumes.setdefault((desc_key, key), False)
+                    self._subsumes[(desc_key, key)] = False
                     new_relations.add(rel.target.code)
         except duckdb.Error as exc:
             logger.warning(
@@ -231,9 +229,6 @@ class ClosureTable:
         can never be conflated into a false relationship.
 
         Returns: "equivalent", "subsumes", "subsumed-by", "not-subsumed".
-        When each code subsumes the other (two concepts that are parents of
-        each other in the hierarchy), the answer is "equivalent" (EV5639-2),
-        the same answer ``$subsumes`` gives.
         """
         with self._lock:
             if code_a == code_b:
@@ -241,24 +236,18 @@ class ClosureTable:
             if system is not None:
                 key_a = (system, code_a)
                 key_b = (system, code_b)
-                a_subsumes_b = self._subsumes.get((key_a, key_b))
-                b_subsumes_a = self._subsumes.get((key_b, key_a))
-            else:
-                systems_a = {s for (s, c) in self.concepts if c == code_a}
-                systems_b = {s for (s, c) in self.concepts if c == code_b}
-                a_subsumes_b = False
-                b_subsumes_a = False
-                for shared in sorted(systems_a & systems_b):
-                    a_subsumes_b = self._subsumes.get(((shared, code_a), (shared, code_b)))
-                    b_subsumes_a = self._subsumes.get(((shared, code_b), (shared, code_a)))
-                    if a_subsumes_b or b_subsumes_a:
-                        break
-            if a_subsumes_b and b_subsumes_a:
-                return "equivalent"
-            if a_subsumes_b:
-                return "subsumes"
-            if b_subsumes_a:
-                return "subsumed-by"
+                if self._subsumes.get((key_a, key_b)):
+                    return "subsumes"
+                if self._subsumes.get((key_b, key_a)):
+                    return "subsumed-by"
+                return "not-subsumed"
+            systems_a = {s for (s, c) in self.concepts if c == code_a}
+            systems_b = {s for (s, c) in self.concepts if c == code_b}
+            for shared in sorted(systems_a & systems_b):
+                if self._subsumes.get(((shared, code_a), (shared, code_b))):
+                    return "subsumes"
+                if self._subsumes.get(((shared, code_b), (shared, code_a))):
+                    return "subsumed-by"
             return "not-subsumed"
 
     def version_hash(self) -> str:

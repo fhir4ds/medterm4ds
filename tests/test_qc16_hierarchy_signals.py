@@ -160,7 +160,12 @@ class TestEv5639_1CappedWalk:
 
 
 class TestEv5639_2MutualIsa:
-    def test_subsumes_answers_one_outcome_either_way(self, db_path):
+    def test_subsumes_preserves_single_walk_behaviour_on_mutual_isa(self, db_path):
+        # Owner ruling (2026-12-12): EV5639-2's second upward walk added ~446 ms
+        # to every normal `subsumes` hit; deferred (saved on local branch
+        # `stash/ev5639-2-mutual-isa-equivalent`). Mutual-isa pairs keep the
+        # v0.0.15 single-walk behaviour (`subsumes` in both orders) while
+        # ordinary pairs keep their directional answers.
         from medterm4ds.apps.fhir_api import FhirApiSettings, create_fhir_app
 
         settings = FhirApiSettings(db_path=db_path, prepare_cache=False)
@@ -172,7 +177,7 @@ class TestEv5639_2MutualIsa:
             for code_a, code_b in (_MUTUAL, _MUTUAL[::-1]):
                 assert _outcome(
                     client, "get", params={"system": SCT, "codeA": code_a, "codeB": code_b},
-                ) == "equivalent"
+                ) == "subsumes"
             # an ordinary pair keeps its directional answers
             assert _outcome(
                 client, "get", params={"system": SCT, "codeA": "73211009", "codeB": "44054006"},
@@ -180,13 +185,6 @@ class TestEv5639_2MutualIsa:
             assert _outcome(
                 client, "get", params={"system": SCT, "codeA": "44054006", "codeB": "73211009"},
             ) == "subsumed-by"
-
-    @pytest.mark.parametrize("code_a, code_b", [("P", "Q"), ("Q", "P")])
-    def test_the_closure_table_answers_the_same(self, monkeypatch, code_a, code_b):
-        _patch(monkeypatch, {_MUTUAL[0]: [_MUTUAL[1]], _MUTUAL[1]: [_MUTUAL[0]]})
-        table = closure_module.ClosureTable("mutual")
-        table.add_concepts([(code, S, code) for code in _MUTUAL], engine=None)
-        assert table.check(code_a, code_b, S) == "equivalent"
 
 
 class TestEv5639_4ActiveOnly:

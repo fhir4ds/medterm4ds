@@ -5165,14 +5165,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 return build_parameters_subsumes(athena_outcome)
         a_ref = CodeRef(source=source, code=code_a)
         b_ref = CodeRef(source=source, code=code_b)
-        a_subsumes_b = is_descendant(a_ref, b_ref, engine=engine, max_depth=20)
-        # EV5639-2: some pairs are parents of each other (978 active mutual
-        # isa pairs in UMLS 2026AA SNOMED). Each then has every property the
-        # other has, which is the R4 definition of "equivalent"; answering
-        # "subsumes" for both orders depended on which test ran first.
-        if a_subsumes_b and is_descendant(b_ref, a_ref, engine=engine, max_depth=20):
-            return build_parameters_subsumes("equivalent")
-        if a_subsumes_b:
+        if is_descendant(a_ref, b_ref, engine=engine, max_depth=20):
             return build_parameters_subsumes("subsumes")
         if is_descendant(b_ref, a_ref, engine=engine, max_depth=20):
             return build_parameters_subsumes("subsumed-by")

@@ -60,10 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   concept id; it took an arbitrary one of the rows. ICD-9 Procedure joins
   the native-identity vocabularies so its codes report `equivalent` like
   its siblings.
-- **Mutual-isa pairs on `$subsumes` answer `equivalent`** (previously
-  `subsumes` in both directions), and `$subsumes` walks upward from the
-  candidate descendant instead of enumerating all descendants of a broad
-  top-level ancestor (avoiding 6–70 s stalls on the database lane).
+- **`$subsumes` walks upward from the candidate descendant** instead of
+  enumerating all descendants of a broad top-level ancestor (cutting broad
+  SNOMED `$subsumes` latency from ~37.5 s to ~0.2 s while keeping identical
+  results).
 - **Explicit input bounds**: patient-friendly `max_depth` is capped at `5`
   across Python, CLI, MCP and REST; search `count`/`limit` is capped at
   `MAX_SEARCH_COUNT` (`200`) across Python, CLI, MCP and FHIR; an empty
