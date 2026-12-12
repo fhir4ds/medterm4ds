@@ -102,9 +102,15 @@ class TestEv5651_1VerbFragments:
     def test_clinical_terms_are_kept(self, text):
         assert not ex._is_false_positive(text), text
 
-    def test_the_pipeline_boundary_drops_the_predicate_span(self, cue_annotator):
+    def test_the_pipeline_boundary_hands_the_predicate_to_resolution(self, cue_annotator):
         """GLiNER emits the sentence's predicate verb as an entity of the same
-        label as its subject; the mention boundary must not pass it."""
+        label as its subject. CR-012 (review 2) moved the decision off the
+        mention boundary: the same shape is a finding in 'Skin jaundiced.' and
+        a predicate in 'insulin injected.', so the boundary keeps the token,
+        nothing glues it onto its subject, and the predicate is removed where
+        the anchors are (the anchor evidence rule in
+        ``_first_matching_concept``; tests/test_qc16_review_extract_search.py).
+        The coded output is unchanged: insulin only."""
         from medterm4ds.services.extraction import NlpPipeline
 
         text = "insulin injected."
@@ -117,7 +123,14 @@ class TestEv5651_1VerbFragments:
             {"start": 8, "end": 16, "label": "therapeutic agent", "score": 0.8, "text": "injected"},
         ]
         spans = pipeline._finalize_doc(text, cue_annotator._nlp(text), None, raw)
-        assert [s.text for s in spans] == ["insulin"]
+        assert [s.text for s in spans] == ["insulin", "injected"]
+        assert all(s.composed_from is None for s in spans)
+        # the predicate is not a mention part, and no anchor names it
+        assert ex._mention_parts(["insulin", "injected"]) == ["insulin"]
+        assert ex._first_matching_concept(
+            spans[1], [_anchor("VAL-PROC-SNOMED-38211007", 0.83)], None,
+            result_type_prefixes=None, grade_threshold="probable",
+        ) is None
 
     def test_a_hand_built_composed_span_does_not_code_its_predicate(self, stub):
         routes = {
@@ -299,11 +312,17 @@ class TestEv5652_1BadNumericKnob:
 
 
 class TestEv5652_2BadMinGradeKnob:
-    def test_import_refuses_the_bad_value_by_name(self):
+    def test_import_warns_by_name_and_keeps_the_default(self):
+        # CR-014 (review 2) flipped this pin: a bad value used to fail the
+        # import on every surface; it now warns, names the variable and keeps
+        # "certain", like the numeric knobs. The refusal moved to call time
+        # (next test). tests/test_qc16_review_extract_search.py pins the
+        # warning text on the import of cli/fhir_api/mcp too.
         done = _import_with_env({"MEDTERM4DS_EXTRACTION_MIN_GRADE": "bogus"})
-        assert done.returncode != 0
+        assert done.returncode == 0, done.stderr
         assert "MEDTERM4DS_EXTRACTION_MIN_GRADE" in done.stderr
         assert "bogus" in done.stderr
+        assert done.stdout.strip().endswith("certain")
 
     def test_the_call_time_read_names_the_variable(self, monkeypatch):
         monkeypatch.setenv("MEDTERM4DS_EXTRACTION_MIN_GRADE", "bogus")

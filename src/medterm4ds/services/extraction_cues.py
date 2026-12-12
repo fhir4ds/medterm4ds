@@ -1031,6 +1031,10 @@ _MARKUP_RE = re.compile(r"[<>{}]|&[a-z]+;")
 # not a word list: any single token ending in the regular participle
 # suffix, plus the closed class of irregular participles.
 _REGULAR_PARTICIPLE_RE = re.compile(r"[a-z]{3,}ed", re.IGNORECASE)
+# ...except the -eed words whose "stem" would be three letters or fewer
+# (Bleed, Breed, Speed): those are nouns and bare verbs, not participles.
+# 'Upper GI bleed' lost its finding when 'bleed' read as the predicate.
+_NOT_A_PARTICIPLE_RE = re.compile(r"[a-z]{1,3}eed", re.IGNORECASE)
 # Irregular past participles that occur as note predicates. Closed
 # grammatical class; a clinical noun is never one of these. Four-letter
 # -ed words are left alone (Need, Seed, Weed, Feed are nouns).
@@ -1047,16 +1051,26 @@ def is_predicate_fragment(text: str) -> bool:
         return False
     return (
         lower in _IRREGULAR_PARTICIPLES
-        or _REGULAR_PARTICIPLE_RE.fullmatch(lower) is not None
+        or (_REGULAR_PARTICIPLE_RE.fullmatch(lower) is not None
+            and _NOT_A_PARTICIPLE_RE.fullmatch(lower) is None)
     )
 
 
-def is_false_positive(text: str) -> bool:
-    """Check if an entity mention text is a common non-medical word."""
+def is_false_positive(text: str, *, lone_participle_is_predicate: bool = True) -> bool:
+    """Check if an entity mention text is a common non-medical word.
+
+    ``lone_participle_is_predicate=False`` (the NER mention boundary,
+    CR-012): a lone participle is NOT dropped there. 'Skin jaundiced.',
+    'Paralyzed.' and 'Bruised.' are single-token findings that this rule
+    removed; whether the token is a finding is decided where the anchors
+    are (``_first_matching_concept``: the anchor must be in the label's
+    categories and share the token's stem). Derived text — split parts
+    and composed fragments — keeps the rule.
+    """
     lower = text.lower().strip()
     if lower in _FALSE_POSITIVE_WORDS:
         return True
-    if is_predicate_fragment(lower):
+    if lone_participle_is_predicate and is_predicate_fragment(lower):
         return True
     # QC-160: 'Pt' (patient abbreviation) and staging fragments ('stage 2',
     # 'stage 3') leak into affirmed output and resolve to LOINC codes.

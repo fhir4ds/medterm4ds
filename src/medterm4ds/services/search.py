@@ -197,6 +197,7 @@ def _local_latest_data_dir() -> Path | None:
 
 
 _TERM_CACHE: dict[tuple[str, str, str], object | None] = {}
+_TERM_RESOLVE_LOCK = threading.Lock()
 
 
 def _local_artifacts_present() -> bool:
@@ -261,35 +262,41 @@ def _resolve_terminology(download: bool = True):
     key = (str(root), _term.release(), space)
     if key in _TERM_CACHE:
         return _TERM_CACHE[key]  # type: ignore[return-value]
-    paths = _term.resolve(root, space_id=space)
-    # An explicitly pinned release is an operator contract: fetch it even
-    # when a servable local cache exists (which otherwise keeps serving in
-    # 'auto' mode until cache-refresh — the silent-fallthrough guard).
-    if (
-        paths is None
-        and download
-        and (_term.release_explicitly_pinned() or not _local_artifacts_present())
-    ):
-        try:
-            paths = _term.download(root, space_id=space)
-        except _term.TerminologyLayoutError:
-            raise
-        except Exception as exc:
-            if _LAYOUT_ENV == "terminology":
+    # CR-015: the lazy loads serialize on their own locks now, so two cold
+    # loaders can resolve the release together. An uncached key (which may
+    # download) is single-flight under this one lock.
+    with _TERM_RESOLVE_LOCK:
+        if key in _TERM_CACHE:
+            return _TERM_CACHE[key]  # type: ignore[return-value]
+        paths = _term.resolve(root, space_id=space)
+        # An explicitly pinned release is an operator contract: fetch it even
+        # when a servable local cache exists (which otherwise keeps serving in
+        # 'auto' mode until cache-refresh — the silent-fallthrough guard).
+        if (
+            paths is None
+            and download
+            and (_term.release_explicitly_pinned() or not _local_artifacts_present())
+        ):
+            try:
+                paths = _term.download(root, space_id=space)
+            except _term.TerminologyLayoutError:
                 raise
-            logger.warning(
-                "Terminology layout unavailable (%s); falling back to the "
-                "split/legacy artifacts.", exc,
-            )
-            paths = None
-    # EV03-QA-02 fix (2026-11-11 evolution): cache only RESOLVED paths. The
-    # prior `paths is not None or download` form cached None after one
-    # failed download=True attempt — one transient network blip permanently
-    # disabled the terminology layout for a long-running server (later
-    # calls hit the poisoned cache and never retried).
-    if paths is not None:
-        _TERM_CACHE[key] = paths
-    return paths
+            except Exception as exc:
+                if _LAYOUT_ENV == "terminology":
+                    raise
+                logger.warning(
+                    "Terminology layout unavailable (%s); falling back to the "
+                    "split/legacy artifacts.", exc,
+                )
+                paths = None
+        # EV03-QA-02 fix (2026-11-11 evolution): cache only RESOLVED paths. The
+        # prior `paths is not None or download` form cached None after one
+        # failed download=True attempt — one transient network blip permanently
+        # disabled the terminology layout for a long-running server (later
+        # calls hit the poisoned cache and never retried).
+        if paths is not None:
+            _TERM_CACHE[key] = paths
+        return paths
 
 
 def _maybe_log_legacy_deprecation() -> None:
@@ -317,6 +324,40 @@ MAX_QUERY_CHARS = 1000
 # $search page cap; the route's ``Query(le=...)`` and POST parser read it
 # from here so the surfaces cannot drift apart again.
 MAX_SEARCH_COUNT = 200
+
+
+def _grade_concept_hit(score: float, query: str, surface: str) -> str:
+    """Grade of a concept-index row: by cosine, minus the acronym rule.
+
+    ``exact`` above 0.95, ``probable`` above 0.80, else ``possible``. CR-011
+    (QC-16 review 2): SapBERT is case-insensitive and the index carries
+    acronym synonyms as their own surfaces, so the common noun ``arm`` lands
+    on the surface ``ARM`` (Anorectal Manometry) at cosine 1.0. A hit whose
+    surface is nothing but an acronym is capped at ``possible`` unless the
+    query has an upper-case token, i.e. is typed as an acronym itself. One
+    helper for the single path and both batch sites, so they cannot drift.
+    """
+    if score <= 0.80:
+        return "possible"
+    if _acronym_surface_reached_by_lower_case(query, surface):
+        return "possible"
+    return "exact" if score > 0.95 else "probable"
+
+
+_ACRONYM_SURFACE = re.compile(r"[A-Z]{2,}\d*")
+
+
+def _acronym_surface_reached_by_lower_case(query: str, surface: str) -> bool:
+    """``surface`` is a bare acronym (``ARM``, ``ARMS``, ``CKD``) and ``query``
+    has no upper-case token. A surface that is not a bare acronym (``Upper arm
+    pain``, ``0.1 ML ...``) never triggers this; nor does a query typed as an
+    acronym (``RLL``, whose nearest surface may be another acronym)."""
+    if not _ACRONYM_SURFACE.fullmatch((surface or "").strip()):
+        return False
+    return not any(
+        len(token) >= 2 and token.isupper()
+        for token in re.findall(r"[A-Za-z\d]+", query)
+    )
 
 
 def _validate_query(query: Any) -> str:
@@ -1128,9 +1169,16 @@ class SearchService:
         self._bm25_indexes: dict[str, dict] = {}
         self._semantic_engine = None
         self._bm25_loaded = False
-        # Lazy-load lock (FHIR4-22): the check-then-load lazy init must not
+        # Lazy-load locks (FHIR4-22): the check-then-load lazy init must not
         # race across threads (double BM25 load / dict swap under readers).
-        self._ensure_lock = threading.Lock()
+        # One lock per resource (CR-015, QC-16 review 2): under a single lock
+        # a warm ~1 ms lexical call waited behind another thread's cold
+        # SapBERT or concept-index load (16 s measured). No locked body
+        # acquires another of these, and each writes only its own state.
+        self._bm25_lock = threading.Lock()
+        self._canonical_lock = threading.Lock()
+        self._concepts_lock = threading.Lock()
+        self._semantic_lock = threading.Lock()
         self._canonical_loaded = False
         self._canonical_by_id: dict[str, dict] = {}
         self._group_terms: dict[str, dict] = {}
@@ -1221,7 +1269,7 @@ class SearchService:
     def _ensure_bm25(self) -> None:
         if self._bm25_loaded:
             return
-        with self._ensure_lock:
+        with self._bm25_lock:
             self._ensure_bm25_locked()
 
     def _ensure_bm25_locked(self) -> None:
@@ -1356,13 +1404,13 @@ class SearchService:
         return str(self._model_dir), None
 
     def _ensure_semantic(self):
-        # Double-checked under the same lock as the BM25 and canonical loads:
-        # a plain check-then-set let callers that arrive together each build
+        # Double-checked under the semantic lock (it shared one lock with the
+        # BM25 and canonical loads until CR-015): a plain check-then-set let callers that arrive together each build
         # an engine (and each load SapBERT into it), with the last writer's
         # engine surviving.
         if self._semantic_engine is not None:
             return self._semantic_engine
-        with self._ensure_lock:
+        with self._semantic_lock:
             if self._semantic_engine is not None:
                 return self._semantic_engine
             model_dir, index_dir = self._resolve_semantic_layouts()
@@ -1423,7 +1471,7 @@ class SearchService:
     def _ensure_canonical(self) -> None:
         if self._canonical_loaded:
             return
-        with self._ensure_lock:
+        with self._canonical_lock:
             self._ensure_canonical_locked()
 
     def _ensure_canonical_locked(self) -> None:
@@ -1780,11 +1828,11 @@ class SearchService:
         """Lazy-load canonical concept FAISS index + metadata (Option C-B)."""
         if self._concepts_loaded:
             return
-        with self._ensure_lock:
+        with self._concepts_lock:
             self._ensure_concepts_locked()
 
     def _ensure_concepts_locked(self):
-        """Body of ``_ensure_concepts``; the caller holds ``_ensure_lock``.
+        """Body of ``_ensure_concepts``; the caller holds ``_concepts_lock``.
 
         EV5649-2 (QC-16): the plain check-then-load let 8 callers that
         arrived together read the index 14 times. Re-checked under the lock
@@ -2095,7 +2143,7 @@ class SearchService:
                 anchor_code=anchor_code,
                 patient_friendly_name=primary_name,
                 score=float(score),
-                match_grade="exact" if score > 0.95 else "probable" if score > 0.80 else "possible",
+                match_grade=_grade_concept_hit(score, query, meta_name),
                 matched_via_code=f"concept:{anchor_code}",
                 matched_via_display=meta_name,
                 total_member_count=self._total_member_count(vset, m),
@@ -2335,7 +2383,8 @@ class SearchService:
         ~100ms total for the embedding step.
 
         Does NOT apply source or result_type filtering — caller post-filters
-        per query. Over-fetches (count*3) to leave room for post-filtering.
+        per query. Over-fetches (count*3) to leave room for post-filtering. ``count`` is at most ``MAX_SEARCH_COUNT`` (200); a larger value raises
+        ``ValueError``.
         """
         _validate_count(count)
         for q in queries:
@@ -2421,7 +2470,7 @@ class SearchService:
                         anchor_code=anchor_code,
                         patient_friendly_name=vset.get("patient_friendly_name") or meta_name,
                         score=float(score),
-                        match_grade="exact" if score > 0.95 else "probable" if score > 0.80 else "possible",
+                        match_grade=_grade_concept_hit(score, query, meta_name),
                         matched_via_code=f"concept:{anchor_code}",
                         matched_via_display=meta_name,
                         total_member_count=self._total_member_count(vset, m),
@@ -2467,7 +2516,7 @@ class SearchService:
                     anchor_code=anchor_code,
                     patient_friendly_name=primary_name,
                     score=float(score),
-                    match_grade="exact" if score > 0.95 else "probable" if score > 0.80 else "possible",
+                    match_grade=_grade_concept_hit(score, query, meta_name),
                     matched_via_code=f"concept:{anchor_code}",
                     matched_via_display=meta_name,
                     total_member_count=self._total_member_count(vset, m),
@@ -2512,6 +2561,8 @@ class SearchService:
         sources : list[str] | None
             Code-system filter (RXNORM, ATC, LOINC, SNOMEDCT_US, CPT, CVX).
             AND-composed with result_types if both are set.
+        count : int
+            At most MAX_SEARCH_COUNT (200); a larger value raises ValueError.
         """
         _validate_query(query)
         _validate_count(count)
@@ -2629,7 +2680,8 @@ class SearchService:
         ``result_types`` restricts which category indexes are searched
         (see ``_restrict_categories``) so ``count`` caps the FILTERED set —
         the service-side replacement for the CLI's former post-truncation
-        client filter.
+        client filter. ``count`` is at most ``MAX_SEARCH_COUNT`` (200); a larger value raises
+        ``ValueError``.
         """
         _validate_query(query)
         _validate_count(count)
@@ -3016,7 +3068,8 @@ class SearchService:
         ``result_types`` restricts which category indexes are searched
         (see ``_restrict_categories``); an empty intersection returns []
         WITHOUT calling the engine — ``SemanticSearchEngine.search`` treats
-        an empty categories list as "search all".
+        an empty categories list as "search all". ``count`` is at most ``MAX_SEARCH_COUNT`` (200); a larger value raises
+        ``ValueError``.
         """
         _validate_query(query)
         _validate_count(count)
@@ -3121,7 +3174,8 @@ class SearchService:
         underlying value (cosine when the semantic system saw the row,
         else normalized BM25) so wire consumers see [0,1] confidences.
 
-        ``result_types`` restricts the categories searched (both systems).
+        ``result_types`` restricts the categories searched (both systems). ``count`` is at most ``MAX_SEARCH_COUNT`` (200); a larger value raises
+        ``ValueError``.
         """
         _validate_query(query)
         _validate_count(count)
@@ -3233,7 +3287,8 @@ class SearchService:
         (``_restrict_categories``). In both cases ``count`` caps the
         FILTERED result set — callers must not truncate before filtering.
         Legacy modes accept only SEARCH_CATEGORIES values; any other name,
-        including a canonical-only one such as "symptom", raises ``ValueError``.
+        including a canonical-only one such as "symptom", raises ``ValueError``. ``count`` is at most ``MAX_SEARCH_COUNT`` (200); a larger value raises
+        ``ValueError``.
         """
         _validate_query(query)
         _validate_count(count)
@@ -3368,7 +3423,8 @@ def search(
     query : Free text to search for (e.g., "high blood sugar").
     mode : 'lexical' (BM25, ~1ms), 'semantic' (SapBERT, ~100ms), or 'hybrid' (RRF union fusion of both systems, AMUX-46).
     sources : Restrict to specific source systems (e.g., ["SNOMEDCT_US"]). None = all.
-    count : Maximum results to return.
+    count : Maximum results to return. At most MAX_SEARCH_COUNT (200); a
+        larger value raises ValueError.
     engine : Optional terminology engine. When provided, legacy-mode result
         displays are canonicalized to the engine preferred term (QC-400) so
         all surfaces emit one display convention for the same result.

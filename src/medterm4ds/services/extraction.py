@@ -124,7 +124,8 @@ def _read_min_grade_env() -> str | None:
     default-floor resolution below honors operator overrides without a
     module reload, and stays testable. EV5652-2 (QC-16): an unknown grade
     used to import cleanly and then fail every default extraction with a
-    message that did not name the variable; it is refused here, by name.
+    message that did not name the variable; it is refused here, by name —
+    at CALL time only (CR-014: the import warns and keeps the default).
     """
     value = env_str("MEDTERM4DS_EXTRACTION_MIN_GRADE")
     if value is not None and value not in _GRADE_ORDER:
@@ -551,7 +552,29 @@ _LABEL_TO_SOURCES: dict[str, list[str] | None] = {
 # want lossy broader matches by default. Pass min_grade="broader" to include.
 _GRADE_ORDER = {"certain": 0, "exact": 0, "probable": 1, "possible": 2, "broader": 3}
 
-DEFAULT_MIN_GRADE = _read_min_grade_env() or "certain"
+def _import_min_grade_default() -> str:
+    """The import-time default: the operator's floor when it is valid, else
+    the calibrated default plus a WARNING that names the variable.
+
+    CR-014 (QC-16 review 2): ``_read_min_grade_env`` refuses an unknown
+    grade, and calling it bare at import turned a typo in an extraction-only
+    knob into ``import medterm4ds`` failing on every surface (lookup, data,
+    MCP, REST, FHIR). Same policy as the numeric knobs above: warn, name
+    the variable, keep the default. A default canonical-mode extraction
+    still refuses the bad value at call time (``_env_min_grade_override``).
+    """
+    try:
+        return _read_min_grade_env() or "certain"
+    except ValueError as exc:
+        logger.warning(
+            "%s Keeping the default 'certain' for legacy-mode extraction; a "
+            "default canonical-mode extraction raises until the variable is fixed.",
+            exc,
+        )
+        return "certain"
+
+
+DEFAULT_MIN_GRADE = _import_min_grade_default()
 
 # Regex to strip trailing numeric values and units from span text before
 # search — token-based since AMUX-102 stage 3 (design F6):
@@ -817,6 +840,11 @@ def _stitch_drug_fragments(spans: list, text: str, doc) -> list:
             and prev.section == span.section
             and 0 < span.span_start - prev.span_end <= 8
             and stitch_gap(doc, prev.span_end, span.span_start)
+            # CR-012: never glue a predicate onto its subject (the
+            # composition rule would drop it and the subject's own lookup
+            # is lost) — see _compose_compound_spans.
+            and not _is_predicate_fragment(prev.text)
+            and not _is_predicate_fragment(span.text)
         ):
             # CR-302 (focused review, now measured live): a stitched span
             # MUST carry composed_from — otherwise the resolver treats it
@@ -945,6 +973,11 @@ def _compose_compound_spans(spans: list, text: str, doc) -> list:
             and _labels_composable(prev.entity_type, span.entity_type)
             and 0 < span.span_start - prev.span_end <= _MAX_COMPOSE_GAP
             and compose_gap(doc, prev.span_end, span.span_start)
+            # CR-012: a lone participle is never glued onto its neighbour —
+            # it is the predicate of the sentence ('CA 125 elevated',
+            # 'insulin injected'); the composed lookup lost the subject.
+            and not _is_predicate_fragment(prev.text)
+            and not _is_predicate_fragment(span.text)
             and not _is_neutral_fragment(prev.text)
             and not _is_neutral_fragment(span.text)
             and not _is_assertion_fragment(prev.text)
@@ -1327,9 +1360,13 @@ class NlpPipeline:
         # spaCy `disable=` kwarg is silently swallowed by **model_kwargs when
         # the base model is blank-English, so the matcher used to run anyway.
         import medspacy
-        self._nlp = medspacy.load(medspacy_disable=["medspacy_target_matcher"])
-        _register_context_arbiter(self._nlp)
-        self._cue_annotator = Mt4dsCueAnnotator(self._nlp)
+        # CR-013 (QC-16 review 2): build into locals; publish LAST.
+        # ``_nlp`` is the flag the unlocked fast path of ``_ensure_loaded``
+        # reads. Assigned here, it admitted a second thread with no cue
+        # annotator yet (TypeError: 'NoneType' object is not callable).
+        nlp = medspacy.load(medspacy_disable=["medspacy_target_matcher"])
+        _register_context_arbiter(nlp)
+        cue_annotator = Mt4dsCueAnnotator(nlp)
 
         # Parser for the three-signal arbiter (Signals 1-2: head noun,
         # unit type). Separate en_core_web_sm model, not a component of
@@ -1338,6 +1375,9 @@ class NlpPipeline:
         # tokenized by PyRuSH-resolved components we don't want to
         # disturb. Both run on the same text; alignment is by char_span.
         self._ensure_parser_loaded()
+        # Publication point: only complete pipelines are visible from here.
+        self._cue_annotator = cue_annotator
+        self._nlp = nlp
 
         logger.info("NLP pipeline loaded (GLiNER %s + medspaCy ConText, device=%s)",
                     self._ner_model_name, self._device)
@@ -1348,17 +1388,20 @@ class NlpPipeline:
         model degrades to ConText-only arbitration with a warning."""
         if self._parser_loaded:
             return
-        self._parser_loaded = True
         try:
             import spacy
-            self._parser_nlp = spacy.load("en_core_web_sm", disable=["ner"])
+            parser_nlp = spacy.load("en_core_web_sm", disable=["ner"])
         except (ImportError, OSError) as exc:
-            self._parser_nlp = None
+            parser_nlp = None
             logger.warning(
                 "en_core_web_sm unavailable (%s) — three-signal arbiter "
                 "Signals 1-2 disabled, falling back to ConText-only. "
                 "Install with: pip install en-core-web-sm", exc,
             )
+        # The flag follows the model (CR-013): set first it claimed a
+        # parser that was still loading.
+        self._parser_nlp = parser_nlp
+        self._parser_loaded = True
 
     def process(self, text: str, labels: list[str] | None = None) -> list[FilteredSpan]:
         """Process text and return filtered entity spans using sentence-level NER attention.
@@ -1541,8 +1584,10 @@ class NlpPipeline:
             ent_text = text[start:end]
             score = ent["score"]
 
-            # Filter false positives (non-medical words GLiNER may return)
-            if _is_false_positive(ent_text):
+            # Filter false positives (non-medical words GLiNER may return).
+            # A lone participle passes (CR-012): resolution decides whether
+            # an anchor names it.
+            if _is_false_positive(ent_text, lone_participle_is_predicate=False):
                 continue
 
             # Check for negation/uncertainty/historical triggers embedded in the entity text
@@ -1976,6 +2021,46 @@ def _qualifier_ambiguous(chosen, runner_up) -> bool:
     )
 
 
+# Shortest stem left after stripping ``-ated`` (``ulcer``); shorter ones keep it.
+_PARTICIPLE_STEM_MIN = 4
+
+
+def _participle_stem(token: str) -> str:
+    """``jaundiced`` -> ``jaundic``, ``ulcerated`` -> ``ulcer``, ``herniated``
+    -> ``herni``: the token without its participial ending (``-ed``, then the
+    verb-forming ``-at`` when enough is left). Irregular participles keep
+    their whole form."""
+    stem = token.lower()
+    if not stem.endswith("ed"):
+        return stem
+    stem = stem[:-2]
+    if stem.endswith("at") and len(stem) - 2 >= _PARTICIPLE_STEM_MIN:
+        stem = stem[:-2]
+    return stem
+
+
+def _participle_names_anchor(token: str, result) -> bool:
+    """Whether an anchor names a lone-participle mention (CR-012).
+
+    Two kinds of evidence, measured on the live stack: (a) the anchor lists
+    this very participle as a surface ('Paralyzed' is a synonym of
+    Paralysis); (b) a word of the anchor's name extends the token's stem
+    ('jaundic' -> Jaundice, 'bruis' -> Bruising, 'ulcer' -> Skin Ulcer). A
+    name word that IS the participle is not evidence ('elevated' -> Elevated
+    Blood Pressure Reading for 'TSH elevated').
+    """
+    lower = token.lower()
+    if (getattr(result, "matched_via_display", None) or "").strip().lower() == lower:
+        return True
+    stem = _participle_stem(lower)
+    if stem == lower:
+        return False  # irregular participle: only a listed surface counts
+    return any(
+        word != lower and word.startswith(stem)
+        for word in re.findall(r"[a-z]+", (getattr(result, "display", None) or "").lower())
+    )
+
+
 def _first_matching_concept(
     span: FilteredSpan,
     results: list,
@@ -1984,6 +2069,7 @@ def _first_matching_concept(
     result_type_prefixes: set[str] | None,
     grade_threshold: str,
     composed: bool = False,
+    derived_query: str | None = None,
 ) -> ExtractedConcept | None:
     """First search result passing the span's source/category/grade filters.
 
@@ -1992,7 +2078,26 @@ def _first_matching_concept(
     constraint never reduces recall. An explicit caller result_types stays
     a hard filter (QC-153) and disables the label constraint entirely.
     Shared by the single-text and pooled-batch canonical paths.
+
+    ``derived_query``: the text of a fallback variant of the span (value-,
+    form- or leading-qualifier-stripped), when the results are for one. The
+    label constraint then holds except for a row that names that text
+    exactly — CR-011: the qualifier strip turns 'left arm' (a vital-sign
+    span) into 'arm', which has no anchor in the label's types, and the
+    unfiltered retry answered a procedure anchor (Anorectal Manometry, via
+    the acronym surface ARM). An exact-surface row still passes: QC-182's
+    recall case is a mislabelled span whose text IS an anchor name ('Norco
+    5' typed vital sign -> Norco), and that is evidence the label cannot
+    overrule; a look-alike surface (ARM for arm) is not.
+
+    A lone-participle span (``jaundiced``, ``injected``; never composed) is
+    weak evidence the same way (CR-012): its label is a hard constraint and
+    the anchor must name it (``_participle_names_anchor``). That keeps
+    'Skin jaundiced.' -> Jaundice and keeps out 'injected' -> Intrathecal
+    Injection, 'Immunized.' -> Immunostimulants and 'elevated' -> Elevated
+    Blood Pressure Reading.
     """
+    lone_participle = not composed and _is_predicate_fragment(span.text)
     source_set = None
     # GLiNER's 'immunization' mislabel for oral drugs: the label's source
     # constraint (CVX) is wrong for a drug mention — bypass it so the
@@ -2024,6 +2129,8 @@ def _first_matching_concept(
         # unfiltered fallback; completeness still gates every candidate.
         mislabel_prone = span.entity_type.lower() in _MISLABELED_DRUG_LABELS
         prefix_attempts = [label_prefixes, None] if mislabel_prone else [label_prefixes]
+    elif lone_participle and label_prefixes:
+        prefix_attempts = [label_prefixes]
     else:
         prefix_attempts = [label_prefixes, None] if label_prefixes else [None]
     for label_pf in prefix_attempts:
@@ -2036,6 +2143,8 @@ def _first_matching_concept(
             # a lower-grade match — skip it and let the next candidate
             # (or abstention) win.
             if _qualifier_inverted(span.text, r.display):
+                return False
+            if lone_participle and not _participle_names_anchor(span.text, r):
                 return False
             # Source filter
             if source_set and r.anchor_system not in source_set:
@@ -2052,6 +2161,17 @@ def _first_matching_concept(
             # the fallback pass re-runs with _label_pf=None)
             if _label_pf and result_canonical_id and not any(
                 result_canonical_id.startswith(p) for p in _label_pf
+            ):
+                return False
+            # A derived query outside its label: only a row that names the
+            # derived text exactly (case-sensitive: ARM is not arm).
+            if (
+                derived_query is not None
+                and _label_pf is None
+                and label_prefixes
+                and result_canonical_id
+                and not any(result_canonical_id.startswith(p) for p in label_prefixes)
+                and (getattr(r, "matched_via_display", None) or r.display) != derived_query
             ):
                 return False
             # Grade filter
@@ -2306,6 +2426,7 @@ def _resolve_composed_multi(
                     result_type_prefixes=result_type_prefixes,
                     grade_threshold=grade_threshold,
                     composed=False,
+                    derived_query=variant,
                 )
         if matched is None:
             continue
@@ -2657,6 +2778,7 @@ class ExtractionService:
                         span, search.canonical(fallback_query, count=10), ss,
                         result_type_prefixes=result_type_prefixes,
                         grade_threshold=grade_threshold,
+                        derived_query=fallback_query,
                     )
                     if matched is not None:
                         concepts.append(matched)
@@ -2859,7 +2981,7 @@ class ExtractionService:
             # variant] (2026-11-09 strength-inclusive design + CR-301).
 
             resolved = False
-            for candidate_text in search_texts:
+            for candidate_index, candidate_text in enumerate(search_texts):
                 if resolved:
                     break
                 for rt in rt_attempts:
@@ -2878,6 +3000,7 @@ class ExtractionService:
                         span, _search_span_texts(candidate_text, ss_key, ss, rt), ss,
                         result_type_prefixes=result_type_prefixes,
                         grade_threshold=grade_threshold,
+                        derived_query=candidate_text if candidate_index else None,
                     )
                     if matched is not None:
                         concepts.append(matched)
@@ -3038,6 +3161,7 @@ class ExtractionService:
                         span, search.canonical(fallback_query, count=10), ss,
                         result_type_prefixes=result_type_prefixes,
                         grade_threshold=grade_threshold,
+                        derived_query=fallback_query,
                     )
                     if matched is not None:
                         concepts.append(matched)
