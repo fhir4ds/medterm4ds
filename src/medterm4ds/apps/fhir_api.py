@@ -5100,6 +5100,10 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         source = fhir_uri_to_system(system_uri)
         if source is None:
             return _fhir_error(400, f"Unrecognized system URI: {system_uri}")
+        if not str(code_a).strip():
+            return _fhir_error(400, f"codeA must be a non-empty string, got {code_a!r}")
+        if not str(code_b).strip():
+            return _fhir_error(400, f"codeB must be a non-empty string, got {code_b!r}")
         # U2 fix (TS-17): the coding form rejects codes from other systems
         # (mixed-system check, spec: "relationships between the code systems
         # must be well established") but the SCALAR form returned a

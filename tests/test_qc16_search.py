@@ -234,9 +234,13 @@ class TestEv5649_2LazyLoadsUnderTheLock:
         assert service._concepts_meta == [{"canonical_id": "VAL-1"}]
 
     def test_get_search_service_builds_one_singleton_under_threads(self, monkeypatch):
+        # Earlier tests in the full gate call importlib.reload(search_mod), so
+        # patch the live search_mod.SearchService rather than the class bound
+        # at collection time.
         monkeypatch.setattr(search_mod, "_service", None)
         built: list[int] = []
-        real_init = SearchService.__init__
+        live_cls = search_mod.SearchService
+        real_init = live_cls.__init__
         start = threading.Barrier(8)
 
         def slow_init(self, *args, **kwargs):
@@ -245,7 +249,7 @@ class TestEv5649_2LazyLoadsUnderTheLock:
             time.sleep(0.05)
             real_init(self, *args, **kwargs)
 
-        monkeypatch.setattr(SearchService, "__init__", slow_init)
+        monkeypatch.setattr(live_cls, "__init__", slow_init)
         got: list[SearchService] = []
 
         def worker() -> None:

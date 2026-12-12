@@ -451,6 +451,8 @@ def test_a_failed_search_install_leaves_no_live_entry_cr017(monkeypatch):
     """CR-017: ``install()`` raising left a ``live`` entry in the registry."""
     from medterm4ds.apps import fhir_api
 
+    monkeypatch.setattr(fhir_api, "_search_installs", [])
+
     def boom():
         raise RuntimeError("install failed")
 

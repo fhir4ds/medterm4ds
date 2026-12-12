@@ -457,3 +457,18 @@ def test_lone_surrogate_in_an_object_key_is_refused_cr008(client, body):
     assert response.status_code == 400, response.text
     assert _is_operation_outcome(response), response.text
     assert "surrogate" in response.json()["issue"][0]["diagnostics"]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"system": "http://snomed.info/sct", "codeA": "\t", "codeB": "44054006"},
+        {"system": "http://snomed.info/sct", "codeA": "44054006", "codeB": "   "},
+        {"system": "http://snomed.info/sct", "codeA": " ", "codeB": " "},
+    ],
+)
+def test_subsumes_whitespace_only_codes_return_400_not_500(client, params):
+    response = client.get("/fhir/CodeSystem/$subsumes", params=params)
+    assert response.status_code == 400, response.text
+    assert _is_operation_outcome(response), response.text
+    assert "non-empty string" in response.json()["issue"][0]["diagnostics"]
