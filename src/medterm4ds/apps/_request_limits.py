@@ -32,7 +32,10 @@ def _has_lone_surrogate(value: Any) -> bool:
     if isinstance(value, str):
         return any(0xD800 <= ord(character) <= 0xDFFF for character in value)
     if isinstance(value, dict):
-        return any(_has_lone_surrogate(item) for item in value.values())
+        # CR-008: a key is a string the server can be asked to write too.
+        return any(
+            _has_lone_surrogate(item) for item in (*value.keys(), *value.values())
+        )
     if isinstance(value, list):
         return any(_has_lone_surrogate(item) for item in value)
     return False

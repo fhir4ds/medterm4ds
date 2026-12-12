@@ -101,9 +101,12 @@ def iter_hierarchy_bulk(
     """Yield hierarchy rows for bulk exports.
 
     An ancestors walk that stops at ``max_depth`` with ancestors beyond it is
-    logged at WARNING per batch (EV5640-3).
+    logged at WARNING once per run, when the run is exhausted, naming how
+    many codes were cut and the first ones (EV5640-3, CR-018: per batch, a
+    full export logged hundreds of lines).
     """
     ancestors = normalize_hierarchy_direction(direction) == "ancestors"
+    cut_names: list[str] = []
     for batch in iter_batches(codes, batch_size):
         relations = get_code_relations(
             batch,
@@ -115,14 +118,14 @@ def iter_hierarchy_bulk(
             cut = seeds_with_ancestors_beyond(
                 batch, relations, engine=engine, max_depth=max_depth,
             )
-            if cut:
-                logger.warning(
-                    "bulk hierarchy: the ancestors of %s were cut at max_depth=%d; "
-                    "more ancestors lie beyond (raise max_depth).",
-                    join_limited([f"{seed.source}/{seed.code}" for seed in cut]),
-                    max_depth,
-                )
+            cut_names.extend(f"{seed.source}/{seed.code}" for seed in cut)
         yield from relations
+    if cut_names:
+        logger.warning(
+            "bulk hierarchy: the ancestors of %d codes (%s) were cut at "
+            "max_depth=%d; more ancestors lie beyond (raise max_depth).",
+            len(cut_names), join_limited(cut_names), max_depth,
+        )
 
 
 def iter_patient_friendly_bulk(

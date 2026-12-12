@@ -146,6 +146,12 @@ def recover_parked_dir(base: Path) -> bool:
         # back while this one was claimed: the place is served.
         _park_again(claim, newest)
         return False
+    if is_present(base):
+        # CR-002: a reader holding another leftover of this unit put a
+        # complete one back between the two looks at the unit's place. That
+        # unit is not this reader's to remove; the claim is parked again.
+        _park_again(claim, newest)
+        return False
     if base.exists() or base.is_symlink():
         # What sits at the unit's place is not a complete unit: the remnant
         # of a removal or of a download that was interrupted. It is removed

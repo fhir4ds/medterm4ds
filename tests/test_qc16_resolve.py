@@ -289,11 +289,20 @@ class TestEv5645_2ResolveModeIsHonoured:
 class TestEv5645_3CodeInputBoundary:
     @pytest.mark.parametrize("method", ["lookup", "resolve", "ancestors", "patient_friendly"])
     def test_a_non_string_list_item_is_a_named_type_error(self, db_path, method):
+        # CR-005: an int is coerced (``test_an_int_list_item_is_coerced``);
+        # every other non-string item is still refused by name.
         with connect(db_path) as terms:
-            with pytest.raises(TypeError, match="sequence of strings.*int"):
-                getattr(terms, method)("SNOMEDCT_US", [74863000])
+            with pytest.raises(TypeError, match="sequence of strings.*float"):
+                getattr(terms, method)("SNOMEDCT_US", [74863000.0])
 
-    @pytest.mark.parametrize("bad_item", [["74863000"], None, 74863000, {"code": "74863000"}])
+    def test_an_int_list_item_is_coerced_as_code_ref_does(self, db_path):
+        """CR-005: EV5645-3's check narrowed the list form to strings while
+        ``CodeRef`` kept coercing an int (the documented ``208`` -> ``'208'``)."""
+        with connect(db_path) as terms:
+            rows = terms.resolve("SNOMEDCT_US", [74863000])
+        assert [(row.input.code, row.status) for row in rows] == [("74863000", "replaced")]
+
+    @pytest.mark.parametrize("bad_item", [["74863000"], None, {"code": "74863000"}])
     def test_every_non_string_item_is_refused(self, db_path, bad_item):
         with connect(db_path) as terms:
             with pytest.raises(TypeError, match="sequence of strings"):
@@ -308,8 +317,8 @@ class TestEv5645_3CodeInputBoundary:
 
     def test_a_generator_with_a_bad_item_is_a_named_type_error(self, db_path):
         with connect(db_path) as terms:
-            with pytest.raises(TypeError, match="sequence of strings.*int"):
-                terms.lookup("SNOMEDCT_US", (code for code in ["74863000", 1]))
+            with pytest.raises(TypeError, match="sequence of strings.*float"):
+                terms.lookup("SNOMEDCT_US", (code for code in ["74863000", 1.0]))
 
     def test_a_nested_list_in_the_source_less_form_is_a_named_type_error(self, db_path):
         with connect(db_path) as terms:

@@ -988,7 +988,13 @@ def _claim_search_service(install: Callable[[], Any]) -> dict[str, Any]:
             "live": True,
         }
         _search_installs.append(entry)
-    entry["service"] = install()
+    try:
+        entry["service"] = install()
+    except BaseException:
+        # CR-017: a failed install must not stay recorded as a live app's.
+        with _search_installs_lock:
+            _search_installs.remove(entry)
+        raise
     return entry
 
 
@@ -1007,6 +1013,36 @@ def _release_search_service(entry: dict[str, Any]) -> None:
             _search_service_module._service = _search_install_base
         elif _search_service_module._service is entry["service"]:
             _search_service_module._service = entry["prior"]
+
+
+# The closure names each live FHIR app has used in the process-wide closure
+# manager (CR-003). A table is dropped when the last app that used it stops.
+_closure_users: dict[str, set[object]] = {}
+_closure_users_lock = threading.Lock()
+
+
+def _note_closure_use(app: object, name: str) -> None:
+    with _closure_users_lock:
+        _closure_users.setdefault(name, set()).add(app)
+
+
+def _release_closures(app: object) -> None:
+    """Drop the closure tables only this app still used (EV5641-1: they must
+    not be inherited; CR-003: a live app's tables must stay)."""
+    from medterm4ds.engines.fhir.closure import get_closure_manager
+
+    with _closure_users_lock:
+        released = []
+        for name, users in _closure_users.items():
+            if app in users:
+                users.discard(app)
+                if not users:
+                    released.append(name)
+        for name in released:
+            del _closure_users[name]
+        manager = get_closure_manager()
+        for name in released:
+            manager.drop(name)
 
 
 def _terminology_lexical_dir() -> Path | None:
@@ -1192,7 +1228,10 @@ class _PatientFriendlyCache:
             else:
                 missing_by_source[served] = None
         loaded = list(loaded_by_source)
-        missing = list(missing_by_source)
+        # CR-006: two files can serve one source (icd10 and icd10cm both
+        # mean ICD-10-CM). The source is missing only when none of them
+        # loaded; it used to be listed as loaded AND missing.
+        missing = [source for source in missing_by_source if source not in loaded_by_source]
         return {"loaded": loaded, "missing": missing, "dir": str(baseline)}
 
     def get(self, source: str, code: str) -> dict[str, Any] | None:
@@ -1886,9 +1925,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             # this, a later app in the same process inherited this app's
             # closure tables (concepts, relations, incomplete flag). The
             # executors are drained above, so no $closure call is in flight.
-            from medterm4ds.engines.fhir.closure import get_closure_manager
-
-            get_closure_manager().clear()
+            # CR-003: only the tables this app was the last user of.
+            _release_closures(app)
 
     app = FastAPI(
         title="medterm4ds FHIR Terminology Server",
@@ -3056,6 +3094,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     )
                 except ValueError as exc:
                     return _batch_error_entry(400, str(exc))
+                _note_closure_use(app, name_val)
                 payload = await _run_lane(
                     request, executor, _do_closure, engine, body_resource, name_val,
                 )
@@ -3240,7 +3279,9 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             )
         if body_resource is None:
             return None, None, None
-        p = _parse_parameters(body_resource)
+        # CR-004 (QC-251 contract): the query string is the default and the
+        # Parameters body wins, for every input.
+        p = {**params, **_parse_parameters(body_resource)}
         system = p.get("system")
         # QC-289: sourceCode alias on the POST branch too (the direct POST
         # route uses this same extractor).
@@ -4451,7 +4492,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # ``validate_post``, ``subsumes_post``. Found by CM-01 EXPLORER
         # (QA-001).
         system, code, targetsystem = _extract_translate_params(
-            "POST", {}, body,
+            "POST", dict(request.query_params), body,
         )
         if not system or not code:
             return _fhir_error_response(request, 400, "system and code are required.")
@@ -4496,7 +4537,10 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             )
         # T1 fix: reverse via body valueBoolean (scalar parse drops
         # booleans — read raw).
+        # CR-004: the query string is the default here too.
         reverse_raw = _raw_parameter_value(body, "reverse")
+        if reverse_raw is None:
+            reverse_raw = request.query_params.get("reverse")
         reverse = reverse_raw is True or (
             isinstance(reverse_raw, str) and reverse_raw.lower() == "true"
         )
@@ -5205,6 +5249,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             reject_unsupported_closure_params(request, body)
         except ValueError as exc:
             return _fhir_error_response(request, 400, str(exc))
+        _note_closure_use(app, name)
         payload = await _run_lane(request, _executor(request), _do_closure, _engine(request), body, name)
         return _respond(request, payload)
 

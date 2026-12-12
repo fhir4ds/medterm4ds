@@ -54,7 +54,11 @@ from medterm4ds.services.discovery import (
     sample_source_codes,
     search_names,
 )
-from medterm4ds.services.hierarchy import get_code_relations, seeds_with_ancestors_beyond
+from medterm4ds.services.hierarchy import (
+    get_code_relations,
+    normalize_hierarchy_direction,
+    seeds_with_ancestors_beyond,
+)
 from medterm4ds.services.inventory import (
     DEFAULT_INVENTORY_SOURCES,
     count_source_codes,
@@ -66,7 +70,11 @@ from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.optimize import optimize_codes
 from medterm4ds.services.patient_friendly import MAX_PATIENT_FRIENDLY_DEPTH
 from medterm4ds.services.resolution import ALLOWED_RESOLVE_MODES, resolve_codes
-from medterm4ds.services.search import CANONICAL_RESULT_TYPES, SEARCH_CATEGORIES
+from medterm4ds.services.search import (
+    CANONICAL_RESULT_TYPES,
+    MAX_SEARCH_COUNT,
+    SEARCH_CATEGORIES,
+)
 
 _HIERARCHY_DIRECTIONS = ("parents", "children", "ancestors", "descendants")
 
@@ -83,6 +91,20 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"must be an integer, got {value!r}") from None
     if parsed < 1:
         raise argparse.ArgumentTypeError(f"must be >= 1, got {parsed}")
+    return parsed
+
+
+def _search_limit(value: str) -> int:
+    """argparse type for ``search --limit``: the service's cap (CR-016).
+
+    ``_positive_int`` alone let ``--limit 500`` through argparse and fail
+    afterwards with the service's ValueError.
+    """
+    parsed = _positive_int(value)
+    if parsed > MAX_SEARCH_COUNT:
+        raise argparse.ArgumentTypeError(
+            f"must be at most {MAX_SEARCH_COUNT}, got {parsed}"
+        )
     return parsed
 
 
@@ -245,7 +267,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--sources", nargs="*", default=None,
         help="Restrict to source systems (e.g., SNOMEDCT_US RXNORM).",
     )
-    text_search.add_argument("--limit", type=_positive_int, default=20, help="Max results (default: 20).")
+    text_search.add_argument(
+        "--limit", type=_search_limit, default=20,
+        help=f"Max results (default: 20; at most {MAX_SEARCH_COUNT}).",
+    )
     text_search.add_argument(
         "--result-types", nargs="*", default=None, dest="result_types",
         # QC-129 (CR-002): build the help text from SEARCH_CATEGORIES — the
@@ -1651,7 +1676,8 @@ def run_hierarchy(args: argparse.Namespace) -> int:
                 direction=args.direction,
                 max_depth=args.max_depth,
             )
-            if args.direction == "ancestors":
+            if normalize_hierarchy_direction(args.direction) == "ancestors":
+                # CR-007: the signal follows the walk, which accepts the aliases.
                 cut_ancestors = seeds_with_ancestors_beyond(
                     refs, relations, engine=engine, max_depth=args.max_depth,
                 )

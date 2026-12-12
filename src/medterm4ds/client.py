@@ -28,7 +28,7 @@ from medterm4ds.services.hierarchy import (
     get_code_relations,
     get_descendants,
     get_parents,
-    hierarchy_code_refs,
+    normalize_hierarchy_direction,
     seeds_with_ancestors_beyond,
 )
 from medterm4ds.services.lookup import get_code_infos
@@ -254,7 +254,8 @@ class Terminology:
             limit=limit,
             include_retired=include_retired,
         )
-        if direction == "ancestors":
+        if normalize_hierarchy_direction(direction) == "ancestors":
+            # CR-007: the signal follows the walk, which accepts the aliases.
             _warn_on_cut_ancestors(
                 refs, relations, self.engine, max_depth=max_depth, include_retired=include_retired,
             )
@@ -345,9 +346,6 @@ class Terminology:
         ancestors of the deeper codes.
         """
         refs = _code_refs_from_args(source_or_codes, code)[0]
-        # EV5647-3: the walk uses the translated codes (NDC -> RxNorm); the
-        # cut-at-depth check keys its rows by these.
-        refs = hierarchy_code_refs(refs, self.engine)
         relations = get_ancestors(
             refs,
             engine=self.engine,
@@ -513,11 +511,17 @@ class Terminology:
     ):
         """Search active terminology names.
 
+        ``limit``: at most ``MAX_SEARCH_COUNT`` (``services.search``, 200)
+        rows; the service raises ``ValueError`` above it.
+
         If ``mode`` is specified ('lexical', 'semantic', 'hybrid', or
         'canonical'), uses the intelligent text-to-code search service
         (BM25 + SapBERT, or the canonical artifacts). If ``mode`` is None
         (default), uses the legacy LIKE-based search. Any other ``mode``
         string, blank included, is rejected by the service.
+        ``limit`` is at most ``MAX_SEARCH_COUNT`` (200,
+        ``medterm4ds.services.search``) in every mode; a larger value raises
+        ``ValueError``.
 
         ``tty_filters`` applies to that legacy search only: it matches atoms,
         while the intelligent modes match codes, so passing it with a
@@ -1021,7 +1025,12 @@ def _code_refs_from_args(
             refs: list[CodeRef] = []
             for value in code:
                 # EV5633-5: a mapping iterates as its keys, which read as
-                # one not-found code per key.
+                # one not-found code per key. CR-005: an int is coerced the
+                # way ``CodeRef`` coerces it (``208`` -> ``'208'``, the
+                # documented doctrine for a single code); ``bool`` is not,
+                # because ``isinstance(True, int)`` is True in Python.
+                if isinstance(value, int) and not isinstance(value, bool):
+                    value = str(value)
                 if not isinstance(value, str):
                     raise TypeError(
                         "code must be a string or a sequence of strings, got "

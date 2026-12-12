@@ -226,8 +226,21 @@ def _warm_up(app: FastAPI, token: object) -> None:
         search_service.lexical("warmup", count=1)
         search_service.semantic("warmup", count=1)
         # The canonical family (value sets + concepts index) is lazy on the
-        # first canonical call too; search_ready gates every $search mode.
-        search_service.canonical("warmup", count=1)
+        # first canonical call too. CR-010: it is warmed best effort. A
+        # release without it (or whose files cannot be read) is served by
+        # the other families as before EV5650-2; the canonical $search mode
+        # answers its own error on first use. The warning is recorded so an
+        # operator sees why that mode alone is not warm.
+        try:
+            search_service.canonical("warmup", count=1)
+        except Exception as exc:
+            logger.warning(
+                "terminology-demo warm-up: the canonical search family is not "
+                "warmed (%s: %s); lexical, hybrid and $extract are unaffected",
+                type(exc).__name__, exc,
+            )
+            if getattr(app.state, "warm_token", None) is token:
+                app.state.canonical_warm_error = f"{type(exc).__name__}: {exc}"
         # Full extract path (NER + section detection + resolution) —
         # more of the pipeline is lazy beyond find_terms alone.
         get_extraction_service().extract("Patient has diabetes.", format="codes")
@@ -266,6 +279,7 @@ async def lifespan(app: FastAPI):
         app.state.db_ready = True
         app.state.search_ready = False
         app.state.warm_error = None
+        app.state.canonical_warm_error = None
         # Before the first request: the map routes answer from this state.
         app.state.athena_concept_map = _athena_map.ensure_athena_concept_map(CACHE_DIR)
         warm_token = _begin_warm(app)
@@ -279,6 +293,7 @@ async def lifespan(app: FastAPI):
             app.state.db_ready = False
             app.state.search_ready = False
             app.state.warm_error = None
+            app.state.canonical_warm_error = None
             app.state.athena_concept_map = None
 
 
@@ -427,6 +442,9 @@ async def health(request: Request):
         # Why search_ready is stuck false, when warm-up failed — never
         # leave an operator staring at "starting" forever.
         "warm_error": warm_error,
+        # A family that could not be warmed while the rest is ready
+        # (CR-010): its own $search mode is not warm.
+        "canonical_warm_error": getattr(request.app.state, "canonical_warm_error", None),
         "version": __version__,
         "service": "terminology-demo-server",
     }

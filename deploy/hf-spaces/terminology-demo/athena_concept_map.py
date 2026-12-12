@@ -11,8 +11,9 @@ one release (a vocabulary added to the code) changes those rows, so the
 snapshot alone does not identify a valid cache.
 
 Each build stages its files under a name of its own and removes them on
-every exit. A process killed mid-build cannot; the next build removes the
-staged files whose process is gone.
+every exit. A process killed mid-build cannot; a later build removes the
+staged files that are older than a build can take (by age, not by pid: a
+pid says nothing about a process in another container on the same volume).
 """
 
 from __future__ import annotations
@@ -26,8 +27,6 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
-
-from medterm4ds.core.staging import pid_is_running
 
 logger = logging.getLogger("terminology-demo")
 
@@ -66,27 +65,45 @@ def _describes(
     )
 
 
+# A build stages its files, writes them and renames them within seconds (the
+# README: about half a second on a 32-thread host). A staged file older than
+# this was left by a build that is not running any more.
+STAGED_LIVE_WINDOW_SECONDS = 10 * 60
+
+
 def _staged_path(target: Path, name: str) -> Path:
-    """A staged file only this build writes to: the pid says which process
-    owns it, the random tail tells two builds of one process apart."""
+    """A staged file only this build writes to: the pid and the random tail
+    tell two builds apart. The pid is a name, not a liveness signal (see
+    ``_sweep_dead_staged``)."""
     return target / f".{name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
 
 
 def _sweep_dead_staged(target: Path) -> list[Path]:
-    """Remove the staged files ``.<name>.tmp-<pid>-...`` of processes that
-    no longer exist. A staged file of a running process belongs to a build
-    in flight and stays; a name of another shape is not ours and stays."""
+    """Remove the staged files ``.<name>.tmp-...`` of builds that are over.
+
+    CR-009: the decision is the file's age, never its pid. A pid names a
+    process in one container's namespace: on a volume two containers see
+    (one bucket mounted read-write into two Spaces), the pid of a build in
+    flight elsewhere is not running here and its file was deleted under
+    it, and a leftover whose pid happened to match a live process here was
+    never removed. A file younger than ``STAGED_LIVE_WINDOW_SECONDS`` may
+    be a build in flight and stays; a name of another shape is not ours
+    and stays."""
     removed: list[Path] = []
+    cutoff = time.time() - STAGED_LIVE_WINDOW_SECONDS
     for path in target.iterdir():
         for name in (PARQUET_NAME, SIDECAR_NAME):
             prefix = f".{name}.tmp-"
             if not path.name.startswith(prefix) or path.is_dir():
                 continue
-            pid = path.name[len(prefix):].split("-", 1)[0]
-            # ``isdecimal``, not ``isdigit``: int() rejects a digit it admits.
-            if pid.isdecimal() and 0 < len(pid) <= 7 and not pid_is_running(int(pid)):
-                path.unlink(missing_ok=True)
-                removed.append(path)
+            try:
+                staged_at = path.stat().st_mtime
+            except FileNotFoundError:
+                continue  # renamed into place or removed by its own build
+            if staged_at > cutoff:
+                continue
+            path.unlink(missing_ok=True)
+            removed.append(path)
     return removed
 
 
@@ -129,7 +146,7 @@ def build_and_cache(snapshot: Any, cache_root: str | os.PathLike[str]) -> dict[s
 
     target.mkdir(parents=True, exist_ok=True)
     for path in _sweep_dead_staged(target):
-        logger.info("removed the staged athena concept map file of a process that is gone: %s", path)
+        logger.info("removed a staged athena concept map file older than a build takes: %s", path)
     staged_parquet = _staged_path(target, PARQUET_NAME)
     staged_sidecar = _staged_path(target, SIDECAR_NAME)
     try:

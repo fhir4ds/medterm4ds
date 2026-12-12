@@ -356,3 +356,169 @@ class TestEv5641_1ClosureLifetime:
         manager.reset("b")
         manager.clear()
         assert manager.list_names() == []
+
+
+class _NoClose:
+    def close(self):
+        pass
+
+
+class _NdcEngine:
+    """An engine whose NDC answer is an RxNorm concept (EV5647-3's shape):
+    one table of ``parents -> children`` over the RxNorm codes."""
+
+    def __init__(self, edges):
+        self.edges = edges
+
+    def resolve_codes(self, codes):
+        from medterm4ds.core.models import CodeResolution
+
+        return [
+            CodeResolution(
+                input=ref,
+                resolved=CodeRef("RXNORM", ref.code) if ref.source == "NDC" else None,
+                status="active", match_type="exact",
+            )
+            for ref in codes
+        ]
+
+    def _layer(self, code, direction):
+        if direction == "children":
+            return self.edges.get(code, [])
+        return [parent for parent, kids in self.edges.items() if code in kids]
+
+    def get_code_relations(self, codes, *, direction, max_depth, include_retired=False, limit=None):
+        """The engine's contract: one row per (seed, reached code, depth)."""
+        rows = []
+        for ordinal, ref in enumerate(codes):
+            frontier, seen = [ref.code], {ref.code}
+            for depth in range(1, max_depth + 1):
+                nxt = []
+                for code in frontier:
+                    for hit in sorted(self._layer(code, direction)):
+                        if hit not in seen:
+                            seen.add(hit)
+                            rows.append((ordinal, depth, hit))
+                            nxt.append(hit)
+                frontier = nxt
+                if direction in ("parents", "children"):
+                    break
+        return [
+            CodeRelation(
+                source=codes[ordinal], target=CodeRef(codes[ordinal].source, hit),
+                relationship="isa", depth=depth,
+            )
+            for ordinal, depth, hit in sorted(rows)
+        ]
+
+
+class TestCr001AncestorCutOnATranslatedSeed:
+    """CR-001 (HIGH): the walk translates an NDC seed to its RxNorm concept;
+    the cut check keyed its rows by the raw seed and raised ``KeyError``."""
+
+    EDGES = {"000": ["001"], "001": ["002"], "002": ["003"]}
+
+    def test_the_cut_check_follows_a_translated_seed(self):
+        engine = _NdcEngine(self.EDGES)
+        from medterm4ds.services import bulk
+
+        rows = list(bulk.iter_hierarchy_bulk(
+            [("NDC", "003")], engine=engine, direction="ancestors", max_depth=2,
+        ))
+        assert [(r.source.source, r.target.code) for r in rows] == [
+            ("RXNORM", "002"), ("RXNORM", "001"),
+        ]
+
+    def test_a_mixed_batch_answers_and_names_the_seed_that_was_asked(self, caplog):
+        import medterm4ds as mt
+
+        engine = _NdcEngine({**self.EDGES, **{f"C{i}": [f"C{i + 1}"] for i in range(7)}})
+        terms = mt.Terminology(engine)
+        with caplog.at_level(logging.WARNING, logger="medterm4ds.client"):
+            rows = terms.hierarchy([CodeRef("NDC", "003"), CodeRef(S, "C7")], direction="ancestors", max_depth=2)
+        assert [(r.source.source, r.target.code) for r in rows] == [
+            ("RXNORM", "002"), ("RXNORM", "001"), (S, "C6"), (S, "C5"),
+        ]
+        assert "NDC/003" in caplog.text and "SNOMEDCT_US/C7" in caplog.text
+
+    @pytest.mark.parametrize("direction", ["ancestors", "ancestor"])
+    def test_every_spelling_of_the_direction_warns(self, caplog, direction):
+        # CR-007: the signal compared the raw string, so the documented
+        # aliases were silent.
+        import medterm4ds as mt
+
+        class _Chain(_NdcEngine):
+            def resolve_codes(self, codes):
+                from medterm4ds.core.models import CodeResolution
+
+                return [
+                    CodeResolution(input=ref, resolved=None, status="active", match_type="original")
+                    for ref in codes
+                ]
+
+        terms = mt.Terminology(_Chain({f"C{i}": [f"C{i + 1}"] for i in range(7)}))
+        with caplog.at_level(logging.WARNING, logger="medterm4ds.client"):
+            terms.hierarchy(S, "C7", direction=direction, max_depth=5)
+        assert "were cut at max_depth=5" in caplog.text
+
+    def test_cli_warns_for_the_alias_and_names_the_code_that_was_asked(self, db_path, monkeypatch, capsys):
+        # CR-001 + CR-007 on the CLI: the NDC database answer and the alias.
+        from medterm4ds.apps import cli
+        from medterm4ds.engines.duckdb import LocalDuckDBEngine
+
+        engine = _NdcEngine(self.EDGES)
+        monkeypatch.setattr(cli, "_connect_read_only", lambda *a, **k: _NoClose())
+        monkeypatch.setattr(cli, "LocalDuckDBEngine", lambda con, config=None: engine)
+        command = ["hierarchy", "ancestors", "--db", str(db_path), "--source", "NDC", "--code", "003"]
+        assert cli.main([*command, "--max-depth", "2"]) == 0
+        out = capsys.readouterr()
+        assert out.err.count("\n") == 1 and "NDC/003" in out.err
+        capsys.readouterr()
+        assert cli.main([*command, "--max-depth", "3"]) == 0
+        assert capsys.readouterr().err == ""
+
+
+class TestCr018OneWarningPerBulkRun:
+    def test_the_warning_is_logged_once_naming_the_count(self, caplog):
+        from medterm4ds.services import bulk
+
+        class _TwoBatches(_NdcEngine):
+            def resolve_codes(self, codes):
+                from medterm4ds.core.models import CodeResolution
+
+                return [
+                    CodeResolution(input=ref, resolved=None, status="active", match_type="original")
+                    for ref in codes
+                ]
+
+        edges = {f"S{i}": [f"S{i + 1}"] for i in range(12)}
+        rows = bulk.iter_hierarchy_bulk(
+            [(S, f"S{i}") for i in range(11, 5, -1)], engine=_TwoBatches(edges),
+            direction="ancestors", max_depth=1, batch_size=2,
+        )
+        with caplog.at_level(logging.WARNING, logger="medterm4ds.services.bulk"):
+            assert len(list(rows)) == 6
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "6 codes" in warnings[0].getMessage()
+        assert "S11" in warnings[0].getMessage() and "S6" in warnings[0].getMessage()
+
+    def test_no_warning_when_no_walk_was_cut(self, caplog):
+        from medterm4ds.services import bulk
+
+        class _Flat(_NdcEngine):
+            def resolve_codes(self, codes):
+                from medterm4ds.core.models import CodeResolution
+
+                return [
+                    CodeResolution(input=ref, resolved=None, status="active", match_type="original")
+                    for ref in codes
+                ]
+
+        rows = bulk.iter_hierarchy_bulk(
+            [(S, "S11"), (S, "S10")], engine=_Flat({"TOP": ["S11", "S10"]}),
+            direction="ancestors", max_depth=1,
+        )
+        with caplog.at_level(logging.WARNING, logger="medterm4ds.services.bulk"):
+            assert len(list(rows)) == 2
+        assert caplog.text == ""

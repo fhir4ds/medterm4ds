@@ -339,8 +339,13 @@ class ClosureManager:
         with self._lock:
             return list(self._tables.keys())
 
+    def drop(self, name: str) -> None:
+        """Drop one table; nothing changes when there is none of that name."""
+        with self._lock:
+            self._tables.pop(name, None)
+
     def clear(self) -> None:
-        """Drop every table (the FHIR app calls this at shutdown, EV5641-1)."""
+        """Drop every table."""
         with self._lock:
             self._tables.clear()
 

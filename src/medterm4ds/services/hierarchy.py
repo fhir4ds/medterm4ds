@@ -79,8 +79,9 @@ def hierarchy_code_refs(
     go through effective_code_refs). Walk that concept, as they do; before
     this an NDC answered [] here. Only NDC inputs need the translation, so
     other inputs never touch the resolver. Every consumer that keys results
-    back to the input codes (the facade's cut-at-depth warning) must pass
-    its seeds through here too, or it looks up a code the walk never used.
+    back to the input codes (the cut-at-depth check,
+    ``seeds_with_ancestors_beyond``) must read the seeds through here too,
+    or it looks up a code the walk never used.
     """
     normalized = [
         item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
@@ -171,24 +172,33 @@ def seeds_with_ancestors_beyond(
     reached ``max_depth``.
 
     A row ``limit`` applied to the walk is not examined here.
+
+    ``codes`` are the codes the caller asked for, translated here the way
+    the walk translates them (an NDC is walked as its RxNorm concept);
+    a seed the walk translated comes back as it was asked for.
     """
-    seeds = [
+    asked = [
         item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
         for item in codes
     ]
-    by_key = {(seed.source, seed.code): seed for seed in seeds}
-    reached: dict[CodeRef, set[str]] = {seed: {seed.code} for seed in seeds}
-    last_level: dict[CodeRef, list[CodeRef]] = {}
+    # CR-001: the walk reads its seeds through ``hierarchy_code_refs`` (an
+    # NDC is walked as its RxNorm concept), so its rows are keyed by those
+    # codes. Read the same translation here; every caller may pass the codes
+    # it asked for. The codes that come back are those.
+    seeds = hierarchy_code_refs(asked, engine)
+    by_key = {(seed.source, seed.code): i for i, seed in reversed(list(enumerate(seeds)))}
+    reached = [{seed.code} for seed in seeds]
+    last_level: dict[int, list[CodeRef]] = {}
     for rel in relations:
-        seed = by_key[(rel.source.source, rel.source.code)]
-        reached[seed].add(rel.target.code)
+        i = by_key[(rel.source.source, rel.source.code)]
+        reached[i].add(rel.target.code)
         if rel.depth == max_depth:
-            last_level.setdefault(seed, []).append(rel.target)
+            last_level.setdefault(i, []).append(rel.target)
     cut: list[CodeRef] = []
-    for seed, codes_at_depth in last_level.items():
+    for i, codes_at_depth in last_level.items():
         parents = get_parents(codes_at_depth, engine=engine, include_retired=include_retired)
-        if any(parent.target.code not in reached[seed] for parent in parents):
-            cut.append(seed)
+        if any(parent.target.code not in reached[i] for parent in parents):
+            cut.append(asked[i])
     return cut
 
 

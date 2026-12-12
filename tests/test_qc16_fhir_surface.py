@@ -44,6 +44,8 @@ def _make_db(path: Path) -> None:
         [
             ("73211009", "PT", "Diabetes mellitus", "A73211009", "N", "SNOMEDCT_US", "C0011849"),
             ("44054006", "PT", "Type 2 diabetes mellitus", "A44054006", "N", "SNOMEDCT_US", "C0011847"),
+            # shares 44054006's CUI: the one crosswalk a $translate answers.
+            ("E11", "HT", "Type 2 diabetes mellitus", "AE11", "N", "ICD10CM", "C0011847"),
         ],
     )
     con.execute("CREATE TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
@@ -335,3 +337,123 @@ def test_rest_facade_refuses_a_lone_surrogate_body_ev5660_1(tmp_path):
     assert response.status_code == 400, response.text
     assert "surrogate" in response.json()["detail"]
     assert sound.status_code == 200, sound.text
+
+
+# ---------------------------------------------------------------------------
+# CR-004 — POST $translate honours the query string for every In parameter
+# ---------------------------------------------------------------------------
+
+ICD10CM = "http://hl7.org/fhir/sid/icd-10-cm"
+
+
+def _matched_codes(payload: dict) -> list[str]:
+    assert payload["resourceType"] == "Parameters", payload
+    return [
+        part["valueCoding"]["code"]
+        for parameter in payload["parameter"]
+        if parameter["name"] == "match"
+        for part in parameter["part"]
+        if part["name"] == "concept"
+    ]
+
+
+_TRANSLATE = "/fhir/ConceptMap/$translate"
+
+
+def _ok(response) -> dict:
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith(FHIR_JSON)
+    return response.json()
+
+
+def test_post_translate_reads_the_query_string_for_every_input_cr004(client):
+    query = {"system": SNOMED, "code": "44054006", "targetSystem": ICD10CM}
+    response = client.post(_TRANSLATE, params=query, json=_params())
+    assert _matched_codes(_ok(response)) == ["E11"]
+
+
+def test_post_translate_body_wins_over_the_query_string_cr004(client):
+    query = {"system": SNOMED, "code": "44054006", "targetSystem": ICD10CM}
+    # 73211009 has no ICD-10-CM code: the body's code was the one translated.
+    response = client.post(
+        _TRANSLATE, params=query,
+        json=_params(("system", SNOMED), ("code", "73211009")),
+    )
+    assert _matched_codes(_ok(response)) == []
+    split = client.post(
+        _TRANSLATE, params={"system": SNOMED, "code": "44054006"},
+        json=_params(("targetSystem", ICD10CM)),
+    )
+    assert _matched_codes(_ok(split)) == ["E11"]
+
+
+def test_post_translate_reverse_in_the_query_string_is_honoured_cr004(client):
+    body = _params(("system", SNOMED), ("code", "44054006"), ("targetSystem", ICD10CM))
+    # A reversed translation reports the source as the matched concept.
+    response = client.post(_TRANSLATE, params={"reverse": "true"}, json=body)
+    assert _matched_codes(_ok(response)) == ["44054006"]
+    # The same answer as the GET route gives for the same inputs.
+    gotten = client.get(_TRANSLATE, params={
+        "system": SNOMED, "code": "44054006", "targetSystem": ICD10CM, "reverse": "true",
+    })
+    assert _ok(gotten) == _ok(response)
+    forward = client.post(_TRANSLATE, json=body)
+    assert _matched_codes(_ok(forward)) == ["E11"]
+    # The body's reverse wins over the query string's.
+    both = client.post(
+        _TRANSLATE, params={"reverse": "true"},
+        json=_params(
+            ("system", SNOMED), ("code", "44054006"), ("targetSystem", ICD10CM),
+            ("reverse", "false"),
+        ),
+    )
+    assert _matched_codes(_ok(both)) == ["E11"]
+
+
+def test_batch_translate_entry_reads_its_query_string_like_the_direct_route_cr004(client):
+    url = (
+        "ConceptMap/$translate?system=http://snomed.info/sct"
+        "&code=44054006&targetSystem=http://hl7.org/fhir/sid/icd-10-cm"
+    )
+    response = client.post("/fhir", json=_batch([_entry("POST", url, _params())]))
+    entry = response.json()["entry"][0]
+    assert entry["response"]["status"] == "200"
+    assert _matched_codes(entry["resource"]) == ["E11"]
+
+
+# ---------------------------------------------------------------------------
+# CR-006 — the patient-friendly loader reports each source once
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("present", ["icd10cm", "icd10"])
+def test_patient_friendly_loader_reports_each_source_once_cr006(tmp_path, monkeypatch, present):
+    from medterm4ds.apps.fhir_api import _PatientFriendlyCache
+
+    monkeypatch.setenv("MEDTERM4DS_FHIR4PX_BASELINE", str(tmp_path))
+    (tmp_path / f"patient_friendly_{present}.json").write_text(json.dumps({"E11": {"x": 1}}))
+    summary = _PatientFriendlyCache().load(tmp_path)
+    assert "icd10cm" in summary["loaded"]
+    assert "icd10cm" not in summary["missing"]
+    assert sorted(summary["loaded"] + summary["missing"]) == sorted(set(summary["loaded"] + summary["missing"]))
+
+
+# ---------------------------------------------------------------------------
+# CR-008 — the lone-surrogate check reads object keys too
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"resourceType":"Parameters","\\ud800":[{"name":"code","valueString":"44054006"}]}',
+        b'{"resourceType":"Parameters","parameter":{"\\udfff":"x"}}',
+        b'{"resourceType":"Parameters","parameter":[{"name":"code","valueString":"44054006",'
+        b'"\\ud800":{}}]}',
+    ],
+)
+def test_lone_surrogate_in_an_object_key_is_refused_cr008(client, body):
+    response = client.post(
+        "/fhir/CodeSystem/$lookup", content=body, headers={"Content-Type": FHIR_JSON},
+    )
+    assert response.status_code == 400, response.text
+    assert _is_operation_outcome(response), response.text
+    assert "surrogate" in response.json()["issue"][0]["diagnostics"]
