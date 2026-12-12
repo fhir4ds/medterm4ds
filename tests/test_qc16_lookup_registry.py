@@ -110,13 +110,15 @@ class TestEv5634_3OfficialSpelling:
 
 class TestEv5633_5MappingAsCode:
     def test_a_dict_code_is_a_type_error(self):
-        import medterm4ds as mt
+        from medterm4ds.client import Terminology
 
+        terms = Terminology(engine=object())
         with pytest.raises(TypeError, match="code must be a string"):
-            mt.connect().lookup("SNOMEDCT_US", {"code": "44054006"})
+            terms.lookup("SNOMEDCT_US", {"code": "44054006"})
 
     def test_a_dict_among_batch_inputs_is_a_type_error(self):
-        import medterm4ds as mt
+        from medterm4ds.client import Terminology
 
+        terms = Terminology(engine=object())
         with pytest.raises(TypeError, match="code must be a string"):
-            mt.connect().lookup_df("SNOMEDCT_US", ["44054006", {"code": "73211009"}])
+            terms.lookup_df("SNOMEDCT_US", ["44054006", {"code": "73211009"}])
