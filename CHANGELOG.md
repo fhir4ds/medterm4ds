@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.16] - 2026-12-02
+## [0.0.16] - 2026-12-12
 
 ### Added
 
@@ -23,26 +23,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   disagree. The terminology demo Space builds the file at start and serves
   it: `GET /athena/concept-map` returns the descriptor,
   `GET /athena/concept-map/<release>.parquet` the file (byte ranges and
-  `If-None-Match` are honoured; a URL that names another snapshot release
-  is refused with 404).
+  `If-None-Match` lists/weak ETags are honoured; a URL that names another
+  snapshot release is refused with 404). The cache sidecar records the
+  vocabulary selection that built the file so an older build is rebuilt
+  rather than served stale, and stale staged files are swept by age rather
+  than container process id.
   The descriptor lists only the vocabularies the file holds rows for,
   with the row count per system; a vocabulary without rows (CPT4, which the
   snapshot leaves out for licence reasons) is named as absent instead.
 - **`translate_athena_concept(con, system_uri, code)`**: the answer of the
   athena `$translate` for one code, for callers that do not go through
   HTTP.
+- **Cut-at-depth and truncation signals**: `CodeResolution` now carries
+  `candidates_truncated` when more than 25 candidate replacements exist;
+  `ancestors` logs a warning on Python and CLI (`bulk hierarchy` emits one
+  summary warning per run) and returns `truncated` on MCP when any seed has
+  ancestors past `max_depth`; capped closure tables report
+  `incomplete: true`.
+- **Search `result_types` on the client facade**: `Terminology.search(...,
+  mode=..., result_types=...)` now forwards `result_types`, and MCP/CLI
+  search honour `result_types` across modes.
 
 ### Changed
 
-- **The athena `$translate` resolves more systems.** CVX
+- **The athena `$translate` and FHIR registry resolve more systems.** CVX
   (`http://hl7.org/fhir/sid/cvx`), ICD-9-CM and ICD-9 Procedure
-  (`http://hl7.org/fhir/sid/icd-9-cm`) and ICD-10
-  (`http://hl7.org/fhir/sid/icd-10`) answered 400 "no Athena vocabulary
-  correspondence"; they resolve now. NDC joins the default vocabulary list
-  of `data ingest-athena` and of the ConceptMap exports.
+  (`http://hl7.org/fhir/sid/icd-9-cm`), ICD-10
+  (`http://hl7.org/fhir/sid/icd-10`) and NDC
+  (`http://hl7.org/fhir/sid/ndc`) are registered in `SYSTEM_TO_FHIR_URI`
+  with their OID aliases, display names and `ICD-9-CM` source alias.
+  `DEFAULT_VOCABULARIES` for `data ingest-athena` and ConceptMap exports
+  now matches the full mapped vocabulary table (adding CVX, ICD9CM,
+  ICD9Proc, ICD10 and NDC; the CPT licence gate is unchanged).
 - **A code carried by two concepts has one answer.** The athena
   `$translate` takes the standard concept first and then the lowest
-  concept id; it took an arbitrary one of the rows.
+  concept id; it took an arbitrary one of the rows. ICD-9 Procedure joins
+  the native-identity vocabularies so its codes report `equivalent` like
+  its siblings.
+- **Mutual-isa pairs on `$subsumes` answer `equivalent`** (previously
+  `subsumes` in both directions), and `$subsumes` walks upward from the
+  candidate descendant instead of enumerating all descendants of a broad
+  top-level ancestor (avoiding 6–70 s stalls on the database lane).
+- **Explicit input bounds**: patient-friendly `max_depth` is capped at `5`
+  across Python, CLI, MCP and REST; search `count`/`limit` is capped at
+  `MAX_SEARCH_COUNT` (`200`) across Python, CLI, MCP and FHIR; an empty
+  `optimize` code list now raises a validation error on every surface
+  including REST (`400`); `MEDTERM4DS_SOURCES` with no served sources in
+  the database is refused at server start instead of reporting ready.
+- **`optimize(output_format="flat")` no longer emits excluded codes as
+  includes**: when a compact rollup would require exclusions, `flat` lists
+  the covered codes individually rather than dropping the exclusion.
+- **Obsolete SNOMED `moved_to` links are no longer treated as clinical
+  replacements**: those codes resolve as `historical` instead of pointing
+  to Extension Namespace placeholder concepts.
 
 ### Fixed
 
@@ -50,6 +83,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HCPCS OID while the operation looks a system up by its canonical URI.
   The table now carries `http://www.cms.gov/Medicare/Coding/HCPCSReleaseCodeSets`;
   the OID is still accepted as an input.
+- **Canonical search ancestor fallback was dead whenever `MEDTERM4DS_DB`
+  was set** (including the terminology demo Space): passing `config=None`
+  to `duckdb.connect` raised a `TypeError` that was swallowed. Omitting
+  `config` when no thread pin is set restores `broader` fallback matches.
+- **Extraction false positives and parity**: bare verb predicates
+  ("insulin injected.", "lisinopril prescribed.") are no longer coded or
+  glued onto their subjects, while real single-token findings
+  ("jaundiced", "infected", "Paralyzed", "fatigued", "confused",
+  "Bruised", "Ulcerated") and short `-eed` nouns ("bleed") stay coded;
+  lower-case common words matching bare all-caps acronym surfaces
+  ("left arm" → `ARM` Anorectal Manometry) are capped at `possible` and
+  derived fallback queries keep their label constraint; batch and single
+  extraction now agree on slash-separated mentions ("CBC /CMP drawn.");
+  `annotated` output links concepts by span offsets; split unit fragments
+  ("dL") pass through the mention filter.
+- **Search and extraction startup & thread safety**: lazy loads in
+  `SearchService` use per-resource locks plus a single-flight release
+  resolution lock so warm lexical searches no longer wait behind a cold
+  semantic load; `NlpPipeline` builds into locals and publishes `_nlp`
+  last; a bad `MEDTERM4DS_EXTRACTION_MIN_GRADE` warns at import instead of
+  breaking `import medterm4ds` for every surface; library source names
+  (`SNOMED CT`, `RXN`, `ICD-10-CM`) work in every search mode.
+- **NDC resolution and hierarchy**: FHIR `$lookup` of an NDC now returns
+  the resolved RxNorm system and code (which passes `$validate-code`);
+  `resolve` honours `resolve_mode` across all surfaces; `hierarchy` and
+  bulk ancestor exports translate NDC seeds cleanly; historical lookup
+  uses the `best_atoms` preferred rank when prepared tables exist; the NDC
+  digit check accepts ASCII digits only.
+- **Patient-friendly names and `$lookup` properties**: `$lookup` emits
+  each property code once (engine `tty` wins), omits empty artifact
+  strings, strips lone surrogates before XML rendering, discovers
+  artifacts for all registered systems, and degrades only on
+  `duckdb.Error` in the six prepared resolvers; sources without a custom
+  strategy (ATC, MSH, OMIM, ICD10) return their preferred term instead of
+  the raw code.
+- **FHIR surface, batch parity and multi-app isolation**: JSON bodies
+  carrying lone surrogate escapes (values or keys) answer `400` on FHIR
+  and REST instead of `500`; POST and batch `$translate` merge query and
+  body parameters (body wins) and batch `$translate` requires
+  `targetSystem`; batch `$subsumes` derives `system` from `codingA`/`codingB`;
+  batch `$closure` rejects unknown parameters; batch entry paths are
+  percent-decoded; requests arriving during startup or shutdown answer
+  `503` without freezing the event loop; each FHIR app owns its own athena
+  connection and stops without clearing another live app's closures or
+  search service; the demo Space warms the canonical family best-effort so
+  lexical, hybrid and `$extract` remain ready.
+- **Discovery, staging and client boundaries**: `code_ttys`, `discover`,
+  `cross_reference`, `search_athena_concepts` and `get_athena_*` validate
+  inputs, cap limits and escape `ILIKE` wildcards; `search_names` caps its
+  not-found diagnostic; `recover_parked_dir` re-checks completeness before
+  removing a remnant; `Terminology` methods accept generators and lists of
+  integer codes while rejecting dicts, booleans and floats with a named
+  `TypeError`; remote `optimize` returns `covered_codes` matching the
+  local engine.
 
 ## [0.0.15] - 2026-11-30
 

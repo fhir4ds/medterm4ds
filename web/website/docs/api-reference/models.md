@@ -65,7 +65,10 @@ mt.CodeResolution(
     replacement_relationship: str | None = None,
     normalized_code: str | None = None,
     candidates: tuple[CodeRef, ...] = (),
+    candidates_truncated: bool = False,
     matched_via: Provenance | None = None,
+    input_tty: str | None = None,
+    resolved_tty: str | None = None,
 )
 ```
 
@@ -75,11 +78,11 @@ inputs. `is_resolved` is true when `resolved` is present and `status` is not
 
 `to_dict()` fields:
 
-```python
+```text
 source, code, resolved_source, resolved_code, status, match_type,
 input_display, resolved_display, input_cui, resolved_cui, input_aui,
 resolved_aui, input_suppress, resolved_suppress, replacement_relationship,
-normalized_code, candidates, matched_via
+normalized_code, candidates, candidates_truncated, matched_via
 ```
 
 ## CodeMapping
@@ -107,7 +110,7 @@ found, including exact same-CUI and hierarchy fallback paths.
 
 `to_dict()` fields:
 
-```python
+```text
 source, code, source_display, target_source, target_code, target_display,
 relationship, match_type, match_depth, source_cui, target_cui, source_aui,
 target_aui, target_tty, matched_via

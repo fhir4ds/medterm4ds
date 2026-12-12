@@ -204,6 +204,6 @@ export MEDTERM4DS_MAX_EXTRACT_TEXT_CHARS=200000
 pip install medterm4ds[extraction]  # adds gliner + medspacy + transformers
 ```
 
-CPU is sufficient: about 60-80 ms per note once the models are loaded
-(measured on v0.0.15; the first call pays the model load, about 10 s); optional GPU acceleration via
+CPU is sufficient: about 70-90 ms per note once the models are loaded
+(measured on v0.0.16; the first call pays the model load, about 9 s); optional GPU acceleration via
 [Engine Configuration](../getting-started/engine-configuration.md).

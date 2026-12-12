@@ -6,24 +6,43 @@ This page tracks Medical Terminology for Data Science package releases.
 
 ## 0.0.16
 
-The athena concept map as a file, and a wider athena `$translate`. No
-breaking API changes.
+The athena concept map as a Parquet bulk export, a wider athena `$translate`,
+and hardening across search, extraction, hierarchy, resolution, optimize,
+discovery, and the FHIR server.
 
 - **Athena concept map (Parquet)**: `build_concept_map_parquet(con, path)`
-  writes the FHIR system + code to OMOP concept_id map as one file (one
+  writes the FHIR system + code to OMOP `concept_id` map as one file (one
   row per system and code; sorted, zstd). Its rows are exactly the answers
   of the athena `$translate`, so the file and the operation cannot
   disagree. It is a bulk export, served outside `/fhir`, not a resource
   read. The terminology demo Space builds it at start and serves it at
   `GET /athena/concept-map` (descriptor) and
-  `GET /athena/concept-map/<release>.parquet` (the file, with byte ranges).
-- **Athena `$translate` resolves more systems**: CVX, ICD-9-CM, ICD-9
-  Procedure and ICD-10 (WHO) answered 400 and resolve now; NDC joins the
-  default vocabulary list of `data ingest-athena`.
-- **Fixed**: the athena `$translate` refused HCPCS (the vocabulary table
-  held an alias where the operation looks up the canonical URI); a code
-  carried by two concepts resolves to the standard concept, or else to the
-  lowest concept id, instead of an arbitrary one.
+  `GET /athena/concept-map/<release>.parquet` (the file, with byte ranges
+  and `If-None-Match` revalidation).
+- **Wider athena `$translate` and FHIR registry**: CVX, ICD-9-CM, ICD-9
+  Procedure, ICD-10 (WHO) and NDC are registered with their canonical FHIR
+  URIs and OID aliases; HCPCS resolves by its canonical CMS URI;
+  multi-concept codes pick standard first then lowest `concept_id`.
+- **Search and extraction**: restores the canonical ancestor fallback when
+  `MEDTERM4DS_DB` is set; caps search `count`/`limit` at `200` and adds
+  `result_types` to `Terminology.search`, MCP and CLI; supports library
+  source names (`SNOMED CT`, `RXN`, `ICD-10-CM`) in all search modes;
+  caps lower-case hits on bare acronym surfaces (fixing `"left arm"` →
+  Anorectal Manometry); stops verb predicates from being coded while
+  keeping single-token clinical findings; aligns batch/single extraction
+  and `annotated` offsets; uses per-resource lazy-load locks.
+- **Hierarchy, resolution and patient-friendly names**: `$subsumes` walks
+  upward from the descendant (avoiding multi-second stalls on top-level
+  ancestors) and answers `equivalent` on mutual-isa pairs; ancestor walks
+  and capped closures signal truncation; FHIR `$lookup` of an NDC returns
+  the resolved RxNorm pair; `moved_to` SNOMED links resolve as
+  `historical`; patient-friendly `max_depth` is bounded at `5` and
+  non-strategy sources return their preferred term.
+- **Optimize, discovery and FHIR surface**: `optimize(output_format="flat")`
+  no longer emits excluded codes as includes; empty optimize lists and
+  lone-surrogate JSON bodies return `400`; batch `$translate`/`$subsumes`/
+  `$closure` match their direct routes; each FHIR app isolates its own
+  athena connection, closures, and search service.
 
 ## 0.0.15
 
