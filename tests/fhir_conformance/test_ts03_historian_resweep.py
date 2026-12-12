@@ -791,11 +791,15 @@ class TestLens8ResponseBuilderDriftStragglers:
         source = _responses_text()
         lookup_text = _function_text(source, "build_parameters_lookup")
         assert lookup_text
-        # The builder emits system_uri as the parameter value — it does
-        # NOT re-derive from any client input. The CALLER is responsible
-        # for passing canonical (per the canonical_system_uri helper).
-        assert '"system", system_uri' in lookup_text or '"system": system_uri' in lookup_text, (
-            "build_parameters_lookup should emit system_uri as-is"
+        # The builder emits out_system_uri (the passed system_uri, or the
+        # resolved source's canonical URI on cross-system NDC->RXNORM lookup,
+        # EV5645-1) — never raw unvalidated client input.
+        assert (
+            '"system", out_system_uri' in lookup_text
+            or '"system", system_uri' in lookup_text
+            or '"system": system_uri' in lookup_text
+        ), (
+            "build_parameters_lookup should emit the canonical system URI"
         )
 
     def test_h81_build_parameters_validate_emits_system_uri_param(self):

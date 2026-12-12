@@ -28,7 +28,10 @@ from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, sources_fro
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.optimize import optimize_codes
-from medterm4ds.services.patient_friendly import get_patient_friendly_names
+from medterm4ds.services.patient_friendly import (
+    MAX_PATIENT_FRIENDLY_DEPTH,
+    get_patient_friendly_names,
+)
 from medterm4ds.services.resolution import resolve_codes
 
 try:
@@ -131,7 +134,15 @@ MAX_CODES_PER_REQUEST = 10_000
 
 class PatientFriendlyRequest(BaseModel):
     codes: list[CodeInput] = Field(default_factory=list, max_length=MAX_CODES_PER_REQUEST)
-    max_depth: int = Field(default=5, ge=0)
+    # EV5642-6 / EV5644-1: the same rule as the Python service —
+    # ``max_depth`` is an int (a bool or "3" is a TypeError there, not a 1
+    # or a 3) no larger than the service's bound (a ValueError there).
+    max_depth: int = Field(
+        default=MAX_PATIENT_FRIENDLY_DEPTH,
+        ge=0,
+        le=MAX_PATIENT_FRIENDLY_DEPTH,
+        strict=True,
+    )
     # QC-495 (HIGH): pre-fix the handler hardcoded resolve_mode=
     # 'resolve_current', silently discarding the caller's mode and diverging
     # from the local facade (same call, same DB: local returned match_type=
@@ -191,13 +202,20 @@ class MappingRequest(BaseModel):
 
 class ConceptMapRequest(BaseModel):
     codes: list[CodeInput] = Field(default_factory=list, max_length=MAX_CODES_PER_REQUEST)
-    max_depth: int = Field(default=5, ge=0)
+    # Patient-friendly depth: same rule as PatientFriendlyRequest.max_depth.
+    max_depth: int = Field(
+        default=MAX_PATIENT_FRIENDLY_DEPTH,
+        ge=0,
+        le=MAX_PATIENT_FRIENDLY_DEPTH,
+        strict=True,
+    )
     batch_size: int = Field(default=5000, ge=1)
     target_source: str = "PATIENT_FRIENDLY"
 
 
 class ResolveRequest(BaseModel):
     codes: list[CodeInput] = Field(default_factory=list, max_length=MAX_CODES_PER_REQUEST)
+    resolve_mode: str = "historical"
 
 
 class OptimizeRequest(BaseModel):
@@ -368,6 +386,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             resolve_codes,
             [code.to_ref() for code in payload.codes],
             engine=engine,
+            resolve_mode=payload.resolve_mode,
         )
         return {"results": [result.to_dict() for result in results]}
 

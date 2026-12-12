@@ -159,8 +159,10 @@ class _LookupOps:
 
 
 
-    def _resolve_code(self, ref):
-        return _resolution._resolve_code(self, ref=ref)
+    def _resolve_code(self, ref, *, active, replacements_ready):
+        return _resolution._resolve_code(
+            self, ref, active=active, replacements_ready=replacements_ready
+        )
 
 
 

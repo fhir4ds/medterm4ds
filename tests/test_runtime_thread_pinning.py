@@ -191,10 +191,11 @@ def test_ancestor_fallback_sizes_duckdb_only_when_opted_in(monkeypatch, tmp_path
 
     svc = search_mod.SearchService.__new__(search_mod.SearchService)  # bypass init
 
-    def fake_semantic(query, sources=None, count=20):
+    def fake_semantic(query, categories=None, *, sources=None, count=20):
         return [SimpleNamespace(code="1234", score=0.9)]
 
-    svc.semantic = fake_semantic  # type: ignore[method-assign]
+    # The fallback over-fetches through the unbounded body of ``semantic``.
+    svc._semantic_impl = fake_semantic  # type: ignore[method-assign]
     svc._ensure_semantic = lambda: SimpleNamespace(
         _ensure_loaded=lambda: None
     )

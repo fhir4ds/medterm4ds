@@ -284,6 +284,15 @@ class AthenaSnapshot:
     manifest: dict[str, Any]
     con: Any  # duckdb.DuckDBPyConnection
 
+    def open_connection(self):
+        """A new read-only view connection over this snapshot.
+
+        ``con`` is one connection for the whole process and answers wrong
+        rows under two callers at once (EV5664-1). A server with its own
+        lane takes its own connection through :class:`AthenaViews`.
+        """
+        return _open_views(self.base)
+
 
 def _sql_literal(path: Path) -> str:
     return str(path).replace("'", "''")
@@ -365,6 +374,38 @@ def get_athena_snapshot() -> AthenaSnapshot:
             _SNAPSHOT_SINGLETON.manifest.get("row_counts"),
         )
         return _SNAPSHOT_SINGLETON
+
+
+class AthenaViews:
+    """One server's read-only connection over the local athena snapshot.
+
+    The snapshot (release, directory, manifest) is resolved once per
+    process; the connection is opened on first use by the server that owns
+    this object and closed with it. Used from one thread at a time (the
+    owning server's database lane): it has no lock of its own.
+    """
+
+    def __init__(self) -> None:
+        self._con: Any = None
+
+    @property
+    def con(self) -> Any:
+        """The connection; attaches the snapshot lazily on first use.
+
+        Raises :class:`AthenaSnapshotAbsentError` when the snapshot is
+        absent and :class:`AthenaSnapshotError` when it is present but
+        invalid, as :func:`get_athena_snapshot` does.
+        """
+        if self._con is None:
+            self._con = get_athena_snapshot().open_connection()
+        return self._con
+
+    def close(self) -> None:
+        if self._con is not None:
+            try:
+                self._con.close()
+            finally:
+                self._con = None
 
 
 def reset_athena_snapshot_for_testing() -> None:

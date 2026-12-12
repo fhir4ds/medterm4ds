@@ -15,6 +15,7 @@ from medterm4ds import (
     OptimizeResult,
     OptimizeRule,
     SourceStats,
+    client,
 )
 
 
@@ -685,3 +686,41 @@ def test_hierarchy_forms_walk_the_same_depth_and_honour_the_same_flags():
         ("SNOMEDCT_US", "44054006"), direction="ancestors", max_depth=2, include_retired=True
     )
     assert seen[-1]["max_depth"] == 2 and seen[-1]["include_retired"] is True
+
+
+class TestCr005ListOfIntCodes:
+    """CR-005: ``[44054006]`` built ``CodeRef(code='44054006')`` until EV5645-3
+    narrowed the list form to strings while the CodeRef coercion stayed."""
+
+    def test_ints_are_coerced_as_code_ref_does(self):
+        refs, single = client._code_refs_from_args("SNOMEDCT_US", [44054006, "73211009"])
+        assert single is False
+        assert refs == [CodeRef("SNOMEDCT_US", "44054006"), CodeRef("SNOMEDCT_US", "73211009")]
+
+    @pytest.mark.parametrize("value", [True, [1.5], [[73211009]], [None], {"73211009": 1}])
+    def test_every_other_item_is_a_named_type_error(self, value):
+        with pytest.raises(TypeError, match="code must be a string or a sequence of strings, got"):
+            client._code_refs_from_args("SNOMEDCT_US", value)
+
+
+def test_cr016_search_docstring_states_the_cap():
+    from medterm4ds.services.search import MAX_SEARCH_COUNT
+
+    assert str(MAX_SEARCH_COUNT) in mt.Terminology.search.__doc__
+    assert "limit" in mt.Terminology.search.__doc__
+
+
+def test_cr016_cli_search_limit_is_bounded_by_the_service_cap(capsys):
+    from medterm4ds.apps.cli import build_parser
+    from medterm4ds.services.search import MAX_SEARCH_COUNT
+
+    parser = build_parser()
+    args = parser.parse_args(["search", "insulin", "--limit", str(MAX_SEARCH_COUNT)])
+    assert args.limit == MAX_SEARCH_COUNT
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["search", "insulin", "--limit", str(MAX_SEARCH_COUNT + 1)])
+    assert exc.value.code == 2
+    assert str(MAX_SEARCH_COUNT) in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        parser.parse_args(["search", "--help"])
+    assert f"at most {MAX_SEARCH_COUNT}" in capsys.readouterr().out

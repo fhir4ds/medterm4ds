@@ -89,8 +89,8 @@ class TestBL1UnknownSourcesEmptyExport:
         ],
     )
     def test_b10_empty_export_exit_zero(self, cli_db, tmp_path, mode, extra):
-        """Unknown --sources → 0-byte output file at exit 0. Flip
-        when the source-existence check lands at bulk dispatch."""
+        """Flipped (EV5643-3): unknown --sources now exits non-zero before
+        creating a 0-byte output file."""
         out = tmp_path / f"{mode}-na.jsonl"
         r = _run(
             [
@@ -107,9 +107,8 @@ class TestBL1UnknownSourcesEmptyExport:
                 *extra,
             ]
         )
-        assert r.returncode == 0
-        assert out.exists()
-        assert out.stat().st_size == 0
+        assert r.returncode != 0
+        assert not out.exists()
 
     def test_b11_map_validates_target(self, cli_db, tmp_path):
         """Premise control: bulk MAP fails loud on an unknown TARGET

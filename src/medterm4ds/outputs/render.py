@@ -82,6 +82,10 @@ def render_tree(
     return "\n".join(lines) if lines else "(empty)"
 
 
+# Every format render_output accepts (compared lowercased and stripped).
+RENDER_FORMATS = frozenset({"dict", "json", "raw", "table", "tree"})
+
+
 def render_output(
     payload: Any,
     *,
@@ -112,6 +116,16 @@ def render_output(
     if normalized == "tree":
         return render_tree(payload, title=title)
     raise ValueError("output_format must be dict, table, or tree")
+
+
+def validate_output_format(output_format: str) -> None:
+    """Refuse a render format ``render_output`` cannot render.
+
+    EV5655 (recorded): callers that run work before rendering call this
+    first, so a bad format does not cost the run.
+    """
+    if not isinstance(output_format, str) or output_format.lower().strip() not in RENDER_FORMATS:
+        raise ValueError("output_format must be dict, table, or tree")
 
 
 def _infer_columns(rows: Sequence[Mapping[str, Any]]) -> list[str]:

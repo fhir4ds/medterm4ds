@@ -79,11 +79,13 @@ class TestW1TransportStatusDivergence:
 
     OVER = "x" * 50_001
 
-    def test_w10_get_over_limit_422(self, fhir_client):
+    def test_w10_get_over_limit_400(self, fhir_client):
+        """EV5651-5 (QC-16): normalized with POST - the handler answers 400
+        with the same diagnostic instead of FastAPI's 422."""
         r = fhir_client.get(
             "/fhir/CodeSystem/$extract", params={"text": self.OVER}
         )
-        assert r.status_code == 422
+        assert r.status_code == 400
         assert r.json()["resourceType"] == "OperationOutcome"
         assert "50000" in r.json()["issue"][0]["diagnostics"]
 
@@ -93,18 +95,17 @@ class TestW1TransportStatusDivergence:
         assert r.json()["resourceType"] == "OperationOutcome"
         assert "50000" in r.json()["issue"][0]["diagnostics"]
 
-    def test_w12_divergence_pinned(self, fhir_client):
-        """THE FINDING: same violation, different status per
-        transport. WHEN normalized (both 400, or both 422), flip
-        w10/w11/w12 to the uniform expectation."""
+    def test_w12_uniform_400(self, fhir_client):
+        """Was the divergence finding (422 GET / 400 POST). EV5651-5
+        (QC-16) normalized it as this pin instructed: one status and one
+        diagnostic on both transports."""
         g = fhir_client.get(
             "/fhir/CodeSystem/$extract", params={"text": self.OVER}
         )
         p = _post_extract(fhir_client, self.OVER)
-        assert (g.status_code, p.status_code) == (422, 400), (
-            f"GET/POST over-limit codes now ({g.status_code}, "
-            f"{p.status_code}) — normalized; flip these pins."
-        )
+        assert (g.status_code, p.status_code) == (400, 400)
+        assert (g.json()["issue"][0]["diagnostics"]
+                == p.json()["issue"][0]["diagnostics"])
 
 
 class TestW2WhitespacePipelineCost:

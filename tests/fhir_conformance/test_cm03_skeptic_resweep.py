@@ -1384,7 +1384,12 @@ def test_s86_closure_post_handler_validates_name_before_run_db():
     assert src
     # The `if not name:` check MUST appear BEFORE `_run_db`.
     name_check_idx = src.find("if not name")
-    run_db_idx = src.find("_run_db")
+    # QC-16 EV5663-6: the handler calls `_run_lane`, the funnel that wraps
+    # `_run_db`; either name is the database hand-off.
+    run_db_idx = min(
+        (i for i in (src.find("_run_db"), src.find("_run_lane")) if i != -1),
+        default=-1,
+    )
     assert name_check_idx != -1 and run_db_idx != -1, (
         f"closure_post missing name check or _run_db call:\n{src}"
     )

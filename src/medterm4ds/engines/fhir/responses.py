@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Collection
 from datetime import date, datetime, timezone
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 from medterm4ds.core.models import CodeInfo, CodeMapping
 from medterm4ds.engines.fhir import (
     SYSTEM_TO_FHIR_URI,
+    fhir_uri_to_system,
     system_to_fhir_uri,
 )
 
@@ -35,6 +37,8 @@ CANONICAL_ID_EXTENSION_URL = "http://medterm4ds.org/fhir/StructureDefinition/can
 CANONICAL_RESULT_TYPE_EXTENSION_URL = "http://medterm4ds.org/fhir/StructureDefinition/canonical-result-type"
 CANONICAL_COMBINATION_MEMBERS_EXTENSION_URL = "http://medterm4ds.org/fhir/StructureDefinition/canonical-combination-members"
 
+logger = logging.getLogger(__name__)
+
 
 def _param(name: str, value: Any, type_name: str = "valueString") -> dict[str, Any]:
     """Build a single FHIR Parameters.parameter entry."""
@@ -58,29 +62,63 @@ def build_parameters_lookup(
     system_uri: str,
     custom_properties: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a FHIR Parameters resource for CodeSystem $lookup."""
+    """Build a FHIR Parameters resource for CodeSystem $lookup.
+
+    Out ``system`` and ``code`` name ONE code. When the service answers in
+    another system than the one queried (NDC -> RXNORM: an NDC has no atom
+    of its own, the lookup returns the RxNorm concept), ``system`` is the
+    URI of the returned code's source, not the queried URI — the queried
+    URI paired with the RxNorm CUI is a code that does not exist in that
+    system (EV5645-1: it failed the server's own $validate-code). The
+    other surfaces of the same lookup (Python, REST, MCP, CLI) answer
+    ``RXNORM/<rxcui>`` too.
+    """
     if code_info is None:
         return build_operation_outcome(
             "error", "not-found", "Code not found in the specified system."
         )
 
+    out_system_uri = system_uri
+    queried_source = fhir_uri_to_system(system_uri)
+    returned_uri = system_to_fhir_uri(code_info.code.source)
+    if (
+        queried_source is not None
+        and code_info.code.source != queried_source
+        and returned_uri is not None
+    ):
+        out_system_uri = returned_uri
+
     params: list[dict[str, Any]] = [
-        _param("name", _system_display_name(system_uri)),
+        _param("name", _system_display_name(out_system_uri)),
         _param("code", code_info.code.code, "valueCode"),
-        _param("system", system_uri, "valueUri"),
+        _param("system", out_system_uri, "valueUri"),
         _param("display", code_info.name or code_info.code.code),
         _param("abstract", False, "valueBoolean"),
     ]
+    # Each property code appears once. ``properties`` holds the engine's
+    # value for cui/tty/aui; a custom property of the same code does not
+    # add a second part — the engine's value wins, because it describes the
+    # atom the ``display`` parameter was taken from (EV5642-1: an artifact
+    # ``tty`` used to be appended next to the engine's).
+    properties: dict[str, str] = {}
     if code_info.cui:
-        params.append(_property_param("cui", code_info.cui))
+        properties["cui"] = code_info.cui
     if code_info.tty:
-        params.append(_property_param("tty", code_info.tty))
+        properties["tty"] = code_info.tty
     if code_info.aui:
-        params.append(_property_param("aui", code_info.aui))
-    if custom_properties:
-        for key, val in custom_properties.items():
-            if val is not None:
-                params.append(_property_param(key, val))
+        properties["aui"] = code_info.aui
+    for key, val in (custom_properties or {}).items():
+        if val is None:
+            continue
+        if key in properties and properties[key] != str(val):
+            logger.warning(
+                "build_parameters_lookup: custom property %r=%r dropped; the "
+                "engine's value %r is emitted", key, val, properties[key],
+            )
+            continue
+        properties.setdefault(key, str(val))
+    for key, val in properties.items():
+        params.append(_property_param(key, val))
     return {"resourceType": "Parameters", "parameter": params}
 
 
@@ -658,8 +696,8 @@ def build_capability_statement(base_url: str = DEFAULT_FHIR_BASE_URL) -> dict[st
                                     f"{IMPLICIT_CONCEPT_MAP_URL} (UMLS CUI "
                                     "crosswalk; omit url), the Athena "
                                     f"bridge {ATHENA_CONCEPT_MAP_URL} "
-                                    "(system+code → OMOP concept_id; "
-                                    "requires ingested athena_* tables), "
+                                    "(system+code → OMOP concept_id; from the "
+                                    "ingested tables or the pinned snapshot), "
                                     f"and the associations map "
                                     f"{ASSOCIATIONS_CONCEPT_MAP_URL} "
                                     "(system+code → clinically associated "
@@ -767,6 +805,11 @@ _SYSTEM_DISPLAY_NAMES = {
     # without extending this sibling display-name registry, so $lookup Out
     # `name` emitted the raw URI for ATC.
     "http://www.whocc.no/atc": "Anatomical Therapeutic Chemical (ATC) Classification System",
+    # EV5633-1: the systems served through the athena map (registry entries
+    # added the same day; this map moves in lockstep with them).
+    "http://hl7.org/fhir/sid/icd-9-cm": "International Classification of Diseases, Ninth Revision, Clinical Modification",
+    "http://hl7.org/fhir/sid/icd-10": "International Classification of Diseases, Tenth Revision",
+    "http://hl7.org/fhir/sid/ndc": "National Drug Codes",
 }
 
 

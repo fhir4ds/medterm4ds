@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
+from medterm4ds.core.display import join_limited
 from medterm4ds.core.models import (
     CodeInfo,
     CodeMapping,
@@ -18,10 +20,16 @@ from medterm4ds.engines.base import (
     MappingEngine,
     PatientFriendlyEngine,
 )
-from medterm4ds.services.hierarchy import get_code_relations
+from medterm4ds.services.hierarchy import (
+    get_code_relations,
+    normalize_hierarchy_direction,
+    seeds_with_ancestors_beyond,
+)
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.patient_friendly import get_patient_friendly_names
+
+logger = logging.getLogger(__name__)
 
 CodeInput = CodeRef | tuple[str, str]
 
@@ -90,13 +98,33 @@ def iter_hierarchy_bulk(
     batch_size: int = 5000,
     max_depth: int = 1,
 ) -> Iterator[CodeRelation]:
-    """Yield hierarchy rows for bulk exports."""
+    """Yield hierarchy rows for bulk exports.
+
+    An ancestors walk that stops at ``max_depth`` with ancestors beyond it is
+    logged at WARNING once per run, when the run is exhausted, naming how
+    many codes were cut and the first ones (EV5640-3, CR-018: per batch, a
+    full export logged hundreds of lines).
+    """
+    ancestors = normalize_hierarchy_direction(direction) == "ancestors"
+    cut_names: list[str] = []
     for batch in iter_batches(codes, batch_size):
-        yield from get_code_relations(
+        relations = get_code_relations(
             batch,
             engine=engine,
             direction=direction,
             max_depth=max_depth,
+        )
+        if ancestors:
+            cut = seeds_with_ancestors_beyond(
+                batch, relations, engine=engine, max_depth=max_depth,
+            )
+            cut_names.extend(f"{seed.source}/{seed.code}" for seed in cut)
+        yield from relations
+    if cut_names:
+        logger.warning(
+            "bulk hierarchy: the ancestors of %d codes (%s) were cut at "
+            "max_depth=%d; more ancestors lie beyond (raise max_depth).",
+            len(cut_names), join_limited(cut_names), max_depth,
         )
 
 

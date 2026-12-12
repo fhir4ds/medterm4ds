@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 import duckdb
 
+from medterm4ds.engines.duckdb._engine_base import _REPLACEMENT_RELAS
 from medterm4ds.sources import (
     BROAD_CHV_NAMES,
     BROAD_MEDLINEPLUS_NAMES,
@@ -249,13 +250,14 @@ _PAR_SOURCES = frozenset({"ICD10CM", "ICD10PCS", "HCPCS", "LNC"})
 # hierarchy empty for RxNorm while $subsumes was advertised.
 _RELA_ISA_SOURCES = frozenset({"CPT", "ATC", "MSH", "RXNORM"})
 
-_REPLACEMENT_RELAS = (
-    "same_as",
-    "replaced_by",
-    "possibly_replaced_by",
-    "mapped_to",
-    "moved_to",
-)
+# EV5646-2: one definition, shared with the live-MRREL fallback
+# (engines.duckdb._engine_base). ``moved_to`` is not in it: in SNOMED it
+# links a retired component to the namespace concept its content moved to
+# ("Extension Namespace 1000000" ...), which is no concept's equivalent.
+# A database prepared before this change still holds those rows; the only
+# reader, ``_replacement_candidates``, selects by this tuple, so it skips
+# them without a rebuild (0 of the 22,758 rows shared an old/new pair with
+# another RELA on 2026AA, so a rebuild gives the same candidates).
 
 
 def _tty_priority_sql(priority: dict[str, int], *, default: int = 99) -> str:

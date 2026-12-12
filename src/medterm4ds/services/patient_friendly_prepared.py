@@ -166,9 +166,14 @@ def get_non_rxnorm_patient_friendly(
         elif source == "CVX":
             source_results = _resolve_cvx(source_codes, con)
         else:
-            # Unknown source: return original display for each
+            # No patient-friendly strategy for this source (ATC, MSH, OMIM,
+            # WHO ICD-10, ...): the answer is the code's preferred term.
+            # EV5642-5: that used to be the code itself, although lookup
+            # knows the display. A code with no atom keeps its code.
+            displays = _preferred_terms(source, source_codes, con)
             source_results = [
-                _make_original(cr, _STRATEGY) for cr in source_codes
+                _make_original(cr, _STRATEGY, technical_name=displays.get(cr.code))
+                for cr in source_codes
             ]
 
         for (orig_idx, _), result in zip(items, source_results, strict=True):
@@ -176,6 +181,27 @@ def get_non_rxnorm_patient_friendly(
 
     # Return results in input order
     return [result_map[i] for i in range(len(codes))]
+
+
+def _preferred_terms(
+    source: str,
+    codes: Sequence[CodeRef],
+    con,
+) -> dict[str, str]:
+    """``code -> preferred term`` from ``mt4ds.best_atoms`` (rank 1)."""
+    input_values = ",\n    ".join(
+        f"({_sql_literal(c.code)}, {i})" for i, c in enumerate(codes)
+    )
+    rows = con.execute(f"""
+    WITH input_codes(code, input_order) AS (
+        VALUES {input_values}
+    )
+    SELECT i.code, a.name
+    FROM input_codes i
+    LEFT JOIN mt4ds.best_atoms a
+      ON a.source = {_sql_literal(source)} AND a.code = i.code AND a.rank = 1
+    """).fetchall()
+    return {str(code): str(name) for code, name in rows if name}
 
 
 # ---------------------------------------------------------------------------
@@ -330,8 +356,14 @@ def _resolve_hierarchy_sources(
 
     try:
         rows = con.execute(query).fetchall()
-    except Exception:
-        logger.exception("Hierarchy walk query failed for source %s", source)
+    except duckdb.Error:
+        # EV5643-1 (QC-089 shape): an operational DuckDB failure degrades to
+        # 'original' rows with a WARNING; a programming bug propagates.
+        logger.warning(
+            "Hierarchy walk query failed for source %s (degraded run: "
+            "codes will be answered 'original' without patient-friendly "
+            "names)", source, exc_info=True,
+        )
         return [_make_original(c, _STRATEGY) for c in codes]
 
     # Check which codes need SNOMED fallback
@@ -771,8 +803,13 @@ def _resolve_loinc(
 
     try:
         rows = con.execute(query).fetchall()
-    except Exception:
-        logger.exception("LOINC resolution query failed")
+    except duckdb.Error:
+        # EV5643-1 (QC-089 shape): see _resolve_hierarchy_sources.
+        logger.warning(
+            "LOINC resolution query failed (degraded run: codes will be "
+            "answered 'original' without patient-friendly names)",
+            exc_info=True,
+        )
         return [_make_original(c, _STRATEGY) for c in codes]
 
     # Check which codes need SNOMED fallback
@@ -888,8 +925,14 @@ def _resolve_snomed(
             idx = int(row[0])
             tech_name = str(row[2]) if row[2] else str(row[1])
             base_info[idx] = (str(row[1]), tech_name)
-    except Exception:
-        logger.exception("SNOMED lookup query failed")
+    except duckdb.Error:
+        # EV5643-1 (QC-089 shape): the display is unknown, so the code
+        # stands in for it and the rows are degraded to 'original'.
+        logger.warning(
+            "SNOMED lookup query failed (degraded run: codes will be "
+            "answered 'original' without patient-friendly names)",
+            exc_info=True,
+        )
         for i, cr in enumerate(codes):
             base_info[i] = (cr.code, cr.code)
 
@@ -992,8 +1035,14 @@ def _resolve_snomed(
                 source_depth,
                 route_source_code,
             ))
-    except Exception:
-        logger.exception("SNOMED crosswalk query failed")
+    except duckdb.Error:
+        # EV5643-1 (QC-089 shape): no crosswalk route, so every code that
+        # relied on it is answered 'original'.
+        logger.warning(
+            "SNOMED crosswalk query failed (degraded run: codes will be "
+            "answered 'original' without patient-friendly names)",
+            exc_info=True,
+        )
 
     results: list[FriendlyNameResult | None] = [None] * len(codes)
     for target_source in _SNOMED_TARGET_ORDER:
@@ -1174,8 +1223,12 @@ def _resolve_crosswalked_codes(
 
     try:
         rows = con.execute(query).fetchall()
-    except Exception:
-        logger.exception("SNOMED crosswalk friendly lookup failed")
+    except duckdb.Error:
+        # EV5643-1 (QC-089 shape): see _snomed_fallback's own guard.
+        logger.warning(
+            "SNOMED crosswalk friendly lookup failed (degraded run)",
+            exc_info=True,
+        )
         return
 
     resolved_indices: set[int] = set()
@@ -1421,8 +1474,13 @@ def _resolve_cvx(
 
     try:
         rows = con.execute(query).fetchall()
-    except Exception:
-        logger.exception("CVX resolution query failed")
+    except duckdb.Error:
+        # EV5643-1 (QC-089 shape): see _resolve_hierarchy_sources.
+        logger.warning(
+            "CVX resolution query failed (degraded run: codes will be "
+            "answered 'original' without patient-friendly names)",
+            exc_info=True,
+        )
         return [_make_original(c, _STRATEGY) for c in codes]
 
     results: list[FriendlyNameResult] = []

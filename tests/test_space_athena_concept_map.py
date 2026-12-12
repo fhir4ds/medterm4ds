@@ -12,7 +12,9 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 import duckdb
@@ -271,6 +273,41 @@ class TestRoutes:
         assert r.status_code == 503
         assert "athena snapshot" in r.json()["detail"]
 
+    def test_no_map_is_the_same_503_on_every_route(self, demo):
+        from starlette.testclient import TestClient
+
+        client = TestClient(demo.app)
+        for method, path in (
+            ("GET", "/athena/concept-map/2026.11.16.1.parquet"),
+            ("HEAD", "/athena/concept-map/2026.11.16.1.parquet"),
+            ("GET", "/athena/concept-map/2026.11.16.1.json"),
+        ):
+            r = client.request(method, path)
+            assert r.status_code == 503, (method, path)
+            assert r.headers["retry-after"] == "600"
+
+    def test_a_file_removed_while_serving_is_the_map_not_served_503(self, served, demo):
+        """EV5635-2: the file is checked when it is served, not only at
+        startup; a conditional request cannot 304 a file that is gone."""
+        client, meta = served
+        directory = acm.map_dir(demo.CACHE_DIR, meta["release"])
+        for name, path in (
+            (acm.PARQUET_NAME, "/athena/concept-map/2026.11.16.1.parquet"),
+            (acm.SIDECAR_NAME, "/athena/concept-map/2026.11.16.1.json"),
+        ):
+            file = directory / name
+            moved = directory / f"{name}.moved"
+            file.rename(moved)
+            try:
+                for method in ("GET", "HEAD") if name == acm.PARQUET_NAME else ("GET",):
+                    r = client.request(method, path, headers={"If-None-Match": f'"{meta["md5"]}"'})
+                    assert r.status_code == 503, (method, path)
+                    assert r.headers["retry-after"] == "600"
+            finally:
+                moved.rename(file)
+        r = client.get("/athena/concept-map/2026.11.16.1.parquet")
+        assert r.status_code == 200
+
     def test_descriptor_names_the_release_the_file_and_the_snapshot(self, served):
         client, meta = served
         r = client.get("/athena/concept-map")
@@ -373,3 +410,211 @@ class TestRoutes:
         client, _ = served
         body = client.get("/capabilities").json()
         assert body["athena_concept_map"] == {"url": "/athena/concept-map", "release": "2026.11.16.1"}
+
+
+class TestFocusedReviewV0016:
+    """Focused review of the dev changes for 0.0.16 (CR4-001)."""
+
+    @pytest.mark.parametrize("sent", ['W/"{md5}"', '"other", "{md5}"', "*"])
+    def test_a_revalidation_a_browser_may_send_is_answered_304(self, served, sent):
+        # RFC 9110 §13.1.2: If-None-Match takes a list, weak tags and *.
+        client, meta = served
+        url = "/athena/concept-map/2026.11.16.1.parquet"
+        r = client.get(url, headers={"If-None-Match": sent.format(md5=meta["md5"])})
+        assert r.status_code == 304
+        assert r.content == b""
+
+    def test_another_etag_is_sent_again_in_full(self, served):
+        client, _meta = served
+        url = "/athena/concept-map/2026.11.16.1.parquet"
+        assert client.get(url, headers={"If-None-Match": '"not-the-md5"'}).status_code == 200
+
+
+class TestQc02CacheIdentity:
+    """QC-02 (EV5636-1, EV5636-2, EV5638-1, EV5638-2)."""
+
+    ROWS = [
+        (141, "Influenza, seasonal, injectable", "S", None, "CVX", "141"),
+        (5, "Incision of pleura", None, None, "ICD9CM", "01.31"),
+    ]
+
+    def test_a_cache_built_by_another_selection_is_rebuilt(self, tmp_path, monkeypatch):
+        """EV5636-1: the snapshot is the same, the code's selection is not.
+        The older file does not hold every answer of ``$translate``, so it
+        is rebuilt, never served."""
+        from medterm4ds.services import athena
+
+        full = athena.CONCEPT_MAP_VOCABULARIES
+        snapshot = _snapshot(rows=self.ROWS)
+        try:
+            monkeypatch.setattr(
+                athena, "CONCEPT_MAP_VOCABULARIES",
+                tuple(pair for pair in full if pair[0] != "ICD9CM"),
+            )
+            first = acm.build_and_cache(snapshot, tmp_path)
+            assert first["row_count"] == 1
+            monkeypatch.setattr(athena, "CONCEPT_MAP_VOCABULARIES", full)
+            again = acm.build_and_cache(snapshot, tmp_path)
+        finally:
+            snapshot.close()
+        assert again["row_count"] == 2
+        assert again["selection"] != first["selection"]
+        assert again["vocabularies"]["ICD9CM"] == "http://hl7.org/fhir/sid/icd-9-cm"
+
+    def test_a_sidecar_without_the_selection_is_rebuilt(self, tmp_path):
+        """A sidecar written before the selection was part of the key
+        cannot say which selection built its file."""
+        snapshot = _count_queries(_snapshot())
+        try:
+            meta = acm.build_and_cache(snapshot, tmp_path)
+            sidecar = acm.cached_file(tmp_path, meta, acm.SIDECAR_NAME)
+            del meta["selection"]
+            sidecar.write_text(json.dumps(meta))
+            snapshot.con.queries.clear()
+            again = acm.build_and_cache(snapshot, tmp_path)
+        finally:
+            snapshot.close()
+        assert any("COPY" in sql for sql in snapshot.con.queries)
+        assert "selection" in again
+
+    @staticmethod
+    def _stage(target, name, age_seconds=None):
+        """A staged file as a build names them; ``age_seconds`` backdates a
+        leftover (a build in flight has a file that is seconds old)."""
+        import os
+
+        path = target / name
+        path.write_bytes(b"partial")
+        if age_seconds is not None:
+            moment = time.time() - age_seconds
+            os.utime(path, (moment, moment))
+        return path
+
+    def test_staged_files_of_a_dead_build_are_removed(self, tmp_path):
+        """EV5636-2: a container killed during a build cannot clean up;
+        a later build removes what it left in the release directory."""
+        snapshot = _snapshot()
+        target = tmp_path / "athena-concept-map" / "2026.11.16.1"
+        target.mkdir(parents=True)
+        window = acm.STAGED_LIVE_WINDOW_SECONDS
+        stale = [
+            self._stage(target, f".{acm.PARQUET_NAME}.tmp-4194304-{i}", window + 60)
+            for i in range(3)
+        ]
+        stale.append(self._stage(target, f".{acm.SIDECAR_NAME}.tmp-4194304-abcdef", window + 60))
+        try:
+            acm.build_and_cache(snapshot, tmp_path)
+        finally:
+            snapshot.close()
+        assert not any(path.exists() for path in stale)
+
+    def test_a_fresh_staged_file_is_never_removed_whatever_its_pid_cr009(self, tmp_path):
+        """CR-009: a build in flight in another container has a pid this
+        container cannot judge. A staged file younger than the live window
+        belongs to a build that may be running; only its age decides."""
+        import subprocess
+
+        child = subprocess.Popen(["true"])
+        child.wait()
+        snapshot = _snapshot()
+        target = tmp_path / "athena-concept-map" / "2026.11.16.1"
+        target.mkdir(parents=True)
+        names = [
+            f".{acm.PARQUET_NAME}.tmp-{child.pid}-abcdef",  # dead here, alive elsewhere
+            f".{acm.PARQUET_NAME}.tmp-{os.getpid()}-abcdef",
+            f".{acm.SIDECAR_NAME}.tmp-{child.pid}-0123456789abcdef0123456789abcdef",
+        ]
+        for name in names:
+            self._stage(target, name)
+        try:
+            acm.build_and_cache(snapshot, tmp_path)
+            assert all((target / name).exists() for name in names)
+            # At the end of the window the same files are leftovers.
+            for name in names:
+                moment = time.time() - acm.STAGED_LIVE_WINDOW_SECONDS - 1
+                os.utime(target / name, (moment, moment))
+            assert sorted(acm._sweep_dead_staged(target)) == sorted(target / name for name in names)
+        finally:
+            snapshot.close()
+        assert sorted(p.name for p in target.iterdir()) == ["concept_map.json", "concept_map.parquet"]
+
+    def test_concurrent_builds_in_one_process_each_succeed(self, tmp_path, monkeypatch):
+        """EV5638-1: two builds staged to one pid-named file, and each
+        one's cleanup removed the other's file."""
+        import threading
+
+        from medterm4ds.services import athena
+
+        real_build = athena.build_concept_map_parquet
+        both_staged = threading.Barrier(2, timeout=30)
+
+        def slow_build(con, path):
+            real_build(con, path)
+            both_staged.wait()
+
+        monkeypatch.setattr(athena, "build_concept_map_parquet", slow_build)
+        errors = []
+
+        def run(built):
+            snapshot = _snapshot(built=built)
+            try:
+                acm.build_and_cache(snapshot, tmp_path)
+            except Exception as exc:  # noqa: BLE001 - reported through the assertion
+                errors.append(exc)
+            finally:
+                snapshot.close()
+
+        threads = [threading.Thread(target=run, args=(f"2026-12-0{d}T00:00:00Z",)) for d in (1, 2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert errors == []
+        assert all(not thread.is_alive() for thread in threads)
+        target = tmp_path / "athena-concept-map" / "2026.11.16.1"
+        assert sorted(p.name for p in target.iterdir()) == ["concept_map.json", "concept_map.parquet"]
+
+    def test_an_interrupted_build_leaves_no_staged_file(self, tmp_path, monkeypatch):
+        """BaseException-safe: a KeyboardInterrupt during the build is not
+        an ``Exception``, and its staged file is gone all the same."""
+        from medterm4ds.services import athena
+
+        def interrupted(con, path):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(athena, "build_concept_map_parquet", interrupted)
+        snapshot = _snapshot()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                acm.build_and_cache(snapshot, tmp_path)
+        finally:
+            snapshot.close()
+        assert list((tmp_path / "athena-concept-map" / "2026.11.16.1").iterdir()) == []
+
+    def test_a_map_whose_files_are_gone_is_not_advertised(self, served, demo):
+        """EV5638-2: the state was set at start; the files were removed
+        afterwards. The routes say the map is gone (not that the snapshot
+        is not loaded) and /capabilities does not advertise the release."""
+        client, meta = served
+        directory = acm.map_dir(demo.CACHE_DIR, meta["release"])
+        moved = directory / "parked.parquet"
+        (directory / acm.PARQUET_NAME).rename(moved)
+        try:
+            r = client.get("/athena/concept-map")
+            assert r.status_code == 503 and r.headers["retry-after"] == "600"
+            detail = r.json()["detail"]
+            assert "2026.11.16.1" in detail and "are no longer" in detail
+            assert "is not loaded" not in detail
+            for method, path in (
+                ("GET", "/athena/concept-map/2026.11.16.1.parquet"),
+                ("HEAD", "/athena/concept-map/2026.11.16.1.parquet"),
+                ("GET", "/athena/concept-map/2026.11.16.1.json"),
+            ):
+                r = client.request(method, path)
+                assert r.status_code == 503, (method, path)
+            assert client.get("/capabilities").json()["athena_concept_map"] == {
+                "url": "/athena/concept-map", "release": None}
+        finally:
+            moved.rename(directory / acm.PARQUET_NAME)
+        assert client.get("/athena/concept-map").status_code == 200
+        assert client.get("/capabilities").json()["athena_concept_map"]["release"] == "2026.11.16.1"

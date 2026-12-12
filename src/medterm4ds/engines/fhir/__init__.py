@@ -23,6 +23,15 @@ SYSTEM_TO_FHIR_URI: dict[str, str] = {
     # rejected with 400 'Unrecognized system URI'). Found by QC-006
     # (CROSS_SURFACE HIGH).
     "ATC": "http://www.whocc.no/atc",
+    # EV5633-1: the athena map (services/athena.py:ATHENA_VOCAB_TO_FHIR)
+    # translates from three more systems that were absent here, so $lookup
+    # refused them and their alias forms were refused on the athena
+    # $translate alone. The internal names are the UMLS SABs of the served
+    # database (ICD9CM carries ICD-9-CM diagnoses and procedures; ICD10 is
+    # WHO ICD-10, distinct from ICD10CM).
+    "ICD9CM": "http://hl7.org/fhir/sid/icd-9-cm",
+    "ICD10": "http://hl7.org/fhir/sid/icd-10",
+    "NDC": "http://hl7.org/fhir/sid/ndc",
     # QC-367 (LOW): the internal patient-friendly pseudo-source previously
     # lived only in outputs/fhir.py:FHIR_CODE_SYSTEMS (a registry fork), so
     # any other surface handling a patient-friendly mapping emitted the raw
@@ -56,7 +65,12 @@ FHIR_URI_ALIASES: dict[str, str] = {
     # (fhir_uri_to_system → None) — bridge-joinable codes that
     # $validate-code 400'd on the same server.
     "urn:oid:2.16.840.1.113883.6.14": "HCPCS",
-    "http://hl7.org/fhir/sid/ndc": "NDC",
+    # EV5633-1: the OIDs of ICD-9-CM, ICD-10 and NDC (their canonical URIs
+    # are in SYSTEM_TO_FHIR_URI; the NDC URI was an alias of an unregistered
+    # source, so it never resolved to a canonical URI on output).
+    "urn:oid:2.16.840.1.113883.6.103": "ICD9CM",
+    "urn:oid:2.16.840.1.113883.6.3": "ICD10",
+    "urn:oid:2.16.840.1.113883.6.69": "NDC",
     # Backwards-compat: the prior (incorrect) HCPCS URI was the THO
     # CodeSystem resource URL rather than the canonical system URI. Keep
     # it as an alias so existing clients that learned the wrong URI still
@@ -204,6 +218,12 @@ _SAB_LABEL_TO_SOURCE: dict[str, str] = {
     "cpt": "CPT",
     "hcpcs": "HCPCS",
     "cvx": "CVX",
+    # EV5633-1: the labels of the sources added with the athena map. "icd10"
+    # above keeps its meaning (the artifacts write it for ICD-10-CM); the
+    # SAB ICD10 label is "icd10" too, so a patient-friendly row of WHO
+    # ICD-10 cannot be told apart there and resolves to ICD-10-CM.
+    "icd9cm": "ICD9CM",
+    "ndc": "NDC",
 }
 
 

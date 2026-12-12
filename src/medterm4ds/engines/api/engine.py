@@ -170,11 +170,16 @@ class RemoteApiEngine:
         output_format: str = "compact",
         include_codes: bool = False,
     ) -> OptimizeResult:
+        # EV5655-2 (LOW): the local engine always fills covered_codes and
+        # excluded_codes on the result object (include_codes only governs
+        # to_dict). Ask the server for them on every call, or the remote
+        # object disagrees with the local one unless the caller passes
+        # include_codes=True.
         payload = {
             "codes": [_code_payload(code) for code in codes],
             "relationship": relationship,
             "output_format": output_format,
-            "include_codes": include_codes,
+            "include_codes": True,
         }
         response = self._post("/optimize", payload)
         # QC-490 (LOW): /optimize now uses the shared 'results' envelope like
@@ -397,6 +402,7 @@ def _code_resolution(row: Mapping[str, Any]) -> CodeResolution:
             for candidate in row.get("candidates", [])
             if isinstance(candidate, Mapping)
         ),
+        candidates_truncated=bool(row.get("candidates_truncated", False)),
         matched_via=_provenance(row.get("matched_via")),
     )
 

@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator
 from typing import Literal
 
 from medterm4ds.core.models import CodeRef, ConceptMapRow
+from medterm4ds.core.normalize import validate_source_sab
 from medterm4ds.engines.base import MappingEngine, PatientFriendlyEngine
 from medterm4ds.services.bulk import iter_batches
 from medterm4ds.services.mapping import get_code_mappings
@@ -36,6 +37,12 @@ def iter_concept_map(
         raise ValueError(
             f"target_source must be a non-empty name, got {target_source!r}"
         )
+    # EV5644-2 (LOW): target_source names the namespace the target codes
+    # are built in (``SOURCE:code`` keys under PATIENT_FRIENDLY). A URI does
+    # not name one: it was upper-cased and wrapped in a medterm4ds URN, and
+    # the row then claimed ``CVX:140`` was a code of the caller's system.
+    # Same rule as a source name on every other surface.
+    validate_source_sab(target_source)
 
     for batch in iter_batches(codes, batch_size):
         results = get_patient_friendly_names(batch, engine=engine, max_depth=max_depth)

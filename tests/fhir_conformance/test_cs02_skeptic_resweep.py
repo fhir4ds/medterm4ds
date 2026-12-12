@@ -1087,9 +1087,9 @@ def test_s102_build_parameters_lookup_emits_name_via_system_display_name():
     CS-01/TERMINOLOGIST tip.
     """
     src = _get_func_source(_RESPONSES_PATH, "build_parameters_lookup")
-    assert "_system_display_name(system_uri)" in src, (
+    assert "_system_display_name(out_system_uri)" in src or "_system_display_name(system_uri)" in src, (
         "build_parameters_lookup MUST derive `name` from "
-        "_system_display_name(system_uri), NOT code_info.name"
+        "_system_display_name(out_system_uri), NOT code_info.name"
     )
 
 

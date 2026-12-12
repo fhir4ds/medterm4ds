@@ -38,8 +38,26 @@ SOURCE_SAB_ALIASES: dict[str, tuple[str, ...]] = {
 
 
 def expand_source_aliases(names) -> set[str]:
-    """Uppercase ``names`` and widen each with its pairwise SAB aliases."""
-    widened = {n.upper() for n in names}
+    """Resolve ``names`` to SABs and widen each with its pairwise SAB aliases.
+
+    A name is first resolved through ``SOURCE_MAP`` (the library's own name
+    registry: ``lookup("SNOMED CT", ...)`` and ``lookup("RXN", ...)`` accept
+    them), then widened pairwise. EV5649-1 (QC-16): the search modes used
+    only the pairwise step, so ``sources=["SNOMED CT"]`` / ``["RXN"]`` /
+    ``["ICD-10-CM"]`` silently returned nothing where the SAB served rows.
+
+    A non-string entry is a named ``TypeError`` (EV5648-4): it used to fail
+    on ``.upper()`` with a bare ``AttributeError``.
+    """
+    sab_names = []
+    for position, name in enumerate(names):
+        if not isinstance(name, str):
+            raise TypeError(
+                f"sources[{position}] must be a string, got "
+                f"{type(name).__name__}"
+            )
+        sab_names.append(normalize_source(name.upper()))
+    widened = set(sab_names)
     for name in tuple(widened):
         widened.update(SOURCE_SAB_ALIASES.get(name, ()))
     return widened
@@ -52,6 +70,8 @@ SOURCE_MAP = {
     "ICD10-CM": "ICD10CM",
     "ICD-10-CM": "ICD10CM",  # official spelling of the code system name (EV1503-1)
     "ICD10PCS": "ICD10PCS",
+    "ICD9CM": "ICD9CM",  # UMLS SAB (ICD-9-CM diagnoses and procedures)
+    "ICD-9-CM": "ICD9CM",  # official spelling of the code system name (EV5634-3)
     "ICD10-PCS": "ICD10PCS",
     "ICD-10-PCS": "ICD10PCS",
     "SNOMED": "SNOMEDCT_US",
@@ -138,7 +158,10 @@ def validate_source_sab(source: str) -> None:
             "source must be a non-empty vocabulary name (UMLS SAB, "
             f"e.g. SNOMEDCT_US), got {source!r}."
         )
-    if "://" in source or source.lower().startswith("urn:oid:"):
+    # The name is judged on its stripped form: a comma-separated inventory
+    # carries its separators' spaces ('SNOMED, urn:oid:...').
+    stripped = source.strip()
+    if "://" in stripped or stripped.lower().startswith("urn:oid:"):
         raise ValueError(
             f"source expects a UMLS SAB string (e.g. SNOMEDCT_US), got "
             f"{source!r} (looks like a URI/OID). FHIR URIs are not accepted "
