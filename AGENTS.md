@@ -41,7 +41,9 @@ Two environments, one owner each (agreed with the fhir4ds lane, 2026-11-28):
   integrity check — compare hashes.
 
 ## Gotchas
-- Default terminology release is 2026.11.14.2 (encoder esp_f6c5c18d5f3ee3b5);
+- Default terminology release is 2026.12.9.1 (encoder esp_f6c5c18d5f3ee3b5,
+  render policy rp_1891c4cb719d; moved from 2026.11.14.2 on 2026-12-09 by Joel's
+  ruling via the canonical lane);
   `data cache-refresh` stages-then-swaps — never pre-deletes families.
 - Environment pins: `MEDTERM4DS_EMBEDDING_MODEL_DIR` / `MEDTERM4DS_SPACE` must
   point at the current model stack (see fhir4ds configs).
