@@ -2097,7 +2097,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
 
         return await _run_db(executor, guarded)
 
-    def _fhir_error(status: int, message: str) -> Response:
+    def _fhir_error(status: int, message: str, issue_code: str = "processing") -> Response:
         # Sanitize: strip control chars + cap length. Defends against reflected
         # XSS in EHR clients that render OperationOutcome.diagnostics as HTML,
         # and against log-injection via newline/control chars in user-supplied
@@ -2109,7 +2109,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # not application/json. Goes through _fhir_json_response so the
         # Content-Type is uniform across success and error paths.
         return _fhir_json_response(
-            build_operation_outcome("error", "processing", clean),
+            build_operation_outcome("error", issue_code, clean),
             status=status,
         )
 
@@ -3724,6 +3724,19 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             return _fhir_error(400, f"code must be a non-empty string, got {code!r}")
         results = get_code_infos([CodeRef(source, code)], engine=engine)
         code_info = results[0] if results else None
+        if code_info is None:
+            # An unknown code is an error, as the operation page shows it
+            # (HTTP 400, OperationOutcome, issue code not-found). The
+            # operation used to answer 200 with the same outcome, which a
+            # client branching on the status read as a hit. A batch entry
+            # carries the 400 and the outcome in its own response.
+            # $validate-code is not changed: there an unknown code is a
+            # successful answer of result=false. The diagnostics do not
+            # echo the code: clients render diagnostics as HTML, and the
+            # caller already knows which code it asked for.
+            return _fhir_error(
+                400, "Code not found in the specified system.", issue_code="not-found"
+            )
 
         # Enrich with patient_friendly custom properties.
         # Per CS-02 HISTORIAN QA-046 + QC-04 EV1510-1: guard against

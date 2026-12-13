@@ -669,15 +669,15 @@ class TestCr011DerivedQueryKeepsTheLabelConstraint:
 
     @pytest.mark.parametrize("batch", [False, True], ids=["single-span", "batch"])
     def test_a_mislabelled_span_still_reaches_the_anchor_that_names_its_text(self, monkeypatch, batch):
-        """QC-182's recall case is kept: GLiNER types 'Norco 5' as a vital sign;
-        the value-stripped 'Norco' IS the name of the Norco anchor, and an exact
-        surface is evidence the label cannot overrule. (Lost on the live corpus
-        by the first form of this rule; 'Norco' came back unresolved.)"""
+        """QC-182's recall case is kept when fallback is permitted: a mislabelled
+        mention ('Norco 5' typed as a diagnostic procedure; note lab/vital-side
+        mentions are blocked from medications by MEDTE-6) strips to 'Norco',
+        which IS the exact name of the Norco anchor, and still resolves."""
         from medterm4ds.services.extraction import ExtractionService, FilteredSpan
 
         _stub(monkeypatch, {**_ARM_ROUTES, "Norco 5|*": [],
                             "Norco|*": [("VAL-MED-RXNORM-214182", 1.0, "Norco", "Norco")]})
-        spans = [FilteredSpan(text="Norco 5", entity_type="vital sign", span_start=0, span_end=7)]
+        spans = [FilteredSpan(text="Norco 5", entity_type="diagnostic procedure", span_start=0, span_end=7)]
         if batch:
             spans.append(FilteredSpan(text="metformin", entity_type="therapeutic agent",
                                       span_start=11, span_end=20))
