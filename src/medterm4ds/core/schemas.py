@@ -95,6 +95,7 @@ OUTPUT_SCHEMAS = MappingProxyType(
                 ("replacement_relationship", "string", True),
                 ("normalized_code", "string", True),
                 ("candidates", "array", False),
+                ("candidates_truncated", "boolean", False),
                 ("matched_via", "object", True),
             ),
         ),

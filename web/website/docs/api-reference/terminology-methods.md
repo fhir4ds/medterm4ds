@@ -31,7 +31,7 @@ terms.patient_friendly_df(source_or_codes, code=None, *, max_depth=5, resolve_mo
 ```
 
 Returns `FriendlyNameResult` records with `match_type`, `match_depth`, and
-`matched_via` provenance.
+`matched_via` provenance. `max_depth` must be between `0` and `5`.
 
 ```python
 df = terms.patient_friendly_df("ICD10CM", ["E11.9", "E11.40"])
@@ -89,10 +89,10 @@ terms.resolve_df([mt.CodeRef("NDC", "0002-0821-01"), mt.CodeRef("ICD10CM", "OLD"
 ```python
 terms.hierarchy(source_or_codes, code=None, *, direction, max_depth=5, limit=None, include_retired=False)
 terms.hierarchy_df(source_or_codes, code=None, *, direction, max_depth=5, limit=None, include_retired=False, backend="pandas")
-terms.parents(source_or_codes, code=None)
-terms.children(source_or_codes, code=None)
-terms.ancestors(source_or_codes, code=None, *, max_depth=5)
-terms.descendants(source_or_codes, code=None, *, max_depth=5)
+terms.parents(source_or_codes, code=None, *, include_retired=False)
+terms.children(source_or_codes, code=None, *, include_retired=False)
+terms.ancestors(source_or_codes, code=None, *, max_depth=5, include_retired=False)
+terms.descendants(source_or_codes, code=None, *, max_depth=5, limit=None, include_retired=False)
 ```
 
 `direction` is `parents`, `children`, `ancestors`, or `descendants`.
@@ -126,7 +126,7 @@ result.to_dict()
 ## Discovery
 
 ```python
-terms.search(query, *, sources=None, tty_filters=None, limit=25)
+terms.search(query, *, sources=None, tty_filters=None, limit=25, mode=None, result_types=None)
 terms.search_df(query, *, sources=None, tty_filters=None, limit=25, backend="pandas")
 
 terms.source_stats(sources=None)

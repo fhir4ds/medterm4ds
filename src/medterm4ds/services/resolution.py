@@ -23,31 +23,71 @@ ALLOWED_RESOLVE_MODES: frozenset[str] = frozenset(
 def resolve_codes(
     codes: Sequence[CodeRef | tuple[str, str]],
     engine: ResolutionEngine | LookupEngine,
+    *,
+    resolve_mode: ResolveMode = "historical",
 ) -> list[CodeResolution]:
-    """Resolve input codes while preserving input order."""
-    normalized = [
-        item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
-        for item in codes
-    ]
+    """Resolve input codes while preserving input order.
+
+    ``resolve_mode`` (EV5645-2 — it used to be validated and then dropped,
+    so all three values answered the same rows):
+
+    * ``historical`` (default): the full resolution row of every code —
+      ``active``, ``replaced`` (with the current code in ``resolved``),
+      ``ambiguous``, ``historical`` or ``not_found``.
+    * ``resolve_current``: the same rows; the current code is what
+      ``resolved`` already carries.
+    * ``active_only``: no replacement search. Active codes answer ``active``
+      and every other code ``not_found`` — the row form of the ``lookup``
+      answer (``None``) for the same mode. NDC inputs are still translated
+      to their RxNorm concept.
+    """
+    effective, resolutions = effective_code_refs(
+        _validated_refs(
+            [
+                item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
+                for item in codes
+            ]
+        ),
+        engine=engine,
+        resolve_mode=resolve_mode,
+    )
+    if resolutions is not None:
+        return resolutions
+    # active_only fast path (no NDC in the batch): the active lookup only.
+    return _active_only_rows(effective, engine.get_code_infos(effective))
+
+
+def _resolve_rows(
+    codes: Sequence[CodeRef], engine: ResolutionEngine | LookupEngine
+) -> list[CodeResolution]:
+    """Full resolution rows, no mode: the engine's, or active/not_found for
+    an engine that only looks codes up."""
     resolver = getattr(engine, "resolve_codes", None)
     if resolver is not None:
-        return resolver(normalized)
-    infos = engine.get_code_infos(normalized)
+        return resolver(codes)
+    return _active_only_rows(codes, engine.get_code_infos(codes))
+
+
+def _active_only_rows(
+    codes: Sequence[CodeRef], infos: Sequence[object]
+) -> list[CodeResolution]:
     return [
-        _active_resolution(ref, info)
-        if info is not None
-        else CodeResolution(
-            input=ref,
-            resolved=None,
-            status="not_found",
-            match_type="not_found",
-            matched_via=Provenance.from_steps(
-                "not_found",
-                [ProvenanceStep(op="input", source=ref.source, code=ref.code)],
-            ),
-        )
-        for ref, info in zip(normalized, infos, strict=True)
+        _active_resolution(ref, info) if info is not None else _not_found(ref)
+        for ref, info in zip(codes, infos, strict=True)
     ]
+
+
+def _not_found(ref: CodeRef) -> CodeResolution:
+    return CodeResolution(
+        input=ref,
+        resolved=None,
+        status="not_found",
+        match_type="not_found",
+        matched_via=Provenance.from_steps(
+            "not_found",
+            [ProvenanceStep(op="input", source=ref.source, code=ref.code)],
+        ),
+    )
 
 
 def _validated_refs(normalized: list[CodeRef]) -> list[CodeRef]:
@@ -120,7 +160,7 @@ def effective_code_refs(
     )
     if resolve_mode == "active_only" and all(ref.source != "NDC" for ref in normalized):
         return normalized, None
-    resolutions = resolve_codes(normalized, engine=engine)
+    resolutions = _resolve_rows(normalized, engine=engine)
     if resolve_mode in ("historical", "active_only"):
         # Historical mode returns the input CodeRef as effective for
         # same-system obsolete codes (e.g. SNOMED->SNOMED where the input

@@ -315,7 +315,11 @@ class TestAncestorFallbackSourceAliasing:
         the semantic seed + ancestor walk — excluded-source queries no
         longer pay the walk before being discarded."""
         src = self._fallback_source()
-        seed_pos = src.index("self.semantic(")
+        seed_pos = (
+            src.index("self._semantic_impl(")
+            if "self._semantic_impl(" in src
+            else src.index("self.semantic(")
+        )
         guard_pos = src.index('if "SNOMEDCT_US" not in expand_source_aliases')
         assert guard_pos < seed_pos
 

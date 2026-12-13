@@ -95,8 +95,9 @@ PF_FIELDS = ("patient-friendly", "match-type", "canonical-code", "canonical-syst
 
 
 def _properties(body: dict) -> dict[str, object]:
-    """Patient-friendly custom properties. ``tty`` keeps the engine's own value
-    unless an artifact overrides it (aui/cui/designation are never enriched)."""
+    """Patient-friendly custom properties. ``tty`` is the engine's own value:
+    since EV5642-1 an artifact's ``tty`` no longer adds a second part
+    (aui/cui/designation are never enriched)."""
     props: dict[str, object] = {}
     for param in body["parameter"]:
         if param["name"] == "property":
@@ -215,5 +216,7 @@ def test_valid_artifact_still_enriches(client_for):
         "match-type": "broader",
         "canonical-code": "E08-E13",
         "canonical-system": ICD_URI,
-        "tty": "PT",
+        # EV5642-1: one ``tty`` part, the engine's; the artifact's "PT" is
+        # dropped (the term type of the crosswalked name, not of ``display``).
+        "tty": ICD_TTY,
     }

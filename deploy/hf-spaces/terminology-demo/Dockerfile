@@ -53,6 +53,7 @@ ENV MEDTERM4DS_DB=/data/lookup.duckdb \
 
 COPY demo_app.py /app/demo_app.py
 COPY startup_data.py /app/startup_data.py
+COPY athena_concept_map.py /app/athena_concept_map.py
 
 EXPOSE 7860
 

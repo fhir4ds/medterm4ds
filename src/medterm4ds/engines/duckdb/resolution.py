@@ -10,9 +10,14 @@ DuckDB connection and helpers. Same pattern as hierarchy.py and mappings.py.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from medterm4ds.core.models import CodeInfo, CodeRef, CodeResolution, Provenance, ProvenanceStep
+
+#: Most candidates a resolution row carries. A cut list is flagged on the
+#: row (``CodeResolution.candidates_truncated``, EV5647-2).
+_CANDIDATE_CAP = 25
 
 
 @dataclass(frozen=True)
@@ -25,11 +30,35 @@ class _ReplacementCandidate:
     suppress: str | None
     relationship: str | None
 
-def _resolve_code(engine, ref: CodeRef) -> CodeResolution:
-    if ref.source == "NDC":
-        return engine._resolve_ndc(ref)
+def _resolve_batch(engine, refs: Sequence[CodeRef]) -> list[CodeResolution]:
+    """Resolve a batch (EV5647-1).
 
-    active = engine.get_code_infos([ref])[0]
+    ``_resolve_code`` used to look the active atom up and probe the prepared
+    replacement table once per code — three to four statements per obsolete
+    code, each a single-threaded scan on the ``low`` memory profile. The
+    active lookup is one statement for the whole batch here and the probe
+    runs once; the per-code statements that remain need the historical atom
+    (the replacement candidates of that one code).
+    """
+    plain = [ref for ref in refs if ref.source != "NDC"]
+    active = dict(zip(plain, engine.get_code_infos(plain), strict=True))
+    replacements_ready = bool(plain) and engine._code_replacements_ready()
+    return [
+        engine._resolve_ndc(ref) if ref.source == "NDC"
+        else _resolve_code(
+            engine, ref, active=active[ref], replacements_ready=replacements_ready
+        )
+        for ref in refs
+    ]
+
+
+def _resolve_code(
+    engine,
+    ref: CodeRef,
+    *,
+    active: CodeInfo | None,
+    replacements_ready: bool,
+) -> CodeResolution:
     if active is not None:
         return CodeResolution(
             input=ref,
@@ -76,7 +105,9 @@ def _resolve_code(engine, ref: CodeRef) -> CodeResolution:
             ),
         )
 
-    replacements = engine._replacement_candidates(historical)
+    replacements, candidates_truncated = engine._replacement_candidates(
+        historical, replacements_ready=replacements_ready
+    )
     if len(replacements) == 1:
         replacement = replacements[0]
         return CodeResolution(
@@ -134,6 +165,7 @@ def _resolve_code(engine, ref: CodeRef) -> CodeResolution:
             input_tty=historical.tty,
             input_suppress=historical.suppress,
             candidates=tuple(replacement.code for replacement in replacements),
+            candidates_truncated=candidates_truncated,
             matched_via=Provenance.from_steps(
                 "multiple_historical_replacements",
                 [
@@ -357,6 +389,41 @@ def _resolve_ndc(engine, ref: CodeRef) -> CodeResolution:
     )
 
 def _lookup_any_code(engine, ref: CodeRef) -> CodeInfo | None:
+    # EV5646-1: with the prepared schema the atom is the one best_atoms
+    # ranks first for the code (the source's preferred term: OAP for a
+    # SNOMED product, SBD for an RxNorm product). The TTY order of the
+    # queries below is the generic PT > MH > LN, which files those in one
+    # "else" class and lets the lowest AUI decide — the fully specified
+    # name for 765 of 1,500 sampled obsolete SNOMED codes.
+    if engine._table_exists("best_atoms"):
+        rows = engine.con.execute(
+            """
+            SELECT code, name, cui, aui, tty, suppress
+            FROM mt4ds.best_atoms
+            WHERE source = ?
+              AND code = ?
+            ORDER BY
+                CASE suppress
+                    WHEN 'N' THEN 0
+                    WHEN 'O' THEN 1
+                    WHEN 'E' THEN 2
+                    ELSE 3
+                END,
+                rank
+            LIMIT 1
+            """,
+            [ref.source, ref.code],
+        ).fetchone()
+        if rows is not None:
+            code, name, cui, aui, tty, suppress = rows
+            return CodeInfo(
+                code=CodeRef(ref.source, code),
+                name=name,
+                cui=cui,
+                aui=aui,
+                tty=tty,
+                suppress=suppress,
+            )
     if engine._table_exists("atoms"):
         rows = engine.con.execute(
             """
@@ -480,15 +547,26 @@ def _code_replacements_ready(engine) -> bool:
     return probe is not None
 
 
-def _replacement_candidates(engine, historical: CodeInfo) -> list[_ReplacementCandidate]:
+def _replacement_candidates(
+    engine, historical: CodeInfo, *, replacements_ready: bool
+) -> tuple[list[_ReplacementCandidate], bool]:
+    """Replacement candidates of one obsolete code, and whether the
+    candidate cap cut the list.
+
+    ``replacements_ready`` is the batch-level answer of
+    ``_code_replacements_ready`` (the probe ran once for the batch).
+    """
     from medterm4ds.engines.duckdb.engine import _REPLACEMENT_RELAS
-    if _code_replacements_ready(engine):
+    # A table prepared before EV5646-2 still holds moved_to rows: select by
+    # the RELA tuple here, as the live-MRREL fallback does.
+    rela_placeholders = ",".join(["?"] * len(_REPLACEMENT_RELAS))
+    if replacements_ready:
         # One candidate per distinct new_code: best_atoms carries every active
         # atom (rank 1..N), so an unqualified join fans one replacement row out
         # to N identical-target candidates and misclassifies single-successor
         # codes as 'ambiguous'. Pick each target's best (lowest-rank) atom.
         rows = engine.con.execute(
-            """
+            f"""
             SELECT code, name, cui, aui, tty, suppress, rela
             FROM (
                 SELECT
@@ -503,6 +581,7 @@ def _replacement_candidates(engine, historical: CodeInfo) -> list[_ReplacementCa
                  AND b.code = r.new_code
                 WHERE r.source = ?
                   AND r.old_code = ?
+                  AND r.rela IN ({rela_placeholders})
                   AND b.is_active
             )
             WHERE atom_rank = 1
@@ -513,25 +592,14 @@ def _replacement_candidates(engine, historical: CodeInfo) -> list[_ReplacementCa
                     ELSE 2
                 END,
                 code
-            LIMIT 25
+            LIMIT ?
             """,
-            [historical.code.source, historical.code.code],
+            [historical.code.source, historical.code.code, *_REPLACEMENT_RELAS, _CANDIDATE_CAP + 1],
         ).fetchall()
-        return [
-            _ReplacementCandidate(
-                code=CodeRef(historical.code.source, code),
-                name=name,
-                cui=cui,
-                aui=aui,
-                tty=tty,
-                suppress=suppress,
-                relationship=rela,
-            )
-            for code, name, cui, aui, tty, suppress, rela in rows
-        ]
+        return _cap_candidates(historical.code.source, rows)
 
     if not historical.aui:
-        return []
+        return [], False
     rela_placeholders = ",".join(["?"] * len(_REPLACEMENT_RELAS))
     # QC-406 (HIGH): qualified refs bypass the prepare_cache TEMP mrconso/
     # mrrel shadow. The shadow's code_auis subquery found ZERO AUIs for an
@@ -606,19 +674,30 @@ def _replacement_candidates(engine, historical: CodeInfo) -> list[_ReplacementCa
         FROM ranked
         WHERE rn = 1
         ORDER BY CODE
-        LIMIT 25
+        LIMIT ?
         """,
-        params,
+        [*params, _CANDIDATE_CAP + 1],
     ).fetchall()
-    output: list[_ReplacementCandidate] = []
-    for code, name, cui, aui, tty, suppress, rela in rows:
-        output.append(_ReplacementCandidate(
-            code=CodeRef(historical.code.source, code),
+    return _cap_candidates(historical.code.source, rows)
+
+
+def _cap_candidates(source: str, rows: Sequence[tuple]) -> tuple[list[_ReplacementCandidate], bool]:
+    """Keep ``_CANDIDATE_CAP`` candidates and say whether that cut the list.
+
+    One row past the cap is fetched, so a code with exactly
+    ``_CANDIDATE_CAP`` candidates is not flagged (the CR-055 rule the
+    hierarchy ``truncated`` signals follow).
+    """
+    truncated = len(rows) > _CANDIDATE_CAP
+    return [
+        _ReplacementCandidate(
+            code=CodeRef(source, code),
             name=name,
             cui=cui,
             aui=aui,
             tty=tty,
             suppress=suppress,
             relationship=rela,
-        ))
-    return output
+        )
+        for code, name, cui, aui, tty, suppress, rela in rows[:_CANDIDATE_CAP]
+    ], truncated

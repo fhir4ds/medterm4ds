@@ -91,6 +91,10 @@ class CodeResolution:
     replacement_relationship: str | None = None
     normalized_code: str | None = None
     candidates: tuple[CodeRef, ...] = ()
+    # EV5647-2: True when ``candidates`` holds the first
+    # ``engines.duckdb.resolution._CANDIDATE_CAP`` (25) candidates and the
+    # code has more.
+    candidates_truncated: bool = False
     matched_via: Provenance | None = None
     # EV1502-1: TTY of the input and of the resolved atom. Internal to the
     # resolution -> lookup hand-off (a historical lookup builds its CodeInfo
@@ -124,6 +128,7 @@ class CodeResolution:
                 {"source": candidate.source, "code": candidate.code}
                 for candidate in self.candidates
             ],
+            "candidates_truncated": self.candidates_truncated,
             "matched_via": self.matched_via.to_dict() if self.matched_via else None,
         }
 
