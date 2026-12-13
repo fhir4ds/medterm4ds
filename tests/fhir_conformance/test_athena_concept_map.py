@@ -10,6 +10,9 @@ for every vocabulary the release has that FHIR names.
 
 from __future__ import annotations
 
+import argparse
+import json
+
 import duckdb
 import pytest
 
@@ -19,12 +22,16 @@ from medterm4ds.engines.fhir import canonical_system_uri, fhir_uri_to_system  # 
 from medterm4ds.services.athena import (  # noqa: E402
     ATHENA_VOCAB_TO_FHIR,
     CONCEPT_MAP_VOCABULARIES,
+    DEFAULT_VOCABULARIES,
     NATIVE_IDENTITY_VOCABS,
+    build_concept_map,
     build_concept_map_parquet,
     concept_map_metadata,
     concept_map_row_count,
     concept_map_system_counts,
+    concept_map_vocabulary_counts,
     ingest_athena,
+    iter_thin_concept_map_rows,
     translate_athena_concept,
 )
 
@@ -35,6 +42,7 @@ ICD10 = "http://hl7.org/fhir/sid/icd-10"
 HCPCS = "http://www.cms.gov/Medicare/Coding/HCPCSReleaseCodeSets"
 NDC = "http://hl7.org/fhir/sid/ndc"
 RXNORM = "http://www.nlm.nih.gov/research/umls/rxnorm"
+SNOMED = "http://snomed.info/sct"
 
 # concept_id, name, domain, vocabulary, class, standard, code, invalid_reason
 ROWS = [
@@ -63,11 +71,11 @@ HEADER = (
 )
 
 
-def _mini_dir(tmp_path):
+def _mini_dir(tmp_path, rows=ROWS):
     d = tmp_path / "athena-mini"
     d.mkdir()
     lines = [HEADER.rstrip("\n")]
-    for cid, name, domain, vocab, klass, std, code, invalid in ROWS:
+    for cid, name, domain, vocab, klass, std, code, invalid in rows:
         std_cell = std if std is not None else ""
         lines.append(
             f"{cid}\t{name}\t{domain}\t{vocab}\t{klass}\t{std_cell}\t{code}\t19700101\t20991231\t{invalid}"
@@ -133,7 +141,6 @@ class TestVocabularyTable:
         assert fhir_uri_to_system(oid) == "HCPCS"
 
     def test_ndc_is_a_default_vocabulary(self):
-        from medterm4ds.services.athena import DEFAULT_VOCABULARIES
 
         assert "NDC" in DEFAULT_VOCABULARIES
         assert "NDC" in NATIVE_IDENTITY_VOCABS
@@ -173,6 +180,63 @@ class TestTranslateSelection:
     def test_rxnorm_extension_codes_do_not_answer_from_rxnorm(self, ingested):
         assert translate_athena_concept(ingested, RXNORM, "RXE-1") is None
         assert translate_athena_concept(ingested, RXNORM, "6809")[0] == 21060909
+
+    # EV5633-3: a non-string code typed the DuckDB comparison and raised a
+    # ConversionException quoting an unrelated row's code.
+    @pytest.mark.parametrize("bad_code", [44054006, ["44054006"], ("44054006",), None])
+    def test_non_string_code_is_a_type_error(self, ingested, bad_code):
+        with pytest.raises(TypeError, match="code must be a string"):
+            translate_athena_concept(ingested, SNOMED, bad_code)
+
+    def test_string_codes_are_looked_up_as_before(self, ingested):
+        assert translate_athena_concept(ingested, SNOMED, "44054006")[0] == 201826
+
+
+class TestEv5634_1Icd9ProcIdentity:
+    """ICD-9 Procedure is a native-identity vocabulary (the release carries
+    it as standard): its non-standard rows answer equal, like ICD10PCS."""
+
+    @pytest.mark.parametrize(
+        "resource",
+        [
+            # each builder, reduced to the (code, equivalence) rows of ICD-9
+            lambda con: [
+                (e["code"], e["target"][0]["equivalence"])
+                for g in build_concept_map(con)["group"] if g["source"] == ICD9
+                for e in g["element"]
+            ],
+            lambda con: [
+                (e["code"], e["target"][0]["equivalence"])
+                for r in iter_thin_concept_map_rows(con) if r["group"][0]["source"] == ICD9
+                for e in r["group"][0]["element"]
+            ],
+        ],
+        ids=["resource", "thin"],
+    )
+    def test_resource_builders_answer_equal_for_icd9proc(self, ingested, resource):
+        icd9 = dict(resource(ingested))
+        # standard and non-standard ICD-9 Procedure rows alike
+        assert icd9["38.93"] == "equal"
+        assert icd9["DUP-9"] == "equal"
+        # the diagnosis vocabulary answers as before
+        assert icd9["250.00"] == "equal"
+
+
+class TestEv5634_2DefaultExportCoversTheMap:
+    """The default export and the map one URL names carry the same systems."""
+
+    def test_default_resource_covers_every_carried_map_vocabulary(self, ingested):
+
+        sources = {g["source"] for g in build_concept_map(ingested)["group"]}
+        assert sources == {
+            uri for vocab, uri in ATHENA_VOCAB_TO_FHIR.items()
+            if vocab in VOCABS and vocab in DEFAULT_VOCABULARIES
+        }
+        assert {CVX, ICD9, ICD10, NDC} <= sources
+
+    def test_default_thin_export_covers_every_carried_map_vocabulary(self, ingested):
+        sources = {r["group"][0]["source"] for r in iter_thin_concept_map_rows(ingested)}
+        assert {CVX, ICD9, ICD10, NDC} <= sources
 
 
 class TestConceptMapParquet:
@@ -235,7 +299,9 @@ class TestConceptMapParquet:
     def test_sidecar_names_the_snapshot_and_the_file(self, ingested, built):
         snapshot = {"release": "2099.01.01", "row_counts": {"concept": 12}}
         rows = concept_map_row_count(ingested, built)
-        meta = concept_map_metadata(built, rows, snapshot, concept_map_system_counts(ingested, built))
+        meta = concept_map_metadata(
+            built, rows, snapshot, concept_map_system_counts(ingested, built),
+            concept_map_vocabulary_counts(ingested, built))
         assert meta["release"] == "2099.01.01"
         assert meta["snapshot"]["release"] == "2099.01.01"
         assert len(meta["snapshot"]["fingerprint"]) == 32
@@ -248,14 +314,15 @@ class TestConceptMapParquet:
         # A vocabulary with no rows in the snapshot (CPT4 is left out for
         # licence reasons) must not be advertised as resolvable.
         counts = concept_map_system_counts(ingested, built)
-        meta = concept_map_metadata(built, sum(counts.values()), {"release": "2099.01.01"}, counts)
-        present = {vocab for vocab, uri in CONCEPT_MAP_VOCABULARIES if counts[uri] > 0}
+        per_vocab = concept_map_vocabulary_counts(ingested, built)
+        meta = concept_map_metadata(
+            built, sum(counts.values()), {"release": "2099.01.01"}, counts, per_vocab)
+        present = {vocab for vocab, n in per_vocab.items() if n > 0}
         assert set(meta["vocabularies"]) == present and "CVX" in present
         assert meta["system_row_counts"] == counts and sum(counts.values()) > 0
         assert counts[CPT] == 0 and "CPT4" not in meta["vocabularies"]
         assert "licence" in meta["absent_vocabularies"]["CPT4"]
-        assert set(meta["absent_vocabularies"]) == {
-            vocab for vocab, uri in CONCEPT_MAP_VOCABULARIES if counts[uri] == 0}
+        assert set(meta["absent_vocabularies"]) == {vocab for vocab, n in per_vocab.items() if n == 0}
         assert sum(counts.values()) == concept_map_row_count(ingested, built)
 
 
@@ -358,7 +425,9 @@ class TestRealSnapshot:
         assert {u for u, _, _ in per_vocab} == {
             uri for vocab, uri in CONCEPT_MAP_VOCABULARIES if vocab in carried
         }
-        meta = concept_map_metadata(path, rows, snapshot.manifest, concept_map_system_counts(snapshot.con, path))
+        meta = concept_map_metadata(
+            path, rows, snapshot.manifest, concept_map_system_counts(snapshot.con, path),
+            concept_map_vocabulary_counts(snapshot.con, path))
         assert meta["row_count"] == rows
 
     def test_cvx_is_the_same_through_both(self, snapshot, tmp_path):
@@ -372,3 +441,228 @@ class TestRealSnapshot:
         con.close()
         assert row is not None
         assert translate_athena_concept(snapshot.con, CVX, "141")[0] == row[0]
+
+
+def test_concept_map_metadata_has_one_docstring_naming_its_parts():
+    # Focused review of the 0.0.16 dev changes (CR4-002): two docstrings
+    # were stacked; the second was a dead string the function never showed.
+    import ast
+    import inspect
+
+    from medterm4ds.services import athena
+
+    fn = ast.parse(inspect.getsource(athena.concept_map_metadata)).body[0]
+    docstrings = [
+        s.value.value for s in fn.body
+        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
+    ]
+    assert len(docstrings) == 1
+    assert "lists only the vocabularies the file holds" in docstrings[0]
+    assert "names the vocabularies without rows" in docstrings[0]
+
+
+@pytest.fixture
+def db_and_con(tmp_path):
+    """An ingest-athena database built from the mini rows and a read-only
+    connection to it (shared by the QC-02 classes)."""
+    db = tmp_path / "athena.duckdb"
+    con = duckdb.connect(str(db))
+    (tmp_path / "csv").mkdir()
+    ingest_athena(con, str(_mini_dir(tmp_path / "csv")), vocabularies=VOCABS, accept_licenses=True)
+    con.close()
+    read = duckdb.connect(str(db), read_only=True)
+    yield db, read
+    read.close()
+
+
+class TestQc02Remediation:
+    """QC-02 (EV5636, EV5637): the descriptor's vocabulary list, the
+    deprecated-concept pin and the builders' vocabulary sets."""
+
+    def _map(self, con, tmp_path):
+        path = tmp_path / "map.parquet"
+        build_concept_map_parquet(con, path)
+        return path
+
+    def test_shared_system_vocabulary_without_rows_is_absent(self, tmp_path):
+        """EV5636-6: ICD9Proc and ICD9CM share one system URI. With no
+        ICD9Proc row the descriptor must list ICD9CM alone and name
+        ICD9Proc as absent, although its system has rows."""
+        con = duckdb.connect()
+        rows = [r for r in ROWS if r[3] != "ICD9Proc"]
+        ingest_athena(con, str(_mini_dir(tmp_path, rows=rows)), vocabularies=VOCABS, accept_licenses=True)
+        path = self._map(con, tmp_path)
+        counts = concept_map_system_counts(con, path)
+        assert counts[ICD9] > 0
+        meta = concept_map_metadata(
+            path, sum(counts.values()), {"release": "2099.01.01"}, counts,
+            concept_map_vocabulary_counts(con, path),
+        )
+        assert "ICD9CM" in meta["vocabularies"]
+        assert "ICD9Proc" not in meta["vocabularies"]
+        assert "ICD9Proc" in meta["absent_vocabularies"]
+        con.close()
+
+    def test_a_code_of_both_vocabularies_counts_for_both(self, db_and_con, tmp_path):
+        _, con = db_and_con
+        path = self._map(con, tmp_path)
+        per_vocab = concept_map_vocabulary_counts(con, path)
+        assert per_vocab["ICD9CM"] > 0 and per_vocab["ICD9Proc"] > 0
+        # every vocabulary is reported, a vocabulary with no rows as 0
+        assert set(per_vocab) == {vocab for vocab, _ in CONCEPT_MAP_VOCABULARIES}
+        assert per_vocab["CPT4"] == 0
+        assert sum(per_vocab.values()) == concept_map_row_count(con, path) + 1  # SHARED-1 twice
+
+    def test_a_sidecar_without_vocabulary_counts_cannot_be_written(self, tmp_path):
+        """The vocabulary counts are an argument, not a guess from the system counts."""
+        import inspect
+
+        parameter = inspect.signature(concept_map_metadata).parameters["vocabulary_counts"]
+        assert parameter.default is inspect.Parameter.empty
+
+
+class TestDeprecatedConceptPin:
+    """EV5636-4 (DEFERRED, pinned): a deprecated code of a native-identity
+    vocabulary translates to its own concept_id as ``equivalent`` with no
+    signal of ``invalid_reason`` on the HTTP surface. The data carries the
+    flag; how FHIR should signal it is a terminology-owner decision."""
+
+    DEPRECATED = (7000201, "Old injury", "Condition", "ICD9CM", "3-dig nonbill code", None, "OLD-9", "D")
+
+    @pytest.fixture(scope="class")
+    def client(self, tmp_path_factory):
+        pytest.importorskip("fastapi")
+        from starlette.testclient import TestClient
+
+        from medterm4ds.apps.fhir_api import FhirApiSettings, create_fhir_app
+
+        from .conftest import _make_conformance_db
+
+        root = tmp_path_factory.mktemp("athena-deprecated")
+        db = root / "umls.duckdb"
+        _make_conformance_db(db)
+        con = duckdb.connect(str(db))
+        ingest_athena(
+            con, str(_mini_dir(root, rows=ROWS + [self.DEPRECATED])),
+            vocabularies=VOCABS, accept_licenses=True,
+        )
+        con.close()
+        settings = FhirApiSettings(
+            db_path=db, memory_profile="low",
+            search_index_dir=str(root / "no-index"), prepare_cache=False,
+        )
+        with TestClient(create_fhir_app(settings)) as c:
+            yield c
+
+    @staticmethod
+    def _equivalence(body: dict) -> str | None:
+        for param in body.get("parameter", []):
+            if param.get("name") == "match":
+                for part in param.get("part", []):
+                    if part.get("name") == "equivalence":
+                        return part["valueCode"]
+                    if part.get("name") == "concept":
+                        for extension in part.get("extension", []):
+                            return f"extension:{extension['url']}"
+        return None
+
+    def test_translate_answers_equivalent_with_no_deprecation_signal(self, client):
+        r = client.get("/fhir/ConceptMap/$translate", params={
+            "url": "urn:medterm4ds:athena-conceptmap", "targetsystem": "urn:athena:concept-id",
+            "system": ICD9, "code": "OLD-9",
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert _target_code(body) == "7000201"
+        assert body["parameter"][0]["valueBoolean"] is True
+        assert self._equivalence(body) == "equivalent"
+        assert "invalid_reason" not in r.text and "deprecated" not in r.text.lower()
+
+    def test_the_converter_answers_the_same_without_a_flag_too(self, tmp_path):
+        """The two surfaces mirror each other (design addendum): the pin
+        covers both, so a decision reaches them together."""
+        con = duckdb.connect()
+        ingest_athena(
+            con, str(_mini_dir(tmp_path, rows=ROWS + [self.DEPRECATED])),
+            vocabularies=VOCABS, accept_licenses=True,
+        )
+        targets = [
+            target
+            for g in build_concept_map(con)["group"] if g["source"] == ICD9
+            for e in g["element"] if e["code"] == "OLD-9"
+            for target in e["target"]
+        ]
+        thin = [
+            row["group"][0]["element"][0]["target"][0]
+            for row in iter_thin_concept_map_rows(con)
+            if row["group"][0]["element"][0]["code"] == "OLD-9"
+        ]
+        con.close()
+        assert [t["equivalence"] for t in targets] == ["equal"]
+        assert [t["equivalence"] for t in thin] == ["equal"]
+        # the only trace of the state is the free-text comment
+        assert "invalid_reason=D" in targets[0]["comment"]
+
+
+class TestBuilderVocabularySets:
+    @staticmethod
+    def _map(con, tmp_path):
+        path = tmp_path / "map.parquet"
+        build_concept_map_parquet(con, path)
+        return path
+
+    """EV5637-1: the CLI ConceptMap resource and the served map are two
+    resources under one url. Their default vocabulary sets come from one
+    table and differ by RxNorm Extension alone, by design: the resource is
+    the fhir4ds join source of design note §3 (one group per vocabulary
+    with a FHIR system, display and equivalence per element); the map
+    follows ``$translate`` (owner ruling 2026-12-02)."""
+
+    def test_one_vocabulary_table_two_documented_sets(self):
+
+        assert set(DEFAULT_VOCABULARIES) == (
+            {vocab for vocab, _ in CONCEPT_MAP_VOCABULARIES} | {"RxNorm Extension"}
+        )
+        assert "NDC" in DEFAULT_VOCABULARIES and "RxNorm Extension" not in {
+            vocab for vocab, _ in CONCEPT_MAP_VOCABULARIES}
+
+    def test_the_resources_differ_by_rxnorm_extension_alone(self, db_and_con, tmp_path):
+        _, con = db_and_con
+        path = self._map(con, tmp_path)
+        con2 = duckdb.connect()
+        map_pairs = set(con2.execute(
+            "SELECT source_system_uri, source_code FROM read_parquet(?)", [str(path)],
+        ).fetchall())
+        con2.close()
+        path = tmp_path / "map.parquet"
+        build_concept_map_parquet(con, path)
+        resource = build_concept_map(con)
+        assert resource["url"] == "urn:medterm4ds:athena-conceptmap"
+        resource_pairs = {(g["source"], e["code"]) for g in resource["group"] for e in g["element"]}
+        thin_pairs = {
+            (row["group"][0]["source"], row["group"][0]["element"][0]["code"])
+            for row in iter_thin_concept_map_rows(con)
+        }
+        assert thin_pairs == resource_pairs
+        # every code the map answers is in the resource; the resource
+        # additionally carries the non-standard RxNorm Extension codes
+        assert map_pairs <= resource_pairs
+        extra = resource_pairs - map_pairs
+        assert extra == {(RXNORM, "RXE-1")}
+        assert translate_athena_concept(con, RXNORM, "RXE-1") is None
+
+    def test_cli_output_names_the_vocabularies_it_wrote(self, db_and_con, tmp_path, capsys):
+        from medterm4ds.apps import cli
+
+        db, _ = db_and_con
+        for name in ("map.ndjson", "map.json"):
+            out = tmp_path / name
+            code = cli.run_data_export_conceptmap(argparse.Namespace(
+                db=str(db), out=str(out), vocabularies=None,
+                include_internal=False, form="auto",
+            ))
+            assert code == 0
+            summary = json.loads(capsys.readouterr().out)
+            assert summary["url"] == "urn:medterm4ds:athena-conceptmap"
+            assert set(summary["vocabularies"]) == set(VOCABS) & set(DEFAULT_VOCABULARIES)
+            assert "RxNorm Extension" in summary["vocabularies"]

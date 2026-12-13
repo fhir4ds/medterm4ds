@@ -54,7 +54,11 @@ from medterm4ds.services.discovery import (
     sample_source_codes,
     search_names,
 )
-from medterm4ds.services.hierarchy import get_code_relations
+from medterm4ds.services.hierarchy import (
+    get_code_relations,
+    normalize_hierarchy_direction,
+    seeds_with_ancestors_beyond,
+)
 from medterm4ds.services.inventory import (
     DEFAULT_INVENTORY_SOURCES,
     count_source_codes,
@@ -64,8 +68,13 @@ from medterm4ds.services.inventory import (
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
 from medterm4ds.services.optimize import optimize_codes
+from medterm4ds.services.patient_friendly import MAX_PATIENT_FRIENDLY_DEPTH
 from medterm4ds.services.resolution import ALLOWED_RESOLVE_MODES, resolve_codes
-from medterm4ds.services.search import CANONICAL_RESULT_TYPES, SEARCH_CATEGORIES
+from medterm4ds.services.search import (
+    CANONICAL_RESULT_TYPES,
+    MAX_SEARCH_COUNT,
+    SEARCH_CATEGORIES,
+)
 
 _HIERARCHY_DIRECTIONS = ("parents", "children", "ancestors", "descendants")
 
@@ -82,6 +91,20 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"must be an integer, got {value!r}") from None
     if parsed < 1:
         raise argparse.ArgumentTypeError(f"must be >= 1, got {parsed}")
+    return parsed
+
+
+def _search_limit(value: str) -> int:
+    """argparse type for ``search --limit``: the service's cap (CR-016).
+
+    ``_positive_int`` alone let ``--limit 500`` through argparse and fail
+    afterwards with the service's ValueError.
+    """
+    parsed = _positive_int(value)
+    if parsed > MAX_SEARCH_COUNT:
+        raise argparse.ArgumentTypeError(
+            f"must be at most {MAX_SEARCH_COUNT}, got {parsed}"
+        )
     return parsed
 
 
@@ -244,7 +267,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--sources", nargs="*", default=None,
         help="Restrict to source systems (e.g., SNOMEDCT_US RXNORM).",
     )
-    text_search.add_argument("--limit", type=_positive_int, default=20, help="Max results (default: 20).")
+    text_search.add_argument(
+        "--limit", type=_search_limit, default=20,
+        help=f"Max results (default: 20; at most {MAX_SEARCH_COUNT}).",
+    )
     text_search.add_argument(
         "--result-types", nargs="*", default=None, dest="result_types",
         # QC-129 (CR-002): build the help text from SEARCH_CATEGORIES — the
@@ -588,7 +614,7 @@ def _add_patient_friendly_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--batch-size", type=_positive_int, default=5000, help="Codes per resolution batch (default: 5000).")
     parser.add_argument("--fetch-size", type=_positive_int, default=10_000, help="Rows fetched per source-code scan (default: 10000).")
-    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
+    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5, at most 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
     parser.add_argument("--limit", type=_positive_int, default=None, help="Optional total code limit (must be >= 1).")
     parser.add_argument(
         "--no-prepare-cache",
@@ -769,7 +795,7 @@ def _add_bulk_hierarchy_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_bulk_patient_friendly_args(parser: argparse.ArgumentParser) -> None:
     _add_bulk_record_args(parser)
-    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
+    parser.add_argument("--max-depth", type=int, default=5, help="Broader-walk depth for patient-friendly fallback (default: 5, at most 5; 0 = no broader walk; RxNorm group/ingredient matches are still returned).")
 
 
 def _add_lookup_args(parser: argparse.ArgumentParser) -> None:
@@ -1117,7 +1143,11 @@ def _add_data_verify_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _validate_cli_max_depth(
-    args: argparse.Namespace, *, warn_on_zero: bool = False, min_depth: int = 0
+    args: argparse.Namespace,
+    *,
+    warn_on_zero: bool = False,
+    min_depth: int = 0,
+    max_value: int | None = None,
 ) -> None:
     # QC-079/QC-083/QC-084/QC-085 (MEDIUM): pre-fix, ``--max-depth -5`` on
     # ``conceptmap mapping`` raised a raw Python traceback (ValueError from
@@ -1139,6 +1169,10 @@ def _validate_cli_max_depth(
     # write_checkpointed_rows AFTER a 0-byte output artifact existed (the
     # QC-377 validate-before-filesystem family). Patient-friendly keeps 0
     # ("no hierarchy walk"); mapping keeps 0 ("no ancestor walk").
+    #
+    # EV5644-1 (MEDIUM): ``max_value`` is the service's own bound
+    # (MAX_PATIENT_FRIENDLY_DEPTH); the patient-friendly surfaces pass it so
+    # the bound is refused here, before the DB or any artifact.
     max_depth = getattr(args, "max_depth", None)
     if max_depth is None:
         return
@@ -1153,18 +1187,24 @@ def _validate_cli_max_depth(
             f"Error: max_depth must be at least {min_depth} "
             f"for this command (got {max_depth})"
         )
+    if max_value is not None and max_depth > max_value:
+        raise SystemExit(
+            f"Error: --max-depth must be at most {max_value} for this "
+            f"command (got {max_depth})"
+        )
     if max_depth == 0 and warn_on_zero:
         # patient_friendly surface: max_depth=0 silently skips the broader
         # walk (the hierarchy fallback). The service logs a WARNING, but for the CLI
         # bulk path the WARNING may be missed — surface it on stderr too so
         # operators building conceptmap exports see the degraded run. The
-        # RxNorm group/ingredient ladder does not read max_depth and still
-        # answers (QC-04 EV1511-1).
+        # matches that do not read max_depth still answer (QC-04 EV1511-1,
+        # EV5643-4).
         import sys
         print(
             "Warning: --max-depth 0 skips the broader walk (hierarchy "
-            "fallback); only exact/same_cui matches and the RxNorm "
-            "group/ingredient ladder will be returned.",
+            "fallback); still returned are exact/same_cui matches, the "
+            "RxNorm group/ingredient ladder, LOINC first_axis matches and "
+            "CVX cvx_group matches.",
             file=sys.stderr,
         )
 
@@ -1196,7 +1236,9 @@ def run_patient_friendly_conceptmap(args: argparse.Namespace) -> int:
 
     # QC-079/QC-083: validate max_depth before opening the DB / running the
     # query so invalid values exit cleanly without partial output.
-    _validate_cli_max_depth(args, warn_on_zero=True)
+    _validate_cli_max_depth(
+        args, warn_on_zero=True, max_value=MAX_PATIENT_FRIENDLY_DEPTH
+    )
 
     db_path = _require_db_file(Path(args.db))
 
@@ -1479,6 +1521,7 @@ def run_bulk_patient_friendly(args: argparse.Namespace) -> int:
         cache_sources=sources,
         command="bulk patient-friendly",
         allow_resume=True,
+        max_depth_limit=MAX_PATIENT_FRIENDLY_DEPTH,
         row_factory=lambda codes, engine: iter_patient_friendly_bulk(
             codes,
             engine=engine,
@@ -1534,14 +1577,9 @@ def run_resolve(args: argparse.Namespace) -> int:
     con = _connect_read_only(db_path, output=getattr(args, "output", None))
     try:
         engine = LocalDuckDBEngine(con, config=_local_duckdb_config_from_args(args))
-        from medterm4ds.services.resolution import effective_code_refs
-        _effective, resolutions = effective_code_refs(
+        resolutions = resolve_codes(
             refs, engine=engine, resolve_mode=args.resolve_mode
         )
-        if resolutions is None:
-            # active_only fast-path for non-NDC inputs — still return
-            # CodeResolution rows for shape-stability.
-            resolutions = resolve_codes(_effective, engine=engine)
         rows = [resolution.to_dict() for resolution in resolutions]
     finally:
         con.close()
@@ -1621,6 +1659,9 @@ def run_hierarchy(args: argparse.Namespace) -> int:
         query_chunk_size=args.query_chunk_size,
     )
     refs = _code_source_pairs(args.code, args.source)
+    # EV5640-3: codes whose ancestors lie beyond --max-depth (none for
+    # parents/children/descendants).
+    cut_ancestors: list[CodeRef] = []
     con = _connect_read_only(db_path, output=getattr(args, "output", None))
     try:
         engine = LocalDuckDBEngine(con, config=config)
@@ -1635,10 +1676,23 @@ def run_hierarchy(args: argparse.Namespace) -> int:
                 direction=args.direction,
                 max_depth=args.max_depth,
             )
+            if normalize_hierarchy_direction(args.direction) == "ancestors":
+                # CR-007: the signal follows the walk, which accepts the aliases.
+                cut_ancestors = seeds_with_ancestors_beyond(
+                    refs, relations, engine=engine, max_depth=args.max_depth,
+                )
         except (ValueError, TypeError) as exc:
             raise SystemExit(f"Error: {exc}") from exc
     finally:
         con.close()
+    if cut_ancestors:
+        import sys
+        print(
+            f"Warning: the ancestors of {join_limited([f'{ref.source}/{ref.code}' for ref in cut_ancestors])} "
+            f"were cut at --max-depth {args.max_depth}; more ancestors lie "
+            "beyond (raise --max-depth).",
+            file=sys.stderr,
+        )
 
     # QC-058 (HIGH): the engine forces ``max_depth=1`` for parents/children
     # (they are 1-hop by definition). If the user explicitly passed
@@ -1875,7 +1929,11 @@ def run_text_search(args: argparse.Namespace) -> int:
     # client-side post-filter ran AFTER the service truncated to --limit and
     # silently discarded the non-matching truncated slots — `search
     # "Potassium" --result-types lab --limit 1` returned 0 results.
-    requested = list(getattr(args, "result_types", None) or [])
+    # EV5650-1 (QC-16): the service matches result types case- and
+    # space-insensitively ('LAB' and ' Lab ' are 'lab', as FHIR and Python
+    # accept); normalise here so the adapter drops nothing the service
+    # would have kept.
+    requested = [t.strip().lower() for t in (getattr(args, "result_types", None) or [])]
     result_types: list[str] | None = None
     if requested:
         if args.mode != "canonical":
@@ -1900,6 +1958,16 @@ def run_text_search(args: argparse.Namespace) -> int:
             # the matchable subset preserves the old "matches nothing →
             # empty result, exit 0" behavior instead of erroring out.
             result_types = [t for t in requested if t in CANONICAL_RESULT_TYPES]
+            # The service would raise on these; the empty-result contract
+            # keeps them out, but not silently.
+            unknown = [t for t in requested if t not in CANONICAL_RESULT_TYPES]
+            if unknown:
+                print(
+                    f"Warning: --result-types values {unknown} are not canonical "
+                    f"result types ({', '.join(CANONICAL_RESULT_TYPES)}); they "
+                    "will match no results.",
+                    file=sys.stderr,
+                )
         if not result_types:
             # Every requested type is outside this mode's type vocabulary —
             # nothing can match, so skip the (expensive) service call.
@@ -2464,6 +2532,7 @@ def run_data_export_conceptmap(args: argparse.Namespace) -> int:
             )
             sys.stdout.write(_json_dumps({
                 "url": url, "form": "thin", "rows": n,
+                "vocabularies": list(vocabs),
                 "out": str(out),
             }))
             return 0
@@ -2495,6 +2564,9 @@ def run_data_export_conceptmap(args: argparse.Namespace) -> int:
         "form": "monolithic",
         "groups": len(resource["group"]),
         "elements": n_elements,
+        # EV5637-1: the resource and the served map share this url and
+        # differ by vocabulary, so the summary names what it wrote.
+        "vocabularies": list(vocabs),
         "out": str(out),
     }))
     return 0
@@ -2509,6 +2581,7 @@ def _run_bulk_record_export(
     row_factory,
     allow_resume: bool,
     metadata: dict[str, object] | None = None,
+    max_depth_limit: int | None = None,
 ) -> int:
     try:
         import duckdb
@@ -2527,7 +2600,7 @@ def _run_bulk_record_export(
     # sidecar behind. run_patient_friendly_conceptmap /
     # run_mapping_conceptmap already validated (cli.py:842/961); the four
     # run_bulk_* wrappers all route through here.
-    _validate_cli_max_depth(args)
+    _validate_cli_max_depth(args, max_value=max_depth_limit)
 
     db_path = _require_db_file(Path(args.db))
 
@@ -2560,6 +2633,19 @@ def _run_bulk_record_export(
                     "resuming after "
                     f"{resume_position.last_code.source}:{resume_position.last_code.code} "
                     f"({resume_position.rows:,} existing rows)"
+                )
+
+        # EV5643-3 (QC-377 family): an explicitly named source that has no
+        # active code in this database is a wrong name, not an empty export.
+        # Say so before any output or checkpoint file exists.
+        if sources is not None:
+            counts = count_source_codes(con, sources)
+            absent = [source for source in sources if not counts.get(source)]
+            if absent:
+                raise SystemExit(
+                    f"Error: source(s) {', '.join(absent)} have no active "
+                    "codes in this database. Use `medterm4ds sources --db "
+                    f"{db_path}` to list the vocabularies it carries."
                 )
 
         engine = LocalDuckDBEngine(

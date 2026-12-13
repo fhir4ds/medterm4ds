@@ -116,7 +116,7 @@ class TestDispatcherParamAudit:
             / "fhir_api.py"
         ).read_text()
         direct = re.search(
-            r"_do_translate, _engine\(request\), system, "
+            r"_do_translate, _engine\(request\), _athena_views\(request\), system, "
             r"(?:actual_code|code), "
             r"(?:effective_target|targetsystem), reverse, map_url",
             src,

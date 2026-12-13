@@ -124,7 +124,9 @@ class TestW1LimitStatusDivergence:
                 ],
             },
         )
-        assert rg.status_code == 422
+        # Flipped (EV5651-5): GET and POST both return uniform 400 for
+        # over-limit text (no transport divergence).
+        assert rg.status_code == 400
         assert rp.status_code == 400
 
 

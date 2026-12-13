@@ -12,6 +12,16 @@ from medterm4ds.services.resolution import effective_code_refs
 
 _logger = logging.getLogger(__name__)
 
+# EV5644-1 (MEDIUM): the one upper bound of the patient-friendly
+# ``max_depth``. The walk it bounds is documented as a 5-level walk: every
+# surface defaults to 5, the operations runbook and the fhir4px data
+# deliverable both state ``max_depth=5``. Past it the walk only gets slower
+# (one SNOMED code: 1.6 s at 5, 8.4 s at 10, over 100 s at 30, same answer),
+# and on the single-worker REST/MCP executor one such call blocks every
+# later request. Validated here for every surface, because Python, MCP, the
+# CLI and REST all reach the walk through this function.
+MAX_PATIENT_FRIENDLY_DEPTH = 5
+
 
 def get_patient_friendly_names(
     codes: Sequence[CodeRef | tuple[str, str]],
@@ -35,19 +45,28 @@ def get_patient_friendly_names(
     # QC-075/QC-082 (MEDIUM): max_depth < 0 is a programming bug.
     if max_depth < 0:
         raise ValueError("max_depth must be non-negative")
+    # EV5644-1 (MEDIUM): no upper bound let one call hold the connection
+    # for minutes on a walk that cannot change the answer.
+    if max_depth > MAX_PATIENT_FRIENDLY_DEPTH:
+        raise ValueError(
+            "max_depth must be at most "
+            f"{MAX_PATIENT_FRIENDLY_DEPTH} for patient-friendly names, got "
+            f"{max_depth}"
+        )
     # QC-075/QC-082 (MEDIUM): max_depth == 0 silently skipped the broader
     # walk (the hierarchy fallback). This is a valid use case, but
     # the silent degradation was the bug — surface a WARNING so the caller
     # knows the walk was skipped. QC-04 EV1511-1: the walk is the only thing
-    # max_depth bounds. Exact/same_cui matches still resolve, and so do the
-    # RxNorm group/ingredient matches (a fixed path ladder in
-    # rxnorm_tty_walk that does not read max_depth), so the warning must
-    # not promise exact/same_cui only.
+    # max_depth bounds, so the warning must name every match type that
+    # does not read it: exact/same_cui, the RxNorm group/ingredient ladder
+    # (a fixed path in rxnorm_tty_walk), the LOINC first-axis match (depth 1)
+    # and the CVX group match.
     if max_depth == 0:
         _logger.warning(
             "patient_friendly called with max_depth=0: the broader walk "
-            "(hierarchy fallback) is skipped; only exact/same_cui matches "
-            "and the RxNorm group/ingredient ladder will be returned"
+            "(hierarchy fallback) is skipped; still returned are "
+            "exact/same_cui matches, the RxNorm group/ingredient ladder, "
+            "LOINC first_axis matches and CVX cvx_group matches"
         )
     normalized = [
         item if isinstance(item, CodeRef) else CodeRef.from_pair(item)

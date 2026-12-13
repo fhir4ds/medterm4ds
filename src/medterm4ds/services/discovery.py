@@ -179,12 +179,10 @@ def get_code_ttys(
             raise ValueError("code must be a non-empty string")
         # QC-227: URI/OID-form sources are wrong-surface inputs — the CLI
         # rejects them (QC-011); the service layer must too, not silently
-        # return [] after uppercasing the URI.
-        if "://" in ref.source or ref.source.lower().startswith("urn:oid:"):
-            raise ValueError(
-                f"source expects a UMLS SAB string (e.g. SNOMEDCT_US), got "
-                f"{ref.source!r} (looks like a URI/OID)"
-            )
+        # return [] after uppercasing the URI. EV5657-1: a blank source
+        # slipped past that hand-written check and answered []; the
+        # canonical guard covers both forms.
+        validate_source_sab(ref.source)
         normalized.append(ref)
     return engine.get_code_ttys(normalized)
 

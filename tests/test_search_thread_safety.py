@@ -209,7 +209,7 @@ def test_ensure_canonical_loads_exactly_once_under_threads(monkeypatch: pytest.M
 
     service = SearchService.__new__(SearchService)
     service._canonical_loaded = False
-    service._ensure_lock = threading.Lock()
+    service._canonical_lock = threading.Lock()  # CR-015: one lock per resource
     calls = []
 
     def fake_load(service_self) -> None:  # noqa: ANN001, ANN202
@@ -240,7 +240,7 @@ def test_ensure_bm25_loads_exactly_once_under_threads(monkeypatch: pytest.Monkey
 
     service = SearchService.__new__(SearchService)  # skip __init__ env resolution
     service._bm25_loaded = False  # noqa: SLF001 — test seam
-    service._ensure_lock = threading.Lock()  # noqa: SLF001 — test seam
+    service._bm25_lock = threading.Lock()  # noqa: SLF001 — test seam (CR-015: one lock per resource)
     service._bm25_indexes = {}  # noqa: SLF001 — test seam
     calls = []
 
@@ -274,7 +274,8 @@ def test_ensure_semantic_creates_exactly_once_under_threads(monkeypatch: pytest.
     arrived together each built an engine and each loaded SapBERT into it
     (memory and time multiplied by the number of callers), and the last
     writer's engine survived, which later callers then loaded again. The BM25
-    and canonical loads already double-check under ``_ensure_lock``.
+    and canonical loads already double-check under their own locks (one lock
+    per resource since CR-015; ``_ensure_lock`` used to cover all four).
     """
     from medterm4ds.services import search as search_module
     from medterm4ds.services.search import SearchService
@@ -298,7 +299,7 @@ def test_ensure_semantic_creates_exactly_once_under_threads(monkeypatch: pytest.
 
     service = SearchService.__new__(SearchService)
     service._semantic_engine = None
-    service._ensure_lock = threading.Lock()
+    service._semantic_lock = threading.Lock()  # CR-015: one lock per resource
 
     def target() -> None:
         engine = service._ensure_semantic()  # noqa: SLF001 — the seam under contract

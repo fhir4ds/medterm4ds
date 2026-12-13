@@ -22,7 +22,11 @@ class _ResolutionOps:
 
     def resolve_codes(self, codes: Sequence[CodeRef]) -> list[CodeResolution]:
         """Resolve active, historical, obsolete, and NDC inputs."""
-        return [self._resolve_code(CodeRef(source=code.source, code=code.code)) for code in codes]
+        refs = [CodeRef(source=code.source, code=code.code) for code in codes]
+        return _resolution._resolve_batch(self, refs)
+
+    def _code_replacements_ready(self) -> bool:
+        return _resolution._code_replacements_ready(self)
 
 
 
@@ -38,8 +42,10 @@ class _ResolutionOps:
 
 
 
-    def _replacement_candidates(self, historical):
-        return _resolution._replacement_candidates(self, historical=historical)
+    def _replacement_candidates(self, historical, *, replacements_ready):
+        return _resolution._replacement_candidates(
+            self, historical, replacements_ready=replacements_ready
+        )
 
 
 

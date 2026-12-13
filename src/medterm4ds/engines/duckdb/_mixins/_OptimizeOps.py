@@ -8,6 +8,7 @@ from collections.abc import Sequence
 import duckdb
 
 from medterm4ds.core.models import CodeRef, OptimizeResult
+from medterm4ds.core.normalize import validate_source_sab
 from medterm4ds.engines.duckdb._engine_base import *  # noqa: F401,F403
 
 # QC-208/QC-214 (HIGH): production hierarchies reach depth 18 (SNOMED,
@@ -38,15 +39,20 @@ class _OptimizeOps:
         """Optimize a source-specific valueset into hierarchy include/exclude rules."""
         if output_format not in {"compact", "flat"}:
             raise ValueError("output_format must be compact or flat")
-        if not codes:
-            return OptimizeResult(
-                source="",
-                relationship=relationship or "isa",
-                rules=(),
-                original_count=0,
-                optimized_count=0,
-                reduction=0.0,
+        # EV5654-2 (MEDIUM): a non-string relationship reached DuckDB as a
+        # bound parameter and came back as a raw ConversionException with
+        # the SQL text. REST refused it with a 422; the facade and MCP did
+        # not. Type is checked here, where every surface meets.
+        if relationship is not None and not isinstance(relationship, str):
+            raise TypeError(
+                "relationship must be a string or None, got "
+                f"{type(relationship).__name__} ({relationship!r})"
             )
+        # EV5654-3 (MEDIUM): an empty code list returned a success payload
+        # with source='' on the facade and REST while MCP raised. An empty
+        # valueset is not an invocation, on any surface.
+        if not codes:
+            raise ValueError("codes must not be empty")
         refs = [CodeRef(source=code.source, code=code.code) for code in codes]
         sources = {ref.source for ref in refs}
         if len(sources) != 1:
@@ -55,9 +61,10 @@ class _OptimizeOps:
         # QC-196 (MEDIUM): empty string is never a valid code or source
         # (promoted GLOBAL_RULES pattern — min_length=1 equivalent at the
         # service boundary). Pre-fix, CodeRef('ICD10CM','') produced a rule
-        # whose include was ''.
-        if not source.strip():
-            raise ValueError("source must be a non-empty string")
+        # whose include was ''. EV5654-4 (LOW): the canonical validator
+        # also names a URI/OID-form source, which used to fall through to
+        # the generic "has no codes" message here (MCP had the diagnostic).
+        validate_source_sab(source)
         for ref in refs:
             if not ref.code.strip():
                 raise ValueError(f"code must be a non-empty string, got {ref.code!r}")
@@ -168,16 +175,28 @@ class _OptimizeOps:
                 best_covered = {best_code}
                 best_excluded = set()
 
-            if output_format == "flat":
+            if output_format == "flat" and not best_excluded:
+                # An exact rollup: the is-a expansion of the include is the
+                # covered set.
                 rules.append(
                     OptimizeRule(
                         include=CodeRef(source, best_code),
                         covered_codes=tuple(CodeRef(source, code) for code in sorted(best_covered)),
                     )
                 )
+            elif output_format == "flat":
+                # EV5654-1 (HIGH): a flat rule has no exclude field, so a
+                # rolled-up include would also match the excluded codes.
+                # Those codes were appended as plain include rows (an input
+                # of 4 of the 5 leaves of A19 produced `include A19` AND
+                # `include A19.9`). A flat rule list lists what is in the
+                # valueset: one include per covered code.
                 rules.extend(
-                    OptimizeRule(include=CodeRef(source, code))
-                    for code in sorted(best_excluded)
+                    OptimizeRule(
+                        include=CodeRef(source, code),
+                        covered_codes=(CodeRef(source, code),),
+                    )
+                    for code in sorted(best_covered)
                 )
             else:
                 rules.append(

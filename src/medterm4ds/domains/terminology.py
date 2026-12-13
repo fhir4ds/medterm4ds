@@ -353,8 +353,13 @@ def discover(
         raise ValueError(f"limit must be at most {MAX_DISCOVERY_LIMIT} (got {limit})")
     # QC-222: an empty string is never a valid code — previously echoed back
     # as root {'code': ''} with empty descendants.
-    if code is not None and not code.strip():
-        raise ValueError("code must be a non-empty string")
+    if code is not None:
+        # EV5657-2: one rule with cross_reference — an int code is its text
+        # (CodeRef.__post_init__, NOT A BUG registry). The bare .strip() on
+        # the raw value crashed on it with an AttributeError.
+        code = CodeRef(source, code).code
+        if not code.strip():
+            raise ValueError("code must be a non-empty string")
     if code is None:
         samples = sample_source_codes(engine=engine, sources=[source], per_source=limit)
         infos = get_code_infos(samples, engine=engine)
@@ -419,6 +424,13 @@ def cross_reference(
     source = normalize_source(from_source)
     validate_source_sab(source)
     mode = _require_str("mode", mode)
+    # EV5657-3 (EV08-SKEPTIC-1): a str is a Sequence, so a bare
+    # to_sources='RXNORM' was read as ['R', 'X', 'N', 'O', 'M'].
+    if isinstance(to_sources, (str, bytes)):
+        raise TypeError(
+            "to_sources must be a sequence of vocabulary names "
+            f"(e.g. ['RXNORM']), got {type(to_sources).__name__}"
+        )
     if to_sources is not None and not tuple(to_sources):
         # An explicitly-empty target list fell through to the defaults: the
         # caller asked for no target and got the smart ones.

@@ -2520,7 +2520,11 @@ class TestEv02HistorianConjunctionBase:
             status="affirmed", canonical_id="VAL-LAB-FOREIGN")
         stripped_match = ExtractedConcept(
             code="G", source="LOINC", display="glucose", matched_text="glucose",
-            status="affirmed", canonical_id="VAL-LAB-GLU")
+            status="affirmed", canonical_id="VAL-LAB-GLU",
+            # EV5651-2 (QC-16): the marker lookup links a concept to its
+            # span by the offsets the resolver records on it, so a stub
+            # concept carries its span's extent.
+            span_start=28, span_end=39)
         out = svc._build_annotated(
             "history of CBC and CMP and glucose 500 noted",
             [
