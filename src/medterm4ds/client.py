@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import functools
+import logging
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_str
-from medterm4ds.core.models import CodeRef
+from medterm4ds.core.models import CodeRef, CodeRelation
 from medterm4ds.engines.api import RemoteApiEngine
 from medterm4ds.engines.api.engine import DEFAULT_REMOTE_TIMEOUT
 from medterm4ds.engines.base import TerminologyEngine
@@ -27,6 +30,8 @@ from medterm4ds.services.hierarchy import (
     get_code_relations,
     get_descendants,
     get_parents,
+    normalize_hierarchy_direction,
+    seeds_with_ancestors_beyond,
 )
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
@@ -55,6 +60,46 @@ def _as_source_list(sources):
         return sources
 
 
+def _one_call_at_a_time(func):
+    """Serve one call at a time on the instance it is called on.
+
+    A ``Terminology`` over a local engine holds one database connection, and
+    a connection keeps one result set at a time: two calls in flight together
+    return rows of each other or raise. The lock is a re-entrant lock owned
+    per instance, so a public method may call another public method of the
+    same instance, and two instances never wait for each other. A remote
+    engine answers over HTTP and has no shared state: its calls stay
+    concurrent.
+    """
+
+    @functools.wraps(func)
+    def call(self, *args, **kwargs):
+        lock = self._call_lock
+        if lock is _LOCK_UNSET:
+            lock = _make_call_lock(self)
+        if lock is None:
+            return func(self, *args, **kwargs)
+        with lock:
+            return func(self, *args, **kwargs)
+
+    return call
+
+
+# An instance built without running ``__init__`` (``object.__new__``) has no
+# lock yet; the first call makes it. ``None`` means "no lock", a remote engine.
+_LOCK_UNSET = object()
+_LOCK_INIT = threading.Lock()
+
+
+def _make_call_lock(instance: Terminology) -> threading.RLock | None:
+    with _LOCK_INIT:
+        if instance._call_lock is _LOCK_UNSET:
+            instance._call_lock = (
+                None if isinstance(instance.engine, RemoteApiEngine) else threading.RLock()
+            )
+        return instance._call_lock
+
+
 class Terminology:
     """Convenience facade for notebook and application workflows.
 
@@ -65,20 +110,29 @@ class Terminology:
     same order; the legacy ``(code, source)`` tuple convention was removed
     in v0.0.1 to eliminate the silent source/code swap footgun.
 
-    Thread safety (QC-409): a Terminology instance is SINGLE-THREADED. The
-    underlying DuckDB Python connection is not thread-safe under concurrent
-    use — sharing one instance across threads can corrupt the DuckDB heap and
-    abort the whole process (glibc ``malloc(): unsorted double linked list
-    corrupted``), or return silently empty results. Concurrent access must
-    go through per-thread connections (``mt.connect()`` per thread) or a
-    single-worker executor, the pattern the bundled MCP and FHIR servers use
-    (``apps/_asyncutil.run_db``).
+    Thread safety: every public method serves one call at a time per
+    instance. The facade holds one DuckDB connection, which keeps one result
+    set at a time; the lock that serialises the calls is re-entrant and owned
+    by the instance, so calls from several threads are safe and give the same
+    answers as one after the other, at the throughput of one connection.
+    Callers that need parallel queries open one instance (one connection) per
+    thread, or use a single-worker executor, the pattern the bundled MCP and
+    FHIR servers use (``apps/_asyncutil.run_db``). The lock covers the facade
+    only: an engine passed to threads directly is still one connection.
     """
+
+    # Not set until the first call on an instance built without ``__init__``.
+    _call_lock: Any = _LOCK_UNSET
 
     def __init__(self, engine: TerminologyEngine, *, connection: Any | None = None):
         self.engine = engine
         self._connection = connection
+        # One lock per instance, except over a remote engine: that one
+        # answers over HTTP and shares no state, and without a lock the
+        # instance can still be pickled or copied.
+        self._call_lock = None if isinstance(engine, RemoteApiEngine) else threading.RLock()
 
+    @_one_call_at_a_time
     def close(self) -> None:
         """Close the underlying connection when this client owns one."""
         if self._connection is not None:
@@ -91,6 +145,7 @@ class Terminology:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
+    @_one_call_at_a_time
     def lookup(
         self,
         source_or_codes: str | CodeArg,
@@ -103,6 +158,7 @@ class Terminology:
         rows = get_code_infos(codes, engine=self.engine, resolve_mode=resolve_mode)
         return rows[0] if single else rows
 
+    @_one_call_at_a_time
     def lookup_df(
         self,
         source_or_codes: str | CodeArg,
@@ -126,6 +182,7 @@ class Terminology:
             return _empty_codeinfo_frame(backend)
         return to_dataframe(records, backend=backend)
 
+    @_one_call_at_a_time
     def patient_friendly(
         self,
         source_or_codes: str | CodeArg,
@@ -144,6 +201,7 @@ class Terminology:
         )
         return rows[0] if single else rows
 
+    @_one_call_at_a_time
     def patient_friendly_df(
         self,
         source_or_codes: str | CodeArg,
@@ -166,6 +224,7 @@ class Terminology:
             return _empty_friendly_frame(backend)
         return to_dataframe(rows, backend=backend)
 
+    @_one_call_at_a_time
     def map(
         self,
         source_or_codes: str | CodeArg,
@@ -190,6 +249,7 @@ class Terminology:
             resolve_mode=resolve_mode,
         )
 
+    @_one_call_at_a_time
     def map_df(
         self,
         source_or_codes: str | CodeArg,
@@ -220,6 +280,7 @@ class Terminology:
             return _empty_codemapping_frame(backend)
         return to_dataframe(records, backend=backend)
 
+    @_one_call_at_a_time
     def hierarchy(
         self,
         source_or_codes: str | CodeArg,
@@ -239,17 +300,26 @@ class Terminology:
         """Traverse parents, children, ancestors, or descendants.
 
         ``include_retired=True`` includes retired/editorial-suppressed
-        concepts as walk targets (default active-only).
+        concepts as walk targets (default active-only). An ancestors walk
+        cut at ``max_depth`` is logged at WARNING.
         """
-        return get_code_relations(
-            _code_refs_from_args(source_or_codes, code)[0],
+        refs = _code_refs_from_args(source_or_codes, code)[0]
+        relations = get_code_relations(
+            refs,
             engine=self.engine,
             direction=direction,
             max_depth=max_depth,
             limit=limit,
             include_retired=include_retired,
         )
+        if normalize_hierarchy_direction(direction) == "ancestors":
+            # CR-007: the signal follows the walk, which accepts the aliases.
+            _warn_on_cut_ancestors(
+                refs, relations, self.engine, max_depth=max_depth, include_retired=include_retired,
+            )
+        return relations
 
+    @_one_call_at_a_time
     def hierarchy_df(
         self,
         source_or_codes: str | CodeArg,
@@ -283,6 +353,7 @@ class Terminology:
             return _empty_coderelation_frame(backend)
         return to_dataframe(records, backend=backend)
 
+    @_one_call_at_a_time
     def parents(
         self,
         source_or_codes: str | CodeArg,
@@ -301,6 +372,7 @@ class Terminology:
             include_retired=include_retired,
         )
 
+    @_one_call_at_a_time
     def children(
         self,
         source_or_codes: str | CodeArg,
@@ -319,6 +391,7 @@ class Terminology:
             include_retired=include_retired,
         )
 
+    @_one_call_at_a_time
     def ancestors(
         self,
         source_or_codes: str | CodeArg,
@@ -330,15 +403,23 @@ class Terminology:
         """Return ancestor relationships.
 
         ``include_retired=True`` includes retired/editorial-suppressed
-        concepts as walk targets (default active-only).
+        concepts as walk targets (default active-only). A walk cut at
+        ``max_depth`` is logged at WARNING: the list is then missing
+        ancestors of the deeper codes.
         """
-        return get_ancestors(
-            _code_refs_from_args(source_or_codes, code)[0],
+        refs = _code_refs_from_args(source_or_codes, code)[0]
+        relations = get_ancestors(
+            refs,
             engine=self.engine,
             max_depth=max_depth,
             include_retired=include_retired,
         )
+        _warn_on_cut_ancestors(
+            refs, relations, self.engine, max_depth=max_depth, include_retired=include_retired,
+        )
+        return relations
 
+    @_one_call_at_a_time
     def descendants(
         self,
         source_or_codes: str | CodeArg,
@@ -366,6 +447,7 @@ class Terminology:
             include_retired=include_retired,
         )
 
+    @_one_call_at_a_time
     def resolve(
         self,
         source_or_codes: str | CodeArg,
@@ -375,28 +457,18 @@ class Terminology:
     ):
         """Resolve active, obsolete, historical, and NDC inputs.
 
-        ``resolve_mode`` mirrors the lookup surface and
-        ``effective_code_refs`` semantics: ``active_only`` skips historical
-        resolution for non-NDC inputs (fast path), ``historical`` returns the
-        full resolution rows (input atom + replacement candidates),
-        ``resolve_current`` returns the resolved active replacement. Default
-        ``historical`` preserves prior single-call ``resolve()`` behavior.
+        ``resolve_mode`` (default ``historical``) selects what the rows
+        cover, per :func:`medterm4ds.services.resolution.resolve_codes`:
+        ``historical`` and ``resolve_current`` return the full resolution
+        row of every code (the current code is in ``resolved``);
+        ``active_only`` runs no replacement search — active codes answer
+        ``active``, every other code ``not_found``.
         """
-        from medterm4ds.services.resolution import effective_code_refs
         codes, single = _code_refs_from_args(source_or_codes, code)
-        _effective, rows = effective_code_refs(
-            codes, engine=self.engine, resolve_mode=resolve_mode
-        )
-        if rows is None:
-            # active_only fast-path for non-NDC inputs: still return
-            # CodeResolution objects so the surface stays shape-stable. For
-            # active codes, resolve_codes returns active_exact without
-            # invoking the replacement search; non-active codes fall through
-            # to the historical path (consistent with the active-only
-            # lookup behavior).
-            rows = resolve_codes(_effective, engine=self.engine)
+        rows = resolve_codes(codes, engine=self.engine, resolve_mode=resolve_mode)
         return rows[0] if single else rows
 
+    @_one_call_at_a_time
     def expand_url(self, url: str, *, count: int = 1000) -> list[CodeRef]:
         """Expand a FHIR fhir_vs URL to a list of descendant codes.
 
@@ -424,6 +496,7 @@ class Terminology:
                 result.append(CodeRef(source=source, code=str(c.get("code", ""))))
         return result
 
+    @_one_call_at_a_time
     def expand_intensional(
         self, value_set: dict, *, count: int = 1000,
     ) -> list[CodeRef]:
@@ -457,6 +530,7 @@ class Terminology:
                 result.append(CodeRef(source=source, code=str(c.get("code", ""))))
         return result
 
+    @_one_call_at_a_time
     def resolve_df(
         self,
         source_or_codes: str | CodeArg,
@@ -472,6 +546,7 @@ class Terminology:
         records = [rows] if not isinstance(rows, list) else rows
         return to_dataframe(_as_dicts(records), backend=backend)
 
+    @_one_call_at_a_time
     def optimize(
         self,
         source_or_codes: str | CodeArg,
@@ -492,6 +567,7 @@ class Terminology:
             include_codes=include_codes,
         )
 
+    @_one_call_at_a_time
     def search(
         self,
         query: str,
@@ -500,13 +576,21 @@ class Terminology:
         tty_filters: Sequence[str] | str | None = None,
         limit: int = 25,
         mode: str | None = None,
+        result_types: str | Sequence[str] | None = None,
     ):
         """Search active terminology names.
+
+        ``limit``: at most ``MAX_SEARCH_COUNT`` (``services.search``, 200)
+        rows; the service raises ``ValueError`` above it.
 
         If ``mode`` is specified ('lexical', 'semantic', 'hybrid', or
         'canonical'), uses the intelligent text-to-code search service
         (BM25 + SapBERT, or the canonical artifacts). If ``mode`` is None
-        (default), uses the legacy LIKE-based search.
+        (default), uses the legacy LIKE-based search. Any other ``mode``
+        string, blank included, is rejected by the service.
+        ``limit`` is at most ``MAX_SEARCH_COUNT`` (200,
+        ``medterm4ds.services.search``) in every mode; a larger value raises
+        ``ValueError``.
 
         ``tty_filters`` applies to that legacy search only: it matches atoms,
         while the intelligent modes match codes, so passing it with a
@@ -514,8 +598,12 @@ class Terminology:
         ``sources`` may be one name or any iterable of names; the search
         service rejects an explicitly empty value rather than widening it to
         every vocabulary.
+
+        ``result_types`` filters the intelligent modes service-side (one
+        name or several, as FHIR, MCP and the CLI accept); it applies to no
+        name search.
         """
-        if mode:
+        if mode is not None:
             from medterm4ds.services.search import search as search_service
 
             if tty_filters:
@@ -527,7 +615,16 @@ class Terminology:
             src_list = _as_source_list(sources)
             # QC-400: pass the engine so result displays are canonicalized to
             # the engine preferred term — same convention FHIR $search emits.
-            return search_service(query, mode=mode, sources=src_list, count=limit, engine=self.engine)
+            return search_service(
+                query, mode=mode, sources=src_list, count=limit, engine=self.engine,
+                result_types=result_types,
+            )
+        if result_types:
+            raise ValueError(
+                "result_types applies only to the intelligent modes (mode='lexical', "
+                "'semantic', 'hybrid' or 'canonical'); the default name search "
+                "matches atoms."
+            )
         return search_names(
             query,
             engine=self.engine,
@@ -536,6 +633,7 @@ class Terminology:
             limit=limit,
         )
 
+    @_one_call_at_a_time
     def search_df(
         self,
         query: str,
@@ -556,6 +654,7 @@ class Terminology:
             return _empty_name_search_frame(backend)
         return to_dataframe(_as_dicts(rows), backend=backend)
 
+    @_one_call_at_a_time
     def source_stats(
         self,
         sources: Sequence[str] | str | None = None,
@@ -563,6 +662,7 @@ class Terminology:
         """Return vocabulary inventory counts."""
         return get_source_stats(engine=self.engine, sources=sources)
 
+    @_one_call_at_a_time
     def source_stats_df(
         self,
         sources: Sequence[str] | str | None = None,
@@ -572,6 +672,7 @@ class Terminology:
         """Return vocabulary inventory counts as a DataFrame."""
         return to_dataframe(_as_dicts(self.source_stats(sources)), backend=backend)
 
+    @_one_call_at_a_time
     def sample_codes(
         self,
         sources: Sequence[str] | str | None = None,
@@ -581,6 +682,7 @@ class Terminology:
         """Sample active codes from one or more sources."""
         return sample_source_codes(engine=self.engine, sources=sources, per_source=per_source)
 
+    @_one_call_at_a_time
     def sample_codes_df(
         self,
         sources: Sequence[str] | str | None = None,
@@ -594,10 +696,12 @@ class Terminology:
             backend=backend,
         )
 
+    @_one_call_at_a_time
     def code_ttys(self, source_or_codes: str | CodeArg, code: CodeValueArg | None = None):
         """Return active atoms and TTYs for codes."""
         return get_code_ttys(_code_refs_from_args(source_or_codes, code)[0], engine=self.engine)
 
+    @_one_call_at_a_time
     def code_ttys_df(
         self,
         source_or_codes: str | CodeArg,
@@ -611,6 +715,7 @@ class Terminology:
             return _empty_codeinfo_frame(backend)
         return to_dataframe(_as_dicts(rows), backend=backend)
 
+    @_one_call_at_a_time
     def conceptmap(
         self,
         source_or_codes: str | CodeArg,
@@ -629,6 +734,7 @@ class Terminology:
             target_source=target_source,
         )
 
+    @_one_call_at_a_time
     def conceptmap_df(
         self,
         source_or_codes: str | CodeArg,
@@ -653,6 +759,7 @@ class Terminology:
             return _empty_conceptmap_frame(backend)
         return to_dataframe(rows, backend=backend)
 
+    @_one_call_at_a_time
     def mapping_conceptmap(
         self,
         source_or_codes: str | CodeArg,
@@ -677,6 +784,7 @@ class Terminology:
             include_target_descendants=include_target_descendants,
         )
 
+    @_one_call_at_a_time
     def mapping_conceptmap_df(
         self,
         source_or_codes: str | CodeArg,
@@ -980,8 +1088,36 @@ def _code_refs_from_args(
         # EV1501-2:: bytes/bytearray are Iterables of
         # ints, so they passed as "a sequence of codes" and were answered
         # with one not-found row per byte.
+        if isinstance(code, Mapping):
+            # EV5633-5: a mapping iterates as its keys, which read as one
+            # not-found code per key.
+            raise TypeError(
+                f"code must be a string or a sequence of strings, got "
+                f"{type(code).__name__} ({code!r})"
+            )
         if isinstance(code, Iterable) and not isinstance(code, (str, bytes, bytearray)):
-            return [CodeRef(source=source_or_codes, code=value) for value in code], False
+            # EV5645-3: one pass over the iterable. The old shape checked
+            # the items in one ``for`` and built the refs in a second
+            # comprehension, which (a) consumed a generator twice — the
+            # second pass saw an empty iterable and answered ``[]`` — and
+            # (b) never checked the item type, so ``[74863000]`` reached the
+            # service and ``[["x"]]`` became the code ``"['x']"``.
+            refs: list[CodeRef] = []
+            for value in code:
+                # EV5633-5: a mapping iterates as its keys, which read as
+                # one not-found code per key. CR-005: an int is coerced the
+                # way ``CodeRef`` coerces it (``208`` -> ``'208'``, the
+                # documented doctrine for a single code); ``bool`` is not,
+                # because ``isinstance(True, int)`` is True in Python.
+                if isinstance(value, int) and not isinstance(value, bool):
+                    value = str(value)
+                if not isinstance(value, str):
+                    raise TypeError(
+                        "code must be a string or a sequence of strings, got "
+                        f"{type(value).__name__} ({value!r})"
+                    )
+                refs.append(CodeRef(source=source_or_codes, code=value))
+            return refs, False
         if isinstance(code, (bytes, bytearray)):
             hint = "; decode bytes to str before passing them"
         else:
@@ -1000,9 +1136,7 @@ def _code_refs_from_args(
     try:
         codes = [_coerce_code_input(item) for item in source_or_codes]
     except TypeError as exc:
-        raise TypeError(
-            "Code inputs must be CodeRef objects or (source, code) tuples."
-        ) from exc
+        raise TypeError(str(exc)) from exc
     return codes, False
 
 
@@ -1035,11 +1169,42 @@ def _coerce_code_input(value: CodeInput) -> CodeRef:
                 f"({code!r}); pass code=\"{code}\" instead"
             )
         return CodeRef(source=source, code=code)
-    raise TypeError
+    raise TypeError(
+        f"Code inputs must be CodeRef objects or (source, code) "
+        f"tuples, got {type(value).__name__} ({value!r})"
+    )
 
 
 def _as_dicts(rows: Sequence[Any]) -> list[dict[str, Any]]:
     return [row.to_dict() if hasattr(row, "to_dict") else dict(row) for row in rows]
+
+
+logger = logging.getLogger(__name__)
+
+
+def _warn_on_cut_ancestors(
+    refs: Sequence[CodeRef],
+    relations: Sequence[CodeRelation],
+    engine: TerminologyEngine,
+    *,
+    max_depth: int,
+    include_retired: bool = False,
+) -> None:
+    """Log at WARNING when an ancestors walk of ``refs`` was cut (EV5640-3).
+
+    ``ancestors()`` and ``hierarchy()`` return a plain list, so a depth cut
+    has no place in the return value; the warning is the signal.
+    """
+    cut = seeds_with_ancestors_beyond(
+        refs, relations, engine=engine, max_depth=max_depth, include_retired=include_retired,
+    )
+    if cut:
+        logger.warning(
+            "The ancestors of %s were cut at max_depth=%d; more ancestors "
+            "lie beyond (raise max_depth).",
+            ", ".join(f"{ref.source}/{ref.code}" for ref in cut),
+            max_depth,
+        )
 
 
 def _missing_code_info(ref: CodeRef) -> dict[str, Any]:

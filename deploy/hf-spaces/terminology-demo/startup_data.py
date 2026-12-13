@@ -5,8 +5,10 @@ UI) win: if the files are already at their mount points this module does
 nothing. Otherwise it fetches them at container start into the Space's
 ephemeral /data — the licence-restricted lookup.duckdb from the PRIVATE
 dataset (fhir4ds/terminology-demo-data, token-gated; never baked into the
-public image or repo) and the public fhir4ds/terminology release via
-medterm4ds's own atomic downloader.
+public image or repo), the public fhir4ds/terminology release and the
+PRIVATE athena snapshot (fhir4ds/athena, read with the same token) via
+medterm4ds's own atomic downloaders. The first two are required; the
+athena snapshot is not (see ensure_data).
 """
 
 from __future__ import annotations
@@ -83,7 +85,30 @@ def ensure_athena_snapshot() -> None:
         raise RuntimeError(f"athena download finished but {base} incomplete")
 
 
+def ensure_athena_snapshot_when_possible() -> bool:
+    """Provision the athena snapshot, or log why it could not be done.
+
+    Log-and-continue on purpose: the snapshot lives in a private repo that
+    the Space reads with its own token, and a Space without that access
+    must still serve lookup, search and extract. Until the snapshot is
+    present the athena ConceptMap answers its no-data remedy (400), which
+    names the missing data. Returns True when the snapshot is present.
+    """
+    from medterm4ds.services.athena_snapshot import repo_id
+
+    try:
+        ensure_athena_snapshot()
+    except Exception as exc:
+        logger.error(
+            "athena snapshot not provisioned (%s: %s). The athena ConceptMap "
+            "answers its no-data remedy until this Space can read the private "
+            "repo %s.", type(exc).__name__, exc, repo_id(),
+        )
+        return False
+    return True
+
+
 def ensure_data() -> None:
     ensure_lookup_db()
     ensure_terminology_release()
-    ensure_athena_snapshot()
+    ensure_athena_snapshot_when_possible()

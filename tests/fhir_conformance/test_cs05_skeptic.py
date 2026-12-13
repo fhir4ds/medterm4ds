@@ -790,9 +790,11 @@ def test_s60_lookup_unknown_code_returns_operation_outcome(fhir_client):
     r = fhir_client.get(
         f"/fhir/CodeSystem/$lookup?system={SNOMED_URI}&code=NONEXISTENT_QA_999"
     )
-    assert r.status_code == 200
+    # MEDTE-5: an unknown code answers 400 + issue code not-found (was 200).
+    assert r.status_code == 400
     body = r.json()
     assert body.get("resourceType") == "OperationOutcome"
+    assert body["issue"][0]["code"] == "not-found"
 
 
 def test_s61_validate_code_unknown_code_returns_result_false(fhir_client):

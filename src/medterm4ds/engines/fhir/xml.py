@@ -48,14 +48,19 @@ from xml.sax.saxutils import escape
 # HTTP 200 + application/fhir+xml. Mirrors the control-char sanitizer
 # apps/fhir_api.py:_fhir_error applies to diagnostics. Found by QC-300
 # (EC-13 EDGE_CASE, HIGH).
-_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F]")
-
-
+#
+# EV5642-2 (MEDIUM): a lone surrogate (0xD800-0xDFFF) is not a character
+# either — it is one half of a UTF-16 pair, and JSON accepts it escaped.
+# The document rendered fine and then failed to encode as UTF-8, which
+# turned ``$lookup?_format=xml`` into a 500 text/plain. An astral character
+# is one code point above 0xFFFF in Python and is not in this range.
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF]")
 def _xml_escape(value: Any) -> str:
     """Escape a scalar value for safe inclusion as XML element text.
 
-    Strips XML-1.0-illegal control characters BEFORE entity escaping so
-    the output is always well-formed XML 1.0 (QC-300).
+    Strips XML-1.0-illegal control characters and lone surrogates BEFORE
+    entity escaping so the output is always well-formed, UTF-8-encodable
+    XML 1.0 (QC-300, EV5642-2).
     """
     return escape(
         _ILLEGAL_XML_CHARS_RE.sub("", str(value)),

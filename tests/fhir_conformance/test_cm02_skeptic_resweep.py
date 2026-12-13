@@ -946,15 +946,16 @@ def test_s72_translate_get_handler_does_NOT_use_targetCode_or_source():
     assert "source: str | None = Query" in src, (
         f"source Query declaration missing. Source:\n{src}"
     )
-    # The handler invokes _do_translate with only (engine, system, code, targetsystem).
+    # The handler invokes _do_translate with (engine, athena_views, system, code, targetsystem).
     # targetCode and source are NOT in the call signature.
     # c-fixbatch3: the call passes the effective target (either
-    # spelling); targetCode/source still not passed through.
+    # spelling); EV5664-1 passes the app's _athena_views(request);
+    # targetCode/source still not passed through.
     assert (
-        "_do_translate, _engine(request), system, actual_code, effective_target" in src
+        "_do_translate, _engine(request), _athena_views(request), system, actual_code, effective_target" in src
     ), (
         f"_do_translate call does NOT pass the effective target; "
-        f"expected (engine, system, actual_code, effective_target). Source:\n{src}"
+        f"expected (engine, athena_views, system, actual_code, effective_target). Source:\n{src}"
     )
 
 

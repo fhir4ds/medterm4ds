@@ -123,7 +123,7 @@ medterm4ds data export-conceptmap \
 ```
 
 - `--vocabularies` filters the load (default: SNOMED, RxNorm, RxNorm
-  Extension, LOINC, ICD-10-CM/PCS, CPT4, HCPCS, ATC); unknown ids
+  Extension, LOINC, ICD-10-CM/PCS, CPT4, HCPCS, ATC, NDC); unknown ids
   error loudly with the download's actual vocabulary list.
 - The licensing notice prints BEFORE any load and `--accept-licenses`
   records acceptance in the `athena_meta` provenance table. SNOMED CT
@@ -153,3 +153,38 @@ The `$subsumes` Athena fast path is opt-in
 the closure is 164x faster but includes OMOP tradename/ingredient
 relationships the isa-only UMLS walk excludes). Databases ingested
 before v0.0.6's athena-batch1 must re-run `data ingest-athena`.
+
+### Code to concept_id (v0.0.16+)
+
+`ConceptMap/$translate` with `url=urn:medterm4ds:athena-conceptmap` and
+`targetsystem=urn:athena:concept-id` answers for SNOMED CT, RxNorm, LOINC,
+ICD-10-CM, ICD-10-PCS, HCPCS, ATC, NDC, CVX, ICD-9-CM, ICD-9 Procedure and
+ICD-10 (WHO). Send the canonical system URI; aliases such as the HCPCS OID
+are accepted. ICD-9-CM and ICD-9 Procedure share one FHIR system
+(`http://hl7.org/fhir/sid/icd-9-cm`). A code carried by two concepts
+resolves to the standard concept, or else to the lowest concept id.
+
+The same answers are available without HTTP, one code at a time or as one
+Parquet file:
+
+```python
+from medterm4ds.services.athena import build_concept_map_parquet, translate_athena_concept
+
+terms = mt.connect("/path/to/db-with-athena.duckdb")
+
+# The one concept a code translates to; None for a code that is not there.
+translate_athena_concept(terms.engine.con, "http://hl7.org/fhir/sid/cvx", "141")
+
+# The whole map: one row per system and code (source_system_uri,
+# source_code, concept_id), sorted, zstd.
+build_concept_map_parquet(terms.engine.con, "athena_concept_map.parquet")
+```
+
+Both take any connection with the `athena_concept` table or view: the
+ingested tables, or the Parquet snapshot (`get_athena_snapshot().con`).
+The file holds the vocabularies above and no others; RxNorm Extension is
+left out because `$translate` leaves it out. The
+[terminology demo Space](https://huggingface.co/spaces/fhir4ds/terminology-demo-server)
+builds this file at start and serves it outside `/fhir`, as a bulk export:
+`GET /athena/concept-map` returns
+its descriptor and `GET /athena/concept-map/<release>.parquet` the file.

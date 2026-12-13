@@ -42,6 +42,19 @@ CANONICAL_FHIR_R4_URIS = {
     "CPT": "http://www.ama-assn.org/go/cpt",
     "HCPCS": "http://www.cms.gov/Medicare/Coding/HCPCSReleaseCodeSets",
     "CVX": "http://hl7.org/fhir/sid/cvx",
+    # EV5633-1: the systems the athena map translates from. Sources:
+    #   - ICD-9-CM: https://terminology.hl7.org/5.5.0/CodeSystem-ICD-9CM.html
+    #     ("Official URL: http://hl7.org/fhir/sid/icd-9-cm"; the internal
+    #     source is the UMLS SAB ICD9CM, which carries diagnoses and
+    #     procedures)
+    #   - ICD-10:    https://terminology.hl7.org/5.5.0/CodeSystem-icd10.html
+    #     ("Official URL: http://hl7.org/fhir/sid/icd-10"; the UMLS SAB ICD10,
+    #     distinct from ICD10CM)
+    #   - NDC:       https://terminology.hl7.org/5.5.0/CodeSystem-ndc.html
+    #     ("Official URL: http://hl7.org/fhir/sid/ndc")
+    "ICD9CM": "http://hl7.org/fhir/sid/icd-9-cm",
+    "ICD10": "http://hl7.org/fhir/sid/icd-10",
+    "NDC": "http://hl7.org/fhir/sid/ndc",
 }
 
 
@@ -142,10 +155,14 @@ def test_t05_lookup_resolves_canonical_hcpcs_uri(fhir_client):
         "/fhir/CodeSystem/$lookup",
         params={"system": canonical, "code": "NONEXISTENT_QA_PROBE"},
     )
-    # The code doesn't exist in the synthetic DB, so the response is 200
-    # OperationOutcome 'not-found' — but the system URI was accepted.
-    # A 400 here would mean the URI was rejected, indicating regression.
-    assert r.status_code == 200, (
+    # The code doesn't exist in the synthetic DB, so the response is 400
+    # OperationOutcome 'not-found' — the system URI was accepted. (MEDTE-5:
+    # was 200 with the same outcome.) An unrecognised URI would answer 400
+    # with issue code "processing" / "Unrecognized system URI".
+    assert r.status_code == 400, (
         f"$lookup with canonical HCPCS URI returned HTTP {r.status_code}; "
         f"the URI should be recognized. Body: {r.text}"
+    )
+    assert r.json()["issue"][0]["code"] == "not-found", (
+        f"the URI should be recognized, not rejected. Body: {r.text}"
     )

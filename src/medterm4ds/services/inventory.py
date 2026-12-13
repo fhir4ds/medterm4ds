@@ -5,19 +5,42 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 
 from medterm4ds.core.models import CodeRef
-from medterm4ds.core.normalize import DEFAULT_INVENTORY_SOURCES, normalize_source
+from medterm4ds.core.normalize import (
+    DEFAULT_INVENTORY_SOURCES,
+    normalize_source,
+    validate_source_sab,
+)
 
 __all__ = ["DEFAULT_INVENTORY_SOURCES", "normalize_sources", "sources_from_env"]
 
 def normalize_sources(sources: Sequence[str] | str | None) -> tuple[str, ...]:
-    """Normalize a source list or comma-separated source string."""
+    """Normalize a source list or comma-separated source string.
+
+    EV5658-1: every non-blank entry passes the canonical
+    ``validate_source_sab``. A startup inventory naming an unknown-form or
+    URI-form source (a blank one, or a wrong-typed entry, which used to be
+    read as the text of its value) used to open a server that reported
+    itself ready and answered not-found for every code. A blank entry in a
+    comma list names nothing and is skipped. An unknown but well-formed
+    SAB stays valid: it resolves to not-found on request surfaces.
+    """
     if sources is None:
         return DEFAULT_INVENTORY_SOURCES
     if isinstance(sources, str):
-        raw_sources = [part.strip() for part in sources.split(",")]
+        raw_sources: list[object] = sources.split(",")
     else:
-        raw_sources = [str(source).strip() for source in sources]
-    normalized = [normalize_source(source) for source in raw_sources if source]
+        raw_sources = list(sources)
+    normalized: list[str] = []
+    for source in raw_sources:
+        if isinstance(source, str) and not source.strip():
+            continue
+        if not isinstance(source, str):
+            # The same diagnostic validate_source_sab raises; the isinstance
+            # narrows the type for normalize_source below.
+            validate_source_sab(source)
+            raise AssertionError("unreachable")  # pragma: no cover
+        validate_source_sab(source)
+        normalized.append(normalize_source(source))
     return tuple(dict.fromkeys(normalized))
 
 
@@ -153,16 +176,16 @@ def iter_source_codes(
 
 
 def _has_prepared_best_atoms(con) -> bool:
-    try:
-        row = con.execute(
-            """
-            SELECT 1
-            FROM information_schema.tables
-            WHERE table_schema = 'mt4ds'
-              AND table_name = 'best_atoms'
-            LIMIT 1
-            """
-        ).fetchone()
-    except Exception:
-        return False
+    # EV5658-3: this probe used to catch every exception and answer False, so
+    # an interrupted, failed or closed connection silently moved the counts
+    # to mrconso. An absent table answers no row; nothing here needs a catch.
+    row = con.execute(
+        """
+        SELECT 1
+        FROM information_schema.tables
+        WHERE table_schema = 'mt4ds'
+          AND table_name = 'best_atoms'
+        LIMIT 1
+        """
+    ).fetchone()
     return bool(row)

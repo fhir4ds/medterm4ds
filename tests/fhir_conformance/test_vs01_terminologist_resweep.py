@@ -767,17 +767,19 @@ class TestLens4HCPCSURIDriftMetaPatternClosed:
             "/fhir/CodeSystem/$lookup",
             params={"system": HCPCS_CANONICAL_URI, "code": "G0008"},
         )
-        # Expected: 200 + OperationOutcome (not-found) per FHIR R4 §3.2.1.3
-        assert r.status_code == 200, (
-            f"Probe setup error: expected 200 + OperationOutcome; "
+        # MEDTE-5: an unknown code answers 400 + OperationOutcome with issue
+        # code not-found (was 200 with the same outcome).
+        assert r.status_code == 400, (
+            f"Probe setup error: expected 400 + OperationOutcome not-found; "
             f"got {r.status_code}"
         )
         body = r.json()
-        # The body should be an OperationOutcome (code not found)
-        assert body.get("resourceType") in ("OperationOutcome", "Parameters"), (
-            f"Probe setup: expected OperationOutcome or Parameters; "
+        # The body must be the not-found OperationOutcome (code not seeded)
+        assert body.get("resourceType") == "OperationOutcome", (
+            f"Probe setup: expected OperationOutcome; "
             f"got {body.get('resourceType')!r}"
         )
+        assert body["issue"][0]["code"] == "not-found"
 
 
 # =============================================================================

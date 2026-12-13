@@ -16,7 +16,10 @@ all three servers in lifespan with an anonymous
 
 from __future__ import annotations
 
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 
 
 def env_int(name: str, *, minimum: int | None = None) -> int | None:
@@ -40,6 +43,48 @@ def env_int(name: str, *, minimum: int | None = None) -> int | None:
         raise ValueError(
             f"environment variable {name} must be >= {minimum}, got {parsed!r}"
         )
+    return parsed
+
+
+def env_number(name: str, default: int | float, *, minimum: int | float | None = None,
+                maximum: int | float | None = None) -> int | float:
+    """Read ``name`` as a number of ``default``'s type (int or float).
+
+    For knobs read at import time (QC-16 / EV5652-1, the QA-066/067 rule):
+    a non-numeric or out-of-range value must not stop the package from
+    importing on every surface. It is reported at WARNING, naming the
+    variable, and the ``default`` is used. ``env_int`` stays strict for
+    values a server validates when it starts.
+    """
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    as_float = isinstance(default, float)
+    try:
+        parsed = float(value) if as_float else int(value)
+    except ValueError:
+        parsed = None
+    else:
+        # ``parsed != parsed`` is NaN, which float('nan') accepts.
+        if parsed != parsed:
+            parsed = None
+        elif minimum is not None and parsed < minimum:
+            parsed = None
+        elif maximum is not None and parsed > maximum:
+            parsed = None
+    if parsed is None:
+        bounds = ""
+        if minimum is not None and maximum is not None:
+            bounds = f" between {minimum} and {maximum}"
+        elif minimum is not None:
+            bounds = f" >= {minimum}"
+        elif maximum is not None:
+            bounds = f" <= {maximum}"
+        logger.warning(
+            "%s must be %s%s; got %r. Using the default %r.",
+            name, "a number" if as_float else "an integer", bounds, value, default,
+        )
+        return default
     return parsed
 
 
@@ -161,4 +206,4 @@ def resolve_device(explicit: str | None = None) -> str:
     return value
 
 
-__all__ = ["env_bool", "env_int", "env_str", "resolve_device"]
+__all__ = ["env_bool", "env_int", "env_number", "env_str", "resolve_device"]

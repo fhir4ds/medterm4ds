@@ -67,12 +67,14 @@ mt.get_code_relations(
     *,
     direction,
     max_depth=1,
+    limit=None,
+    include_retired=False,
 ) -> list[CodeRelation]
 
-mt.get_parents(codes, engine) -> list[CodeRelation]
-mt.get_children(codes, engine) -> list[CodeRelation]
-mt.get_ancestors(codes, engine, *, max_depth=5) -> list[CodeRelation]
-mt.get_descendants(codes, engine, *, max_depth=5) -> list[CodeRelation]
+mt.get_parents(codes, engine, *, include_retired=False) -> list[CodeRelation]
+mt.get_children(codes, engine, *, include_retired=False) -> list[CodeRelation]
+mt.get_ancestors(codes, engine, *, max_depth=5, include_retired=False) -> list[CodeRelation]
+mt.get_descendants(codes, engine, *, max_depth=5, limit=None, include_retired=False) -> list[CodeRelation]
 ```
 
 `direction` accepts `parents`, `children`, `ancestors`, and `descendants`.
@@ -80,7 +82,7 @@ mt.get_descendants(codes, engine, *, max_depth=5) -> list[CodeRelation]
 ## Resolution
 
 ```python
-mt.resolve_codes(codes, engine) -> list[CodeResolution]
+mt.resolve_codes(codes, engine, *, resolve_mode="historical") -> list[CodeResolution]
 ```
 
 Service functions that perform downstream work accept these resolution modes:

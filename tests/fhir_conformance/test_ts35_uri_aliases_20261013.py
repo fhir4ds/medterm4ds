@@ -104,11 +104,11 @@ class TestAL1VersionedUriRejected:
 class TestAL2UrnOidCoverage:
     """AL2 — OID addressing reaches only SNOMED+LOINC."""
 
-    @pytest.mark.parametrize("oid", [RXNORM_OID, "urn:oid:2.16.840.1.113883.6.3"])
+    @pytest.mark.parametrize("oid", [RXNORM_OID])
     def test_a20_uncovered_oids_400(self, fhir_client, oid):
-        """RXNORM/ICD-10-CM OIDs → 400 'Unrecognized' (their http
-        forms work — the map, not the engine, is the gap). Flip when
-        the oid map extends."""
+        """RXNORM OID → 400 'Unrecognized' (ICD-10 OID 2.16.840.1.113883.6.3
+        was added in EV5633-1 and moved to covered below). Flip when the
+        RxNorm OID extends."""
         r = fhir_client.get(
             "/fhir/CodeSystem/$lookup",
             params={"system": oid, "code": "x"},
@@ -122,9 +122,12 @@ class TestAL2UrnOidCoverage:
             "/fhir/CodeSystem/$lookup",
             params={"system": RXNORM_HTTP, "code": "x"},
         )
-        assert r.status_code == 200  # miss-encoded, not unrecognized
+        # MEDTE-5: a miss is 400 + issue code not-found (was 200);
+        # "processing" would mean the URI is unrecognized.
+        assert r.status_code == 400
+        assert r.json()["issue"][0]["code"] == "not-found"
 
-    @pytest.mark.parametrize("oid", [SNOMED_OID, LOINC_OID])
+    @pytest.mark.parametrize("oid", [SNOMED_OID, LOINC_OID, "urn:oid:2.16.840.1.113883.6.3"])
     def test_a22_covered_oids_ok(self, fhir_client, oid):
         """The two covered OIDs resolve (premise: the mechanism
         exists, coverage is partial)."""
@@ -132,7 +135,14 @@ class TestAL2UrnOidCoverage:
             "/fhir/CodeSystem/$lookup",
             params={"system": oid, "code": T2DM},
         )
-        assert r.status_code == 200
+        if oid != SNOMED_OID:
+            # MEDTE-5: T2DM is a SNOMED code, not a LOINC or ICD-10 code —
+            # the OID resolves (not "Unrecognized") and the miss answers
+            # 400 + not-found.
+            assert r.status_code == 400
+            assert r.json()["issue"][0]["code"] == "not-found"
+        else:
+            assert r.status_code == 200
 
 
 class TestAliasControls:

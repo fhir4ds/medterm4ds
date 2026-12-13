@@ -437,15 +437,21 @@ def test_t50_every_advertised_system_accepts_lookup(fhir_client):
     assert advertised_uris, "no supported-system extension entries"
     for uri in advertised_uris:
         # Probe with a sentinel code that's definitely not in the fixture.
-        # The conformant response is 200 (Parameters with `code: <sentinel>`,
-        # no `name` parameter) — NOT 400 'unrecognized system URI'.
+        # MEDTE-5: a recognized URI answers 400 with OperationOutcome issue
+        # code 'not-found' (was 200); 'processing' / "Unrecognized system
+        # URI" would mean the URI was rejected.
         lookup = fhir_client.get(
             "/fhir/CodeSystem/$lookup",
             params={"system": uri, "code": "PROBE_NOT_A_REAL_CODE_12345"},
         )
-        assert lookup.status_code == 200, (
-            f"advertised system URI {uri!r} rejected by $lookup with "
-            f"{lookup.status_code}: {lookup.text[:200]}. Advertising a system "
+        assert lookup.status_code == 400, (
+            f"advertised system URI {uri!r}: unexpected status "
+            f"{lookup.status_code}: {lookup.text[:200]}."
+        )
+        issue_code = lookup.json()["issue"][0]["code"]
+        assert issue_code == "not-found", (
+            f"advertised system URI {uri!r} rejected by $lookup with issue "
+            f"code {issue_code!r}: {lookup.text[:200]}. Advertising a system "
             f"that the operation layer rejects is clinical overpromise."
         )
 

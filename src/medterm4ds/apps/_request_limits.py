@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Awaitable, Callable, MutableMapping
 from typing import Any
 
@@ -16,6 +18,41 @@ MAX_REQUEST_BODY_BYTES = 10_000_000
 MAX_BATCH_ENTRIES = 1000
 
 JSON_MEDIA_TYPES = frozenset({"application/json", "application/fhir+json"})
+
+# A ``\uXXXX`` escape that names a surrogate. JSON text cannot carry a lone
+# surrogate any other way: bytes outside ASCII are UTF-8, which the JSON
+# parser rejects when invalid. Cheap prefilter over the raw bytes; a hit is
+# decided by parsing (see ``_has_lone_surrogate``), because the same bytes are
+# an escaped backslash followed by ``ud800`` or one half of a valid pair.
+_SURROGATE_ESCAPE = re.compile(rb"\\u[dD][89a-fA-F][0-9a-fA-F]{2}")
+
+
+def _has_lone_surrogate(value: Any) -> bool:
+    """True when a parsed JSON value holds a string with a lone surrogate."""
+    if isinstance(value, str):
+        return any(0xD800 <= ord(character) <= 0xDFFF for character in value)
+    if isinstance(value, dict):
+        # CR-008: a key is a string the server can be asked to write too.
+        return any(
+            _has_lone_surrogate(item) for item in (*value.keys(), *value.values())
+        )
+    if isinstance(value, list):
+        return any(_has_lone_surrogate(item) for item in value)
+    return False
+
+
+def body_holds_lone_surrogate(body: bytes) -> bool:
+    """True when ``body`` is a JSON document with a lone surrogate escape.
+
+    ``json.loads`` accepts ``"\\ud800"`` and yields a string that cannot be
+    encoded as UTF-8. Every string a client sends is looked up, logged or
+    written by something that encodes it, so it is refused at the boundary
+    instead of failing at whichever of those comes first.
+    """
+    if _SURROGATE_ESCAPE.search(body) is None:
+        return False
+    return _has_lone_surrogate(json.loads(body))
+
 
 UnreadableHandler = Callable[
     [MutableMapping[str, Any], Callable[[], Awaitable[dict[str, Any]]],
@@ -104,6 +141,23 @@ class RequestBodyGuard:
                 break
 
         body = b"".join(chunks)
+        # EV5660-1: a lone surrogate is a string the server cannot encode.
+        # Bytes that are not JSON are left to the application's own 422.
+        if _SURROGATE_ESCAPE.search(body) is not None:
+            try:
+                lone_surrogate = body_holds_lone_surrogate(body)
+            except (ValueError, RecursionError):
+                # Not readable as JSON here (or nested too deep): the
+                # application answers it with its own 422.
+                lone_surrogate = False
+            if lone_surrogate:
+                await self.on_unreadable(
+                    scope, receive, send, 400,
+                    "Request body holds a string with a lone Unicode surrogate "
+                    "escape (a code from U+D800 to U+DFFF that is not part of "
+                    "a pair); it is not a character and cannot be processed.",
+                )
+                return
         replayed = False
 
         async def replay() -> dict[str, Any]:
