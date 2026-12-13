@@ -197,6 +197,7 @@ def _local_latest_data_dir() -> Path | None:
 
 
 _TERM_CACHE: dict[tuple[str, str, str], object | None] = {}
+_TERM_RESOLVE_LOCK = threading.Lock()
 
 
 def _local_artifacts_present() -> bool:
@@ -261,35 +262,41 @@ def _resolve_terminology(download: bool = True):
     key = (str(root), _term.release(), space)
     if key in _TERM_CACHE:
         return _TERM_CACHE[key]  # type: ignore[return-value]
-    paths = _term.resolve(root, space_id=space)
-    # An explicitly pinned release is an operator contract: fetch it even
-    # when a servable local cache exists (which otherwise keeps serving in
-    # 'auto' mode until cache-refresh — the silent-fallthrough guard).
-    if (
-        paths is None
-        and download
-        and (_term.release_explicitly_pinned() or not _local_artifacts_present())
-    ):
-        try:
-            paths = _term.download(root, space_id=space)
-        except _term.TerminologyLayoutError:
-            raise
-        except Exception as exc:
-            if _LAYOUT_ENV == "terminology":
+    # CR-015: the lazy loads serialize on their own locks now, so two cold
+    # loaders can resolve the release together. An uncached key (which may
+    # download) is single-flight under this one lock.
+    with _TERM_RESOLVE_LOCK:
+        if key in _TERM_CACHE:
+            return _TERM_CACHE[key]  # type: ignore[return-value]
+        paths = _term.resolve(root, space_id=space)
+        # An explicitly pinned release is an operator contract: fetch it even
+        # when a servable local cache exists (which otherwise keeps serving in
+        # 'auto' mode until cache-refresh — the silent-fallthrough guard).
+        if (
+            paths is None
+            and download
+            and (_term.release_explicitly_pinned() or not _local_artifacts_present())
+        ):
+            try:
+                paths = _term.download(root, space_id=space)
+            except _term.TerminologyLayoutError:
                 raise
-            logger.warning(
-                "Terminology layout unavailable (%s); falling back to the "
-                "split/legacy artifacts.", exc,
-            )
-            paths = None
-    # EV03-QA-02 fix (2026-11-11 evolution): cache only RESOLVED paths. The
-    # prior `paths is not None or download` form cached None after one
-    # failed download=True attempt — one transient network blip permanently
-    # disabled the terminology layout for a long-running server (later
-    # calls hit the poisoned cache and never retried).
-    if paths is not None:
-        _TERM_CACHE[key] = paths
-    return paths
+            except Exception as exc:
+                if _LAYOUT_ENV == "terminology":
+                    raise
+                logger.warning(
+                    "Terminology layout unavailable (%s); falling back to the "
+                    "split/legacy artifacts.", exc,
+                )
+                paths = None
+        # EV03-QA-02 fix (2026-11-11 evolution): cache only RESOLVED paths. The
+        # prior `paths is not None or download` form cached None after one
+        # failed download=True attempt — one transient network blip permanently
+        # disabled the terminology layout for a long-running server (later
+        # calls hit the poisoned cache and never retried).
+        if paths is not None:
+            _TERM_CACHE[key] = paths
+        return paths
 
 
 def _maybe_log_legacy_deprecation() -> None:
@@ -311,6 +318,47 @@ def _maybe_log_legacy_deprecation() -> None:
 # is raised so clients learn their input was rejected.
 MAX_QUERY_CHARS = 1000
 
+# Upper bound on ``count`` at every search entry point (EV5648-3 / QC-16):
+# the service enforced only the lower bound, so one Python or MCP call with
+# count=2**31 enumerated the whole semantic index. The value is the FHIR
+# $search page cap; the route's ``Query(le=...)`` and POST parser read it
+# from here so the surfaces cannot drift apart again.
+MAX_SEARCH_COUNT = 200
+
+
+def _grade_concept_hit(score: float, query: str, surface: str) -> str:
+    """Grade of a concept-index row: by cosine, minus the acronym rule.
+
+    ``exact`` above 0.95, ``probable`` above 0.80, else ``possible``. CR-011
+    (QC-16 review 2): SapBERT is case-insensitive and the index carries
+    acronym synonyms as their own surfaces, so the common noun ``arm`` lands
+    on the surface ``ARM`` (Anorectal Manometry) at cosine 1.0. A hit whose
+    surface is nothing but an acronym is capped at ``possible`` unless the
+    query has an upper-case token, i.e. is typed as an acronym itself. One
+    helper for the single path and both batch sites, so they cannot drift.
+    """
+    if score <= 0.80:
+        return "possible"
+    if _acronym_surface_reached_by_lower_case(query, surface):
+        return "possible"
+    return "exact" if score > 0.95 else "probable"
+
+
+_ACRONYM_SURFACE = re.compile(r"[A-Z]{2,}\d*")
+
+
+def _acronym_surface_reached_by_lower_case(query: str, surface: str) -> bool:
+    """``surface`` is a bare acronym (``ARM``, ``ARMS``, ``CKD``) and ``query``
+    has no upper-case token. A surface that is not a bare acronym (``Upper arm
+    pain``, ``0.1 ML ...``) never triggers this; nor does a query typed as an
+    acronym (``RLL``, whose nearest surface may be another acronym)."""
+    if not _ACRONYM_SURFACE.fullmatch((surface or "").strip()):
+        return False
+    return not any(
+        len(token) >= 2 and token.isupper()
+        for token in re.findall(r"[A-Za-z\d]+", query)
+    )
+
 
 def _validate_query(query: Any) -> str:
     """Validate free-text query at the service boundary.
@@ -329,6 +377,15 @@ def _validate_query(query: Any) -> str:
         raise ValueError(
             f"query length {len(query)} exceeds max {MAX_QUERY_CHARS} chars."
         )
+    # EV5648-2 (QC-16): a lone UTF-16 surrogate is not encodable text; the
+    # SapBERT tokenizer failed on it with an unplaced TypeError (500 on POST
+    # $search). Reject it here, where every mode and surface validates.
+    for ch in query:
+        if 0xD800 <= ord(ch) <= 0xDFFF:
+            raise ValueError(
+                f"query contains a lone UTF-16 surrogate (U+{ord(ch):04X}) "
+                f"at position {query.index(ch)}; it is not encodable text"
+            )
     return query
 
 
@@ -340,6 +397,11 @@ def _validate_count(count: Any) -> int:
     """
     if not isinstance(count, int) or isinstance(count, bool) or count < 1:
         raise ValueError(f"count must be a positive integer, got {count!r}")
+    if count > MAX_SEARCH_COUNT:
+        raise ValueError(
+            f"count must be a positive integer at most {MAX_SEARCH_COUNT} "
+            f"(got {count}); page with a narrower query instead"
+        )
     return count
 
 
@@ -731,7 +793,17 @@ def _result_types_to_prefixes(result_types: str | list[str] | None) -> set[str]:
     """
     if result_types is None:
         return set()
-    types = [result_types] if isinstance(result_types, str) else list(result_types)
+    if isinstance(result_types, str):
+        types = [result_types]
+    elif isinstance(result_types, (list, tuple, set, frozenset)):
+        types = list(result_types)
+    else:
+        # EV5651-4 (QC-16): a bare int failed here with an unnamed
+        # "'int' object is not iterable" (extract(result_types=42)).
+        raise TypeError(
+            "result_types must be a string or a list of strings, got "
+            f"{type(result_types).__name__}."
+        )
     prefixes: set[str] = set()
     for t in types:
         # EV1521 (QC-07): a non-string entry is a value no mode knows —
@@ -1097,9 +1169,16 @@ class SearchService:
         self._bm25_indexes: dict[str, dict] = {}
         self._semantic_engine = None
         self._bm25_loaded = False
-        # Lazy-load lock (FHIR4-22): the check-then-load lazy init must not
+        # Lazy-load locks (FHIR4-22): the check-then-load lazy init must not
         # race across threads (double BM25 load / dict swap under readers).
-        self._ensure_lock = threading.Lock()
+        # One lock per resource (CR-015, QC-16 review 2): under a single lock
+        # a warm ~1 ms lexical call waited behind another thread's cold
+        # SapBERT or concept-index load (16 s measured). No locked body
+        # acquires another of these, and each writes only its own state.
+        self._bm25_lock = threading.Lock()
+        self._canonical_lock = threading.Lock()
+        self._concepts_lock = threading.Lock()
+        self._semantic_lock = threading.Lock()
         self._canonical_loaded = False
         self._canonical_by_id: dict[str, dict] = {}
         self._group_terms: dict[str, dict] = {}
@@ -1190,7 +1269,7 @@ class SearchService:
     def _ensure_bm25(self) -> None:
         if self._bm25_loaded:
             return
-        with self._ensure_lock:
+        with self._bm25_lock:
             self._ensure_bm25_locked()
 
     def _ensure_bm25_locked(self) -> None:
@@ -1325,13 +1404,13 @@ class SearchService:
         return str(self._model_dir), None
 
     def _ensure_semantic(self):
-        # Double-checked under the same lock as the BM25 and canonical loads:
-        # a plain check-then-set let callers that arrive together each build
+        # Double-checked under the semantic lock (it shared one lock with the
+        # BM25 and canonical loads until CR-015): a plain check-then-set let callers that arrive together each build
         # an engine (and each load SapBERT into it), with the last writer's
         # engine surviving.
         if self._semantic_engine is not None:
             return self._semantic_engine
-        with self._ensure_lock:
+        with self._semantic_lock:
             if self._semantic_engine is not None:
                 return self._semantic_engine
             model_dir, index_dir = self._resolve_semantic_layouts()
@@ -1392,7 +1471,7 @@ class SearchService:
     def _ensure_canonical(self) -> None:
         if self._canonical_loaded:
             return
-        with self._ensure_lock:
+        with self._canonical_lock:
             self._ensure_canonical_locked()
 
     def _ensure_canonical_locked(self) -> None:
@@ -1749,6 +1828,18 @@ class SearchService:
         """Lazy-load canonical concept FAISS index + metadata (Option C-B)."""
         if self._concepts_loaded:
             return
+        with self._concepts_lock:
+            self._ensure_concepts_locked()
+
+    def _ensure_concepts_locked(self):
+        """Body of ``_ensure_concepts``; the caller holds ``_concepts_lock``.
+
+        EV5649-2 (QC-16): the plain check-then-load let 8 callers that
+        arrived together read the index 14 times. Re-checked under the lock
+        like the BM25, canonical and semantic loads (EV1531-1).
+        """
+        if self._concepts_loaded:
+            return
         index_path = self._concepts_index_path
         meta_path = self._concepts_meta_path
         if not self._paths_pinned:
@@ -2052,7 +2143,7 @@ class SearchService:
                 anchor_code=anchor_code,
                 patient_friendly_name=primary_name,
                 score=float(score),
-                match_grade="exact" if score > 0.95 else "probable" if score > 0.80 else "possible",
+                match_grade=_grade_concept_hit(score, query, meta_name),
                 matched_via_code=f"concept:{anchor_code}",
                 matched_via_display=meta_name,
                 total_member_count=self._total_member_count(vset, m),
@@ -2108,7 +2199,9 @@ class SearchService:
         engine._ensure_loaded()
 
         # Find SNOMED candidate codes for the query
-        sem_results = self.semantic(query, sources=['SNOMEDCT_US'], count=max(count * 3, 10))
+        sem_results = self._semantic_impl(
+            query, self._categories(['SNOMEDCT_US'], None),
+            sources=['SNOMEDCT_US'], count=max(count * 3, 10))
         if not sem_results:
             return []
         # QC-148: confidence floor on the semantic seed. The direct concept
@@ -2147,15 +2240,22 @@ class SearchService:
                 "fallback for semantic queries."
             )
             return []
-        try:
-            # Size the pool this library opens when the operator opted in
-            # (MEDTERM4DS_NATIVE_THREADS); None leaves DuckDB's default.
-            from medterm4ds.core.runtime import duckdb_thread_config
+        # Size the pool this library opens when the operator opted in
+        # (MEDTERM4DS_NATIVE_THREADS); without the pin the keyword is
+        # omitted entirely — duckdb 1.5.3 rejects ``config=None`` with a
+        # TypeError (EV5649-3 / EV5651-3), which used to disable this
+        # fallback wherever MEDTERM4DS_DB was set.
+        from medterm4ds.core.runtime import duckdb_thread_config
 
-            con = duckdb.connect(
-                db_path, read_only=True, config=duckdb_thread_config()
-            )
-        except Exception as exc:
+        connect_kwargs: dict[str, Any] = {"read_only": True}
+        thread_config = duckdb_thread_config()
+        if thread_config is not None:
+            connect_kwargs["config"] = thread_config
+        try:
+            con = duckdb.connect(db_path, **connect_kwargs)
+        except duckdb.Error as exc:
+            # Operational only (missing file, locked, not a database). A
+            # programming error is not caught here: it propagates.
             logger.warning(
                 "Ancestor fallback disabled: cannot open UMLS DB at %s "
                 "(%s: %s). Set MEDTERM4DS_UMLS_DB to a valid DuckDB file "
@@ -2283,7 +2383,8 @@ class SearchService:
         ~100ms total for the embedding step.
 
         Does NOT apply source or result_type filtering — caller post-filters
-        per query. Over-fetches (count*3) to leave room for post-filtering.
+        per query. Over-fetches (count*3) to leave room for post-filtering. ``count`` is at most ``MAX_SEARCH_COUNT`` (200); a larger value raises
+        ``ValueError``.
         """
         _validate_count(count)
         for q in queries:
@@ -2369,7 +2470,7 @@ class SearchService:
                         anchor_code=anchor_code,
                         patient_friendly_name=vset.get("patient_friendly_name") or meta_name,
                         score=float(score),
-                        match_grade="exact" if score > 0.95 else "probable" if score > 0.80 else "possible",
+                        match_grade=_grade_concept_hit(score, query, meta_name),
                         matched_via_code=f"concept:{anchor_code}",
                         matched_via_display=meta_name,
                         total_member_count=self._total_member_count(vset, m),
@@ -2415,7 +2516,7 @@ class SearchService:
                     anchor_code=anchor_code,
                     patient_friendly_name=primary_name,
                     score=float(score),
-                    match_grade="exact" if score > 0.95 else "probable" if score > 0.80 else "possible",
+                    match_grade=_grade_concept_hit(score, query, meta_name),
                     matched_via_code=f"concept:{anchor_code}",
                     matched_via_display=meta_name,
                     total_member_count=self._total_member_count(vset, m),
@@ -2460,6 +2561,8 @@ class SearchService:
         sources : list[str] | None
             Code-system filter (RXNORM, ATC, LOINC, SNOMEDCT_US, CPT, CVX).
             AND-composed with result_types if both are set.
+        count : int
+            At most MAX_SEARCH_COUNT (200); a larger value raises ValueError.
         """
         _validate_query(query)
         _validate_count(count)
@@ -2525,11 +2628,13 @@ class SearchService:
         # Fallback: old pipeline — ONLY used when concept index file is missing
         # (e.g. fresh install before build_canonical_concept_index.py has run).
         # Retrieve candidate code results using sub_mode ('semantic', 'hybrid', or 'lexical')
-        raw_results = self.search(query, mode=sub_mode, sources=sources, count=max(count * 5, 50))
+        raw_results = self._search_impl(query, mode=sub_mode, sources=sources, count=max(count * 5, 50))
 
         # If sub_mode returned fewer candidates, fall back to semantic search for rich semantic recall
         if len(raw_results) < count and sub_mode != "semantic":
-            sem_results = self.semantic(query, sources=sources, count=max(count * 5, 50))
+            sem_results = self._semantic_impl(
+                query, self._categories(sources, None), sources=sources,
+                count=max(count * 5, 50))
             seen_code_pairs = {(r.source, r.code) for r in raw_results}
             for sr in sem_results:
                 if (sr.source, sr.code) not in seen_code_pairs:
@@ -2575,14 +2680,28 @@ class SearchService:
         ``result_types`` restricts which category indexes are searched
         (see ``_restrict_categories``) so ``count`` caps the FILTERED set —
         the service-side replacement for the CLI's former post-truncation
-        client filter.
+        client filter. ``count`` is at most ``MAX_SEARCH_COUNT`` (200); a larger value raises
+        ``ValueError``.
         """
         _validate_query(query)
         _validate_count(count)
-        self._ensure_bm25()
         categories = self._restrict_categories(
             self._resolve_categories(sources), result_types
         )
+        return self._lexical_impl(query, categories, sources=sources, count=count)
+
+    def _lexical_impl(
+        self,
+        query: str,
+        categories: list[str],
+        *,
+        sources: list[str] | None = None,
+        count: int = 20,
+    ) -> list[SearchResult]:
+        """``lexical`` for an already-resolved category list and an
+        unbounded ``count``: hybrid and the canonical fallback over-fetch
+        through here with several times the page size."""
+        self._ensure_bm25()
         if not categories:
             return []
         # QC-329: fold accents + split on non-alphanumerics so accented
@@ -2949,16 +3068,38 @@ class SearchService:
         ``result_types`` restricts which category indexes are searched
         (see ``_restrict_categories``); an empty intersection returns []
         WITHOUT calling the engine — ``SemanticSearchEngine.search`` treats
-        an empty categories list as "search all".
+        an empty categories list as "search all". ``count`` is at most ``MAX_SEARCH_COUNT`` (200); a larger value raises
+        ``ValueError``.
         """
         _validate_query(query)
         _validate_count(count)
-        engine = self._ensure_semantic()
         categories = self._restrict_categories(
             self._resolve_categories(sources), result_types
         )
         if not categories:
             return []
+        return self._semantic_impl(query, categories, sources=sources, count=count)
+
+    def _categories(
+        self, sources: list[str] | None, result_types: str | list[str] | None
+    ) -> list[str]:
+        """Category indexes for the unbounded bodies (their callers validated)."""
+        return self._restrict_categories(
+            self._resolve_categories(sources), result_types
+        )
+
+    def _semantic_impl(
+        self,
+        query: str,
+        categories: list[str],
+        *,
+        sources: list[str] | None = None,
+        count: int = 20,
+    ) -> list[SearchResult]:
+        """``semantic`` for an already-resolved category list and an
+        unbounded ``count``: the ancestor fallback and the old canonical
+        pipeline over-fetch through here with several times the page size."""
+        engine = self._ensure_semantic()
         # Over-fetch when filtering by source so we still have `count` results
         # after the source filter drops cross-source hits (e.g., ICD-10 codes
         # that share a name with a SNOMED concept).
@@ -3033,7 +3174,8 @@ class SearchService:
         underlying value (cosine when the semantic system saw the row,
         else normalized BM25) so wire consumers see [0,1] confidences.
 
-        ``result_types`` restricts the categories searched (both systems).
+        ``result_types`` restricts the categories searched (both systems). ``count`` is at most ``MAX_SEARCH_COUNT`` (200); a larger value raises
+        ``ValueError``.
         """
         _validate_query(query)
         _validate_count(count)
@@ -3047,10 +3189,7 @@ class SearchService:
 
         depth = max(HYBRID_CANDIDATE_DEPTH, count)
         bm25_results = self.lexical(
-            query,
-            sources=sources,
-            count=depth,
-            result_types=result_types,
+            query, sources=sources, count=depth, result_types=result_types
         )
         sem_raw = engine.search(query, categories=categories, top_k=depth)
 
@@ -3148,8 +3287,27 @@ class SearchService:
         (``_restrict_categories``). In both cases ``count`` caps the
         FILTERED result set — callers must not truncate before filtering.
         Legacy modes accept only SEARCH_CATEGORIES values; any other name,
-        including a canonical-only one such as "symptom", raises ``ValueError``.
+        including a canonical-only one such as "symptom", raises ``ValueError``. ``count`` is at most ``MAX_SEARCH_COUNT`` (200); a larger value raises
+        ``ValueError``.
         """
+        _validate_query(query)
+        _validate_count(count)
+        return self._search_impl(
+            query, mode=mode, sources=sources, count=count, engine=engine,
+            result_types=result_types,
+        )
+
+    def _search_impl(
+        self,
+        query: str,
+        *,
+        mode: str,
+        sources: list[str] | None,
+        count: int,
+        engine=None,
+        result_types: str | list[str] | None = None,
+    ):
+        """``search`` without the boundary checks (the dispatch only)."""
         if mode == "canonical":
             # Canonical results carry the anchor's patient_friendly_name by
             # design — no preferred-term canonicalization applies.
@@ -3157,12 +3315,12 @@ class SearchService:
                 query, result_types=result_types, sources=sources, count=count
             )
         if mode == "lexical":
-            results = self.lexical(
-                query, sources=sources, count=count, result_types=result_types
+            results = self._lexical_impl(
+                query, self._categories(sources, result_types), sources=sources, count=count
             )
         elif mode == "semantic":
-            results = self.semantic(
-                query, sources=sources, count=count, result_types=result_types
+            results = self._semantic_impl(
+                query, self._categories(sources, result_types), sources=sources, count=count
             )
         elif mode == "hybrid":
             results = self.hybrid(
@@ -3194,18 +3352,23 @@ _SYSTEM_LABELS_REVERSE: dict[str, str] = {
 
 # Singleton
 _service: SearchService | None = None
+_service_lock = threading.Lock()
 
 
 def get_search_service() -> SearchService:
     global _service
     if _service is None:
-        _service = SearchService(
+        # EV5649-2 (QC-16): plain check-then-set built one SearchService per
+        # caller that arrived together, each with its own lazy model stack.
+        with _service_lock:
+            if _service is None:
+                _service = SearchService(
             search_index_dir=env_pin("MEDTERM4DS_SEARCH_INDEX_DIR"),
             embedding_model_dir=env_pin("MEDTERM4DS_EMBEDDING_MODEL_DIR"),
             canonical_path=env_str("MEDTERM4DS_CANONICAL_PATH", DEFAULT_CANONICAL_VALUE_SETS_PATH),
             canonical_concepts_index=env_str("MEDTERM4DS_CANONICAL_INDEX", DEFAULT_CANONICAL_CONCEPTS_INDEX),
-            canonical_concepts_meta=env_str("MEDTERM4DS_CANONICAL_META", DEFAULT_CANONICAL_CONCEPTS_META),
-        )
+                    canonical_concepts_meta=env_str("MEDTERM4DS_CANONICAL_META", DEFAULT_CANONICAL_CONCEPTS_META),
+                )
     return _service
 
 
@@ -3260,7 +3423,8 @@ def search(
     query : Free text to search for (e.g., "high blood sugar").
     mode : 'lexical' (BM25, ~1ms), 'semantic' (SapBERT, ~100ms), or 'hybrid' (RRF union fusion of both systems, AMUX-46).
     sources : Restrict to specific source systems (e.g., ["SNOMEDCT_US"]). None = all.
-    count : Maximum results to return.
+    count : Maximum results to return. At most MAX_SEARCH_COUNT (200); a
+        larger value raises ValueError.
     engine : Optional terminology engine. When provided, legacy-mode result
         displays are canonicalized to the engine preferred term (QC-400) so
         all surfaces emit one display convention for the same result.

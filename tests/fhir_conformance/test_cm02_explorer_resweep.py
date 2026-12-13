@@ -1257,7 +1257,11 @@ def test_e90_translate_get_handler_calls_do_translate(fhir_client):
     """
     src = _get_func_source(_FHIR_API_PATH, "translate_get")
     assert "_do_translate" in src, "translate_get must call _do_translate"
-    assert "_run_db" in src, "translate_get must use _run_db"
+    # QC-16 EV5663-6: the handlers go through `_run_lane`, the one funnel
+    # that wraps `_run_db` (503 while starting or stopping).
+    assert "_run_db" in src or "_run_lane" in src, (
+        "translate_get must use _run_db or its lane funnel _run_lane"
+    )
 
 
 def test_e91_translate_post_handler_calls_extract_translate_params(fhir_client):

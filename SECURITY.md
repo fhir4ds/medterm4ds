@@ -22,9 +22,14 @@ are designed as **local-only multi-process sidecars**:
   `MAX_CODES_PER_REQUEST = 10_000`. A single misbehaving local client cannot
   lock the read-only DuckDB connection with a 100k-code POST.
 - **Request body cap**: the REST facade and the FHIR server refuse a request
-  body over 10 MB (`MAX_REQUEST_BODY_BYTES`, 413) and a body of a media type
-  they do not read (415) before parsing it. A FHIR batch Bundle is processed
+  body over 10 MB (`MAX_REQUEST_BODY_BYTES`, 413), a body of a media type
+  they do not read (415), and JSON strings containing lone surrogate escapes
+  (400) before parsing or reaching DuckDB. A FHIR batch Bundle is processed
   up to 1,000 entries (413 above that).
+- **Result and depth caps**: search `count`/`limit` is capped at
+  `MAX_SEARCH_COUNT = 200` across Python, CLI, MCP and FHIR; patient-friendly
+  `max_depth` is capped at `MAX_PATIENT_FRIENDLY_DEPTH = 5` across Python,
+  CLI, MCP and REST.
 - **Query length cap**: `search_names` rejects queries >256 characters at both
   the service layer (`services.discovery`) and the API model.
 - **`/health` is sanitized**: returns readiness, sources, memory profile, and
