@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from medterm4ds.domains import evidence as evidence_domain
 from medterm4ds.domains import terminology as terminology_domain
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.outputs import render_output
+from medterm4ds.outputs.render import validate_output_format
 from medterm4ds.services.conceptmap import get_concept_map
 from medterm4ds.services.discovery import (
     get_code_ttys,
@@ -29,6 +31,7 @@ from medterm4ds.services.hierarchy import (
     get_code_relations,
     get_descendants_bfs,
     normalize_hierarchy_direction,
+    seeds_with_ancestors_beyond,
 )
 from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, sources_from_env
 from medterm4ds.services.lookup import get_code_infos
@@ -92,14 +95,25 @@ class McpRuntime:
         self.con = None
         self.engine: LocalDuckDBEngine | None = None
         self.db_executor: ThreadPoolExecutor | None = None
+        self._open_lock = threading.Lock()
 
     @property
     def ready(self) -> bool:
         return self.engine is not None
 
     def open(self) -> None:
+        """Open once. Checked again under a lock (EV5663-5): two threads
+        that called it together each opened a connection and ``close()``
+        closed one of them."""
         if self.ready:
             return
+        with self._open_lock:
+            if self.ready:
+                return
+            self._open()
+
+    def _open(self) -> None:
+        # The caller holds ``_open_lock``.
         # EV08-SKEPTIC-2 (LOW): ``exists()`` passes for directories — a
         # directory (or any non-regular path) as MEDTERM4DS_DB leaked a raw
         # duckdb.IOException from connect(). Named remedy instead (BL2/AF2
@@ -339,15 +353,10 @@ class McpRuntime:
         resolve_mode: str = "historical",
         output_format: str = "dict",
     ) -> dict[str, Any] | str:
-        from medterm4ds.services.resolution import effective_code_refs
         refs = build_code_refs(codes, sources)
-        _effective, results = effective_code_refs(
+        results = resolve_codes(
             refs, engine=self._engine(), resolve_mode=resolve_mode
         )
-        if results is None:
-            # active_only fast-path for non-NDC inputs — still return
-            # CodeResolution rows for shape-stability.
-            results = resolve_codes(_effective, engine=self._engine())
         payload = {"results": [result.to_dict() for result in results]}
         # QC-364 (MEDIUM): render ALL rows in table mode, matching the CLI
         # table for the same query (render_table direct call in the CLI is
@@ -566,9 +575,16 @@ class McpRuntime:
         # therefore every DB-backed tool) indefinitely. Route through the
         # layer-bounded BFS (the same contract FHIR $expand uses) with a
         # result cap. Ancestors walk upward and stay small, so only the
-        # descendants direction needs the rerouting.
-        if normalize_hierarchy_direction(direction) == "descendants":
+        # descendants direction needs the rerouting. Both carry a
+        # "truncated" signal (EV5640-3: the ancestors walk was cut at
+        # max_depth without one).
+        normalized = normalize_hierarchy_direction(direction)
+        if normalized == "descendants":
             return self._descendants_bounded(
+                refs, max_depth=max_depth, limit=limit, include_retired=include_retired,
+            )
+        if normalized == "ancestors":
+            return self._ancestors_signalled(
                 refs, max_depth=max_depth, limit=limit, include_retired=include_retired,
             )
         relations = get_code_relations(
@@ -665,6 +681,10 @@ class McpRuntime:
         # flat" — a parameter that does not exist on this surface.
         if rule_format not in {"compact", "flat"}:
             raise ValueError("rule_format must be compact or flat")
+        # EV5655 (recorded, not filed): the render format was refused only
+        # after the whole optimize had run (1.8 s on ICD10CM, far longer on
+        # SNOMED/LNC). Validate it before the query, like rule_format.
+        validate_output_format(output_format)
         result = optimize_codes(
             [CodeRef(source=source, code=code) for code in codes],
             engine=self._engine(),
@@ -738,6 +758,42 @@ class McpRuntime:
         return self._descendants_bounded(
             refs, max_depth=max_depth, limit=limit, include_retired=include_retired,
         )
+
+    def _ancestors_signalled(
+        self,
+        refs: Sequence[CodeRef],
+        *,
+        max_depth: int,
+        limit: int | None = None,
+        include_retired: bool = False,
+    ) -> dict[str, Any]:
+        """Ancestor walk with a truncation signal (EV5640-3).
+
+        ``{"results", "truncated"}`` like ``_descendants_bounded``: True when
+        ancestors lie beyond ``max_depth``, or beyond the row cap. One row
+        past the cap is fetched so a walk that ends exactly at the cap is
+        not flagged (the CR-055 rule).
+        """
+        relations = get_code_relations(
+            refs,
+            engine=self._engine(),
+            direction="ancestors",
+            max_depth=max_depth,
+            limit=limit + 1 if limit is not None else None,
+            include_retired=include_retired,
+        )
+        truncated = limit is not None and len(relations) > limit
+        if truncated:
+            relations = relations[:limit]
+        if seeds_with_ancestors_beyond(
+            refs, relations, engine=self._engine(),
+            max_depth=max_depth, include_retired=include_retired,
+        ):
+            truncated = True
+        return {
+            "results": [relation.to_dict() for relation in relations],
+            "truncated": truncated,
+        }
 
     def _descendants_bounded(
         self,
@@ -1091,7 +1147,11 @@ def create_mcp_server(
         # The former post-filter ran AFTER the service truncated to count and
         # silently discarded the non-matching truncated slots — the same
         # filter-then-limit bug the CLI had.
-        requested = list(result_types or [])
+        # EV5650-1 (QC-16): the service matches result types case- and
+        # space-insensitively ('LAB' and ' Lab ' are 'lab', as FHIR and
+        # Python accept); normalise here so the adapter drops nothing the
+        # service would have kept.
+        requested = [t.strip().lower() for t in (result_types or [])]
         forwarded: list[str] | None = None
         if requested:
             if mode != "canonical":
@@ -1109,6 +1169,15 @@ def create_mcp_server(
                 # canonical() raises ValueError on unknown types; forwarding
                 # only the matchable subset keeps the empty-result contract.
                 forwarded = [t for t in requested if t in CANONICAL_RESULT_TYPES]
+                # The service would raise on these; the empty-result contract
+                # keeps them out, but not silently.
+                unknown = [t for t in requested if t not in CANONICAL_RESULT_TYPES]
+                if unknown:
+                    warnings.append(
+                        f"result_types values {unknown} are not canonical "
+                        f"result types ({', '.join(CANONICAL_RESULT_TYPES)}); "
+                        "they matched no results."
+                    )
             if not forwarded:
                 # Nothing can match — skip the (expensive) service call.
                 payload: dict[str, Any] = {"results": []}
@@ -1328,7 +1397,9 @@ def create_mcp_server(
 
         Descendant requests are layer-bounded (BFS) with a per-code result
         cap (default 1000); the response carries "truncated": true when more
-        descendants existed beyond the cap or the depth limit.
+        descendants existed beyond the cap or the depth limit. Ancestor
+        requests carry the same key, true when ancestors lie beyond
+        max_depth or the cap.
 
         include_retired: include retired/editorial-suppressed concepts as
         walk targets (default active-only)."""
@@ -1403,6 +1474,9 @@ def create_mcp_server(
         include_retired: bool = False,
     ) -> dict[str, Any]:
         """Return ancestor relationships for clinical codes.
+
+        The response carries "truncated": true when ancestors lie beyond
+        max_depth or the 1000-row cap.
 
         include_retired: include retired/editorial-suppressed concepts as
         walk targets (default active-only)."""

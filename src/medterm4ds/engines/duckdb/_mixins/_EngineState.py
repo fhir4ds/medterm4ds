@@ -9,6 +9,7 @@ from pathlib import Path
 import duckdb
 
 from medterm4ds.core.config import LocalDuckDBConfig
+from medterm4ds.core.display import join_limited
 from medterm4ds.core.normalize import DEFAULT_INVENTORY_SOURCES, normalize_source
 from medterm4ds.core.sql import chunks, sql_literal
 from medterm4ds.engines.duckdb._engine_base import *  # noqa: F401,F403
@@ -134,6 +135,27 @@ class _EngineState:
 
         catalog = self._base_catalog_name()
         base_conso = f'"{catalog}".main.mrconso'
+        placeholders_req = ",".join(["?"] * len(requested))
+        # EV5658-1: a source name can be well-formed and still name nothing
+        # this database holds (a typo, an unlicensed source). The shadow would
+        # be empty and every later lookup would answer not-found from a server
+        # that reports itself ready. Fail at the one place every surface
+        # opens its inventory. Some requested sources missing is allowed: the
+        # default inventory lists sources a licensed subset may not carry.
+        present = {
+            str(row[0])
+            for row in self.con.execute(
+                f"SELECT DISTINCT SAB FROM {base_conso} WHERE SAB IN ({placeholders_req})",
+                list(requested),
+            ).fetchall()
+        }
+        missing = [source for source in requested if source not in present]
+        if not present:
+            raise ValueError(
+                "none of the requested sources is in this database: "
+                + join_limited(missing, repr_values=True)
+                + "; check MEDTERM4DS_SOURCES / --sources against the loaded release"
+            )
         base_rel = f'"{catalog}".main.mrrel'
         relevant_sources = tuple(_dedupe([*requested, "MEDLINEPLUS", "CHV"]))
         placeholders = ",".join(["?"] * len(relevant_sources))

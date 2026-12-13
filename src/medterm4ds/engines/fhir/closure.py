@@ -6,9 +6,9 @@ and descendants (via existing hierarchy services) and records which concepts
 subsume which. Subsequent subsumption checks are O(1) dict lookups instead
 of O(depth) hierarchy walks.
 
-The closure tables are in-memory (lost on server restart). Clients should
-re-initialize on each session. This is appropriate for the localhost-only
-deployment model.
+The closure tables are in-memory and end with the server's lifetime: the
+FHIR app drops them when it shuts down. Clients should re-initialize on each
+session. This is appropriate for the localhost-only deployment model.
 """
 
 from __future__ import annotations
@@ -109,11 +109,18 @@ class ClosureTable:
         # CR-057: limit= bounds each walk — unbounded per-concept BFS on
         # huge hierarchies could walk the whole source; a cap hit is
         # surfaced like a transient failure (WARNING + incomplete_since)
-        # so $subsumes callers can detect the degraded closure.
+        # so $subsumes callers can detect the degraded closure. The walk's
+        # flag reports the depth cap only (EV5639-1: a walk that stopped at
+        # the limit came back without one, a silent false not-subsumed), so
+        # one row past the limit is requested: a row over it proves the
+        # walk was cut.
         try:
             ancestors, cap_hit = get_ancestors_bfs(
-                seed, engine=engine, max_depth=20, limit=_WALK_LIMIT,
+                seed, engine=engine, max_depth=20, limit=_WALK_LIMIT + 1,
             )
+            if len(ancestors) > _WALK_LIMIT:
+                cap_hit = True
+                ancestors = ancestors[:_WALK_LIMIT]
             if cap_hit:
                 logger.warning(
                     "Ancestor walk capped at %d relations for %s in closure %s "
@@ -142,8 +149,11 @@ class ClosureTable:
         # Walk descendants: codes this one subsumes.
         try:
             descendants, cap_hit = get_descendants_bfs(
-                seed, engine=engine, max_depth=20, limit=_WALK_LIMIT,
+                seed, engine=engine, max_depth=20, limit=_WALK_LIMIT + 1,
             )
+            if len(descendants) > _WALK_LIMIT:
+                cap_hit = True
+                descendants = descendants[:_WALK_LIMIT]
             if cap_hit:
                 logger.warning(
                     "Descendant walk capped at %d relations for %s in closure "
@@ -317,6 +327,16 @@ class ClosureManager:
     def list_names(self) -> list[str]:
         with self._lock:
             return list(self._tables.keys())
+
+    def drop(self, name: str) -> None:
+        """Drop one table; nothing changes when there is none of that name."""
+        with self._lock:
+            self._tables.pop(name, None)
+
+    def clear(self) -> None:
+        """Drop every table."""
+        with self._lock:
+            self._tables.clear()
 
 
 # Singleton guarded by a lock so concurrent first-callers don't race on init.

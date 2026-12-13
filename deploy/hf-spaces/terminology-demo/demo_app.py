@@ -194,11 +194,28 @@ def _client_ip(request: Request) -> str:
 # Warm-up + readiness
 # ---------------------------------------------------------------------------
 
-def _warm_up(app: FastAPI) -> None:
+def _begin_warm(app: FastAPI) -> object:
+    """Mark the app as up for one warm-up; the token tells the warm-up
+    thread that the lifespan it started in is still running."""
+    app.state.warm_token = object()
+    return app.state.warm_token
+
+
+def _end_warm(app: FastAPI, token: object) -> None:
+    """The lifespan exited: a warm-up started in it no longer speaks."""
+    if getattr(app.state, "warm_token", None) is token:
+        app.state.warm_token = None
+
+
+def _warm_up(app: FastAPI, token: object) -> None:
     """Fully load the search service (BM25, SapBERT, FAISS) and the
     extraction pipeline (GLiNER + medspaCy). Both load their heavy models
     lazily on first USE, so the warm-up runs a tiny query through each
-    rather than just constructing the objects."""
+    rather than just constructing the objects.
+
+    The app's state is written only while ``token`` is still the app's
+    (EV5665-2): a warm-up that outlives its lifespan used to switch
+    ``search_ready`` on for an app that had stopped."""
     try:
         from medterm4ds.services.extraction import get_extraction_service
         from medterm4ds.services.search import get_search_service
@@ -208,12 +225,32 @@ def _warm_up(app: FastAPI) -> None:
         search_service = get_search_service()
         search_service.lexical("warmup", count=1)
         search_service.semantic("warmup", count=1)
+        # The canonical family (value sets + concepts index) is lazy on the
+        # first canonical call too. CR-010: it is warmed best effort. A
+        # release without it (or whose files cannot be read) is served by
+        # the other families as before EV5650-2; the canonical $search mode
+        # answers its own error on first use. The warning is recorded so an
+        # operator sees why that mode alone is not warm.
+        try:
+            search_service.canonical("warmup", count=1)
+        except Exception as exc:
+            logger.warning(
+                "terminology-demo warm-up: the canonical search family is not "
+                "warmed (%s: %s); lexical, hybrid and $extract are unaffected",
+                type(exc).__name__, exc,
+            )
+            if getattr(app.state, "warm_token", None) is token:
+                app.state.canonical_warm_error = f"{type(exc).__name__}: {exc}"
         # Full extract path (NER + section detection + resolution) —
         # more of the pipeline is lazy beyond find_terms alone.
         get_extraction_service().extract("Patient has diabetes.", format="codes")
     except Exception as exc:
         logger.exception("terminology-demo warm-up failed; /health stays 'starting'")
-        app.state.warm_error = f"{type(exc).__name__}: {exc}"
+        if getattr(app.state, "warm_token", None) is token:
+            app.state.warm_error = f"{type(exc).__name__}: {exc}"
+        return
+    if getattr(app.state, "warm_token", None) is not token:
+        logger.info("terminology-demo warm-up finished after the app stopped; state left as is")
         return
     app.state.search_ready = True
     logger.info("terminology-demo warm-up complete: search_ready=True")
@@ -242,17 +279,21 @@ async def lifespan(app: FastAPI):
         app.state.db_ready = True
         app.state.search_ready = False
         app.state.warm_error = None
+        app.state.canonical_warm_error = None
         # Before the first request: the map routes answer from this state.
         app.state.athena_concept_map = _athena_map.ensure_athena_concept_map(CACHE_DIR)
+        warm_token = _begin_warm(app)
         threading.Thread(
-            target=_warm_up, args=(app,), name="demo-warmup", daemon=True
+            target=_warm_up, args=(app, warm_token), name="demo-warmup", daemon=True
         ).start()
         try:
             yield
         finally:
+            _end_warm(app, warm_token)
             app.state.db_ready = False
             app.state.search_ready = False
             app.state.warm_error = None
+            app.state.canonical_warm_error = None
             app.state.athena_concept_map = None
 
 
@@ -401,6 +442,9 @@ async def health(request: Request):
         # Why search_ready is stuck false, when warm-up failed — never
         # leave an operator staring at "starting" forever.
         "warm_error": warm_error,
+        # A family that could not be warmed while the rest is ready
+        # (CR-010): its own $search mode is not warm.
+        "canonical_warm_error": getattr(request.app.state, "canonical_warm_error", None),
         "version": __version__,
         "service": "terminology-demo-server",
     }
@@ -442,9 +486,11 @@ async def capabilities(request: Request) -> dict[str, Any]:
             "rate_limit_per_minute_per_ip": RATE_LIMIT_PER_MINUTE,
         },
         "allowed_origins": list(ALLOWED_ORIGINS),
+        # A map whose files left the volume is not served (503 below), so
+        # it is not advertised either.
         "athena_concept_map": {
             "url": _athena_map.URL_PREFIX,
-            "release": (getattr(request.app.state, "athena_concept_map", None) or {}).get("release"),
+            "release": _athena_map_release(request),
         },
     }
 
@@ -461,25 +507,69 @@ async def capabilities(request: Request) -> dict[str, Any]:
 _ATHENA_MAP_CACHE_CONTROL = "public, max-age=31536000, immutable"
 
 
+def _athena_map_release(request: Request) -> str | None:
+    """The release of the map this server can serve now, or None. The
+    state is set once at start; the files can leave the volume afterwards
+    (eviction, a second container dropping releases on a shared volume)."""
+    meta = getattr(request.app.state, "athena_concept_map", None)
+    if meta is None or not _athena_map.files_present(CACHE_DIR, meta):
+        return None
+    return str(meta["release"])
+
+
 def _athena_map_state(request: Request):
     """(sidecar, None) or (None, refusal response)."""
     meta = getattr(request.app.state, "athena_concept_map", None)
     if meta is None:
-        return None, JSONResponse(
-            status_code=503,
-            headers={"Retry-After": "600"},
-            content={
-                "detail": "The athena concept map is not served by this server: "
-                "the athena snapshot it is built from is not loaded."
-            },
+        return None, _athena_map_not_served(
+            "the athena snapshot it is built from is not loaded."
         )
+    if not _athena_map.files_present(CACHE_DIR, meta):
+        return None, _athena_map_files_gone(meta)
     return meta, None
 
 
+def _athena_map_not_served(reason: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": "600"},
+        content={
+            "detail": "The athena concept map is not served by this server: "
+            + reason
+        },
+    )
+
+
+def _athena_map_files_gone(meta: dict[str, Any]) -> JSONResponse:
+    return _athena_map_not_served(
+        "the map built at start from athena snapshot release "
+        f"{meta['release']!r} are no longer in this server's cache "
+        "(its files were removed or evicted); it is served again after "
+        "a restart."
+    )
+
+
+def _if_none_match_hits(header: str | None, etag: str) -> bool:
+    """RFC 9110 §13.1.2: the field takes a list of entity tags (a weak tag
+    compares equal for a GET) or ``*`` for any current representation."""
+    if not header:
+        return False
+    if header.strip() == "*":
+        return True
+    tags = (tag.strip() for tag in header.split(","))
+    return any((t[2:] if t[:2] in ("W/", "w/") else t) == etag for t in tags)
+
+
 def _athena_map_file_response(meta: dict[str, Any], name: str, media_type: str, request: Request):
+    # The file is checked when it is served, not only at startup: a volume
+    # that lost it (eviction, a second container dropping older releases on
+    # a shared volume) is the "not served" state, not a 500 — and a
+    # conditional request cannot 304 a file that is not there.
+    if not _athena_map.cached_file(CACHE_DIR, meta, name).is_file():
+        return _athena_map_files_gone(meta)
     etag = f'"{meta["md5"]}"'
     headers = {"Cache-Control": _ATHENA_MAP_CACHE_CONTROL, "ETag": etag}
-    if request.headers.get("if-none-match") == etag:
+    if _if_none_match_hits(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
     return FileResponse(
         _athena_map.cached_file(CACHE_DIR, meta, name),
