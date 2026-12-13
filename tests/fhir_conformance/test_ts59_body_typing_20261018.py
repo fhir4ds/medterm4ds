@@ -59,7 +59,8 @@ class TestDP1DuplicateParams:
             ],
         }
         r = fhir_client.post("/fhir/CodeSystem/$lookup", json=body)
-        assert r.status_code == 200
+        # MEDTE-5: the miss answers 400 + not-found (was 200).
+        assert r.status_code == 400
         issue = r.json()["issue"][0]
         assert issue["code"] == "not-found"
 

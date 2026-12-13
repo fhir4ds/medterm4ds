@@ -151,8 +151,8 @@ class TestRT2NoReplacementSignal:
     """RT2 — miss identical to never-existed on every surface."""
 
     def test_rt20_lookup_retired_not_found(self, retired_client):
-        """GET lookup retired → 200 not-found, byte-shape identical to
-        a typo'd code (no inactive/replacement signal despite the
+        """GET lookup retired → 400 not-found (MEDTE-5: was 200), same shape
+        as a typo'd code (no inactive/replacement signal despite the
         server holding the replaced_by edge). Flip when the CS-05 d70
         enhancement contract lands (inactive property / successor
         pointer)."""
@@ -160,7 +160,7 @@ class TestRT2NoReplacementSignal:
             "/fhir/CodeSystem/$lookup",
             params={"system": RXNORM_URI, "code": RETIRED},
         )
-        assert r.status_code == 200
+        assert r.status_code == 400
         issue = r.json()["issue"][0]
         assert issue["code"] == "not-found"
         assert REPLACEMENT not in r.text
@@ -175,7 +175,8 @@ class TestRT2NoReplacementSignal:
             ],
         }
         r = retired_client.post("/fhir/CodeSystem/$lookup", json=body)
-        assert r.status_code == 200
+        # MEDTE-5: not-found is a 400 on POST too (was 200).
+        assert r.status_code == 400
         assert r.json()["issue"][0]["code"] == "not-found"
 
     def test_rt22_validate_retired_false_no_pointer(self, retired_client):
@@ -202,6 +203,7 @@ class TestRT2NoReplacementSignal:
             "/fhir/CodeSystem/$lookup",
             params={"system": RXNORM_URI, "code": "9999999"},
         )
+        assert r1.status_code == r2.status_code == 400
         assert (
             r1.json()["issue"][0]["diagnostics"]
             == r2.json()["issue"][0]["diagnostics"]

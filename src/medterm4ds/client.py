@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import logging
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -58,6 +60,46 @@ def _as_source_list(sources):
         return sources
 
 
+def _one_call_at_a_time(func):
+    """Serve one call at a time on the instance it is called on.
+
+    A ``Terminology`` over a local engine holds one database connection, and
+    a connection keeps one result set at a time: two calls in flight together
+    return rows of each other or raise. The lock is a re-entrant lock owned
+    per instance, so a public method may call another public method of the
+    same instance, and two instances never wait for each other. A remote
+    engine answers over HTTP and has no shared state: its calls stay
+    concurrent.
+    """
+
+    @functools.wraps(func)
+    def call(self, *args, **kwargs):
+        lock = self._call_lock
+        if lock is _LOCK_UNSET:
+            lock = _make_call_lock(self)
+        if lock is None:
+            return func(self, *args, **kwargs)
+        with lock:
+            return func(self, *args, **kwargs)
+
+    return call
+
+
+# An instance built without running ``__init__`` (``object.__new__``) has no
+# lock yet; the first call makes it. ``None`` means "no lock", a remote engine.
+_LOCK_UNSET = object()
+_LOCK_INIT = threading.Lock()
+
+
+def _make_call_lock(instance: Terminology) -> threading.RLock | None:
+    with _LOCK_INIT:
+        if instance._call_lock is _LOCK_UNSET:
+            instance._call_lock = (
+                None if isinstance(instance.engine, RemoteApiEngine) else threading.RLock()
+            )
+        return instance._call_lock
+
+
 class Terminology:
     """Convenience facade for notebook and application workflows.
 
@@ -68,20 +110,29 @@ class Terminology:
     same order; the legacy ``(code, source)`` tuple convention was removed
     in v0.0.1 to eliminate the silent source/code swap footgun.
 
-    Thread safety (QC-409): a Terminology instance is SINGLE-THREADED. The
-    underlying DuckDB Python connection is not thread-safe under concurrent
-    use — sharing one instance across threads can corrupt the DuckDB heap and
-    abort the whole process (glibc ``malloc(): unsorted double linked list
-    corrupted``), or return silently empty results. Concurrent access must
-    go through per-thread connections (``mt.connect()`` per thread) or a
-    single-worker executor, the pattern the bundled MCP and FHIR servers use
-    (``apps/_asyncutil.run_db``).
+    Thread safety: every public method serves one call at a time per
+    instance. The facade holds one DuckDB connection, which keeps one result
+    set at a time; the lock that serialises the calls is re-entrant and owned
+    by the instance, so calls from several threads are safe and give the same
+    answers as one after the other, at the throughput of one connection.
+    Callers that need parallel queries open one instance (one connection) per
+    thread, or use a single-worker executor, the pattern the bundled MCP and
+    FHIR servers use (``apps/_asyncutil.run_db``). The lock covers the facade
+    only: an engine passed to threads directly is still one connection.
     """
+
+    # Not set until the first call on an instance built without ``__init__``.
+    _call_lock: Any = _LOCK_UNSET
 
     def __init__(self, engine: TerminologyEngine, *, connection: Any | None = None):
         self.engine = engine
         self._connection = connection
+        # One lock per instance, except over a remote engine: that one
+        # answers over HTTP and shares no state, and without a lock the
+        # instance can still be pickled or copied.
+        self._call_lock = None if isinstance(engine, RemoteApiEngine) else threading.RLock()
 
+    @_one_call_at_a_time
     def close(self) -> None:
         """Close the underlying connection when this client owns one."""
         if self._connection is not None:
@@ -94,6 +145,7 @@ class Terminology:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
+    @_one_call_at_a_time
     def lookup(
         self,
         source_or_codes: str | CodeArg,
@@ -106,6 +158,7 @@ class Terminology:
         rows = get_code_infos(codes, engine=self.engine, resolve_mode=resolve_mode)
         return rows[0] if single else rows
 
+    @_one_call_at_a_time
     def lookup_df(
         self,
         source_or_codes: str | CodeArg,
@@ -129,6 +182,7 @@ class Terminology:
             return _empty_codeinfo_frame(backend)
         return to_dataframe(records, backend=backend)
 
+    @_one_call_at_a_time
     def patient_friendly(
         self,
         source_or_codes: str | CodeArg,
@@ -147,6 +201,7 @@ class Terminology:
         )
         return rows[0] if single else rows
 
+    @_one_call_at_a_time
     def patient_friendly_df(
         self,
         source_or_codes: str | CodeArg,
@@ -169,6 +224,7 @@ class Terminology:
             return _empty_friendly_frame(backend)
         return to_dataframe(rows, backend=backend)
 
+    @_one_call_at_a_time
     def map(
         self,
         source_or_codes: str | CodeArg,
@@ -193,6 +249,7 @@ class Terminology:
             resolve_mode=resolve_mode,
         )
 
+    @_one_call_at_a_time
     def map_df(
         self,
         source_or_codes: str | CodeArg,
@@ -223,6 +280,7 @@ class Terminology:
             return _empty_codemapping_frame(backend)
         return to_dataframe(records, backend=backend)
 
+    @_one_call_at_a_time
     def hierarchy(
         self,
         source_or_codes: str | CodeArg,
@@ -261,6 +319,7 @@ class Terminology:
             )
         return relations
 
+    @_one_call_at_a_time
     def hierarchy_df(
         self,
         source_or_codes: str | CodeArg,
@@ -294,6 +353,7 @@ class Terminology:
             return _empty_coderelation_frame(backend)
         return to_dataframe(records, backend=backend)
 
+    @_one_call_at_a_time
     def parents(
         self,
         source_or_codes: str | CodeArg,
@@ -312,6 +372,7 @@ class Terminology:
             include_retired=include_retired,
         )
 
+    @_one_call_at_a_time
     def children(
         self,
         source_or_codes: str | CodeArg,
@@ -330,6 +391,7 @@ class Terminology:
             include_retired=include_retired,
         )
 
+    @_one_call_at_a_time
     def ancestors(
         self,
         source_or_codes: str | CodeArg,
@@ -357,6 +419,7 @@ class Terminology:
         )
         return relations
 
+    @_one_call_at_a_time
     def descendants(
         self,
         source_or_codes: str | CodeArg,
@@ -384,6 +447,7 @@ class Terminology:
             include_retired=include_retired,
         )
 
+    @_one_call_at_a_time
     def resolve(
         self,
         source_or_codes: str | CodeArg,
@@ -404,6 +468,7 @@ class Terminology:
         rows = resolve_codes(codes, engine=self.engine, resolve_mode=resolve_mode)
         return rows[0] if single else rows
 
+    @_one_call_at_a_time
     def expand_url(self, url: str, *, count: int = 1000) -> list[CodeRef]:
         """Expand a FHIR fhir_vs URL to a list of descendant codes.
 
@@ -431,6 +496,7 @@ class Terminology:
                 result.append(CodeRef(source=source, code=str(c.get("code", ""))))
         return result
 
+    @_one_call_at_a_time
     def expand_intensional(
         self, value_set: dict, *, count: int = 1000,
     ) -> list[CodeRef]:
@@ -464,6 +530,7 @@ class Terminology:
                 result.append(CodeRef(source=source, code=str(c.get("code", ""))))
         return result
 
+    @_one_call_at_a_time
     def resolve_df(
         self,
         source_or_codes: str | CodeArg,
@@ -479,6 +546,7 @@ class Terminology:
         records = [rows] if not isinstance(rows, list) else rows
         return to_dataframe(_as_dicts(records), backend=backend)
 
+    @_one_call_at_a_time
     def optimize(
         self,
         source_or_codes: str | CodeArg,
@@ -499,6 +567,7 @@ class Terminology:
             include_codes=include_codes,
         )
 
+    @_one_call_at_a_time
     def search(
         self,
         query: str,
@@ -564,6 +633,7 @@ class Terminology:
             limit=limit,
         )
 
+    @_one_call_at_a_time
     def search_df(
         self,
         query: str,
@@ -584,6 +654,7 @@ class Terminology:
             return _empty_name_search_frame(backend)
         return to_dataframe(_as_dicts(rows), backend=backend)
 
+    @_one_call_at_a_time
     def source_stats(
         self,
         sources: Sequence[str] | str | None = None,
@@ -591,6 +662,7 @@ class Terminology:
         """Return vocabulary inventory counts."""
         return get_source_stats(engine=self.engine, sources=sources)
 
+    @_one_call_at_a_time
     def source_stats_df(
         self,
         sources: Sequence[str] | str | None = None,
@@ -600,6 +672,7 @@ class Terminology:
         """Return vocabulary inventory counts as a DataFrame."""
         return to_dataframe(_as_dicts(self.source_stats(sources)), backend=backend)
 
+    @_one_call_at_a_time
     def sample_codes(
         self,
         sources: Sequence[str] | str | None = None,
@@ -609,6 +682,7 @@ class Terminology:
         """Sample active codes from one or more sources."""
         return sample_source_codes(engine=self.engine, sources=sources, per_source=per_source)
 
+    @_one_call_at_a_time
     def sample_codes_df(
         self,
         sources: Sequence[str] | str | None = None,
@@ -622,10 +696,12 @@ class Terminology:
             backend=backend,
         )
 
+    @_one_call_at_a_time
     def code_ttys(self, source_or_codes: str | CodeArg, code: CodeValueArg | None = None):
         """Return active atoms and TTYs for codes."""
         return get_code_ttys(_code_refs_from_args(source_or_codes, code)[0], engine=self.engine)
 
+    @_one_call_at_a_time
     def code_ttys_df(
         self,
         source_or_codes: str | CodeArg,
@@ -639,6 +715,7 @@ class Terminology:
             return _empty_codeinfo_frame(backend)
         return to_dataframe(_as_dicts(rows), backend=backend)
 
+    @_one_call_at_a_time
     def conceptmap(
         self,
         source_or_codes: str | CodeArg,
@@ -657,6 +734,7 @@ class Terminology:
             target_source=target_source,
         )
 
+    @_one_call_at_a_time
     def conceptmap_df(
         self,
         source_or_codes: str | CodeArg,
@@ -681,6 +759,7 @@ class Terminology:
             return _empty_conceptmap_frame(backend)
         return to_dataframe(rows, backend=backend)
 
+    @_one_call_at_a_time
     def mapping_conceptmap(
         self,
         source_or_codes: str | CodeArg,
@@ -705,6 +784,7 @@ class Terminology:
             include_target_descendants=include_target_descendants,
         )
 
+    @_one_call_at_a_time
     def mapping_conceptmap_df(
         self,
         source_or_codes: str | CodeArg,
