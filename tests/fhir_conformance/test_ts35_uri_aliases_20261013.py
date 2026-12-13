@@ -122,7 +122,10 @@ class TestAL2UrnOidCoverage:
             "/fhir/CodeSystem/$lookup",
             params={"system": RXNORM_HTTP, "code": "x"},
         )
-        assert r.status_code == 200  # miss-encoded, not unrecognized
+        # MEDTE-5: a miss is 400 + issue code not-found (was 200);
+        # "processing" would mean the URI is unrecognized.
+        assert r.status_code == 400
+        assert r.json()["issue"][0]["code"] == "not-found"
 
     @pytest.mark.parametrize("oid", [SNOMED_OID, LOINC_OID, "urn:oid:2.16.840.1.113883.6.3"])
     def test_a22_covered_oids_ok(self, fhir_client, oid):
@@ -132,7 +135,14 @@ class TestAL2UrnOidCoverage:
             "/fhir/CodeSystem/$lookup",
             params={"system": oid, "code": T2DM},
         )
-        assert r.status_code == 200
+        if oid != SNOMED_OID:
+            # MEDTE-5: T2DM is a SNOMED code, not a LOINC or ICD-10 code —
+            # the OID resolves (not "Unrecognized") and the miss answers
+            # 400 + not-found.
+            assert r.status_code == 400
+            assert r.json()["issue"][0]["code"] == "not-found"
+        else:
+            assert r.status_code == 200
 
 
 class TestAliasControls:

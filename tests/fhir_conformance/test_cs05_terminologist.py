@@ -355,23 +355,20 @@ class TestLens2InactiveCodeClinicalSafety:
         The probe verifies the invariant on a code that is NOT in the
         fixture — the engine treats both 'unknown' and 'inactive' codes
         identically (OperationOutcome), which is the clinically correct
-        behavior for an active-only server. Per FHIR R4 §3.6.1, the
-        operation endpoint returns HTTP 200 with an OperationOutcome body
-        for "successfully processed but no match" — distinct from HTTP 4xx
-        for malformed requests.
+        behavior for an active-only server. MEDTE-5: that answer is now
+        HTTP 400 with the OperationOutcome body (it was HTTP 200); HTTP
+        400 with issue code "processing" covers malformed requests.
         """
         r = fhir_client.get(
             "/fhir/CodeSystem/$lookup",
             params={"system": SNOMED_URI, "code": "DEPRECATED_NOT_SEEDED"},
         )
-        # HTTP 200 with OperationOutcome body is the FHIR-spec response
-        # for "operation succeeded, code not found". The OperationOutcome
-        # carries severity=error + code=not-found, signaling to the client
-        # that the code is unreachable.
-        assert r.status_code == 200, (
-            f"Inactive/unknown code lookup MUST return HTTP 200 with "
-            f"OperationOutcome body (operation succeeded, code not found "
-            f"per FHIR R4 §3.6.1). Got {r.status_code}."
+        # MEDTE-5: an unknown/inactive code is now an error answer — HTTP 400
+        # with the same OperationOutcome (severity=error + code=not-found),
+        # as the operation page shows it. It was HTTP 200.
+        assert r.status_code == 400, (
+            f"Inactive/unknown code lookup MUST return HTTP 400 with "
+            f"OperationOutcome body (code not found). Got {r.status_code}."
         )
         body = r.json()
         assert body.get("resourceType") == "OperationOutcome", (
