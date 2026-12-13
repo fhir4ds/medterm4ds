@@ -6,24 +6,40 @@ This page tracks Medical Terminology for Data Science package releases.
 
 ## 0.0.16
 
-The athena concept map as a Parquet bulk export, a wider athena `$translate`,
-and hardening across search, extraction, hierarchy, resolution, optimize,
-discovery, and the FHIR server.
+The athena concept map as a Parquet bulk export, terminology release
+`2026.12.9.1`, `$lookup` HTTP 400 for unknown codes, thread-safe
+`Terminology` instances, and hardening across search, extraction, hierarchy,
+resolution, optimize, discovery, and the FHIR server.
 
 - **Athena concept map (Parquet)**: `build_concept_map_parquet(con, path)`
   writes the FHIR system + code to OMOP `concept_id` map as one file (one
   row per system and code; sorted, zstd). Its rows are exactly the answers
   of the athena `$translate`, so the file and the operation cannot
   disagree. It is a bulk export, served outside `/fhir`, not a resource
-  read. The terminology demo Space builds it at start and serves it at
+  read. The terminology demo Space builds it at start, serves it at
   `GET /athena/concept-map` (descriptor) and
-  `GET /athena/concept-map/<release>.parquet` (the file, with byte ranges
-  and `If-None-Match` revalidation).
+  `GET /athena/concept-map/<release>.parquet` (with byte ranges and
+  `If-None-Match` revalidation), and accepts port ranges in
+  `DEMO_ALLOWED_ORIGINS`.
+- **Terminology release `2026.12.9.1` and tie-breaking**: moves the default
+  terminology release from `2026.11.14.2` to `2026.12.9.1` (adding bare
+  `CMP` and `BMP` on the metabolic panels; `MEDTERM4DS_TERMINOLOGY_RELEASE`
+  keeps the previous release available), and bare `"BMP"` returns the basic
+  metabolic panel ahead of the ATC drug class.
 - **Wider athena `$translate` and FHIR registry**: CVX, ICD-9-CM, ICD-9
   Procedure, ICD-10 (WHO) and NDC are registered with their canonical FHIR
   URIs and OID aliases; HCPCS resolves by its canonical CMS URI;
   multi-concept codes pick standard first then lowest `concept_id`.
-- **Search and extraction**: restores the canonical ancestor fallback when
+- **FHIR `$lookup` and `Terminology` thread safety**: `$lookup` for an
+  unknown code now returns HTTP `400` with issue code `not-found` (matching
+  FHIR R4; `$validate-code` still answers `200` `result=false`). Each local
+  `Terminology` instance serializes concurrent calls with a per-instance
+  re-entrant lock so shared instances no longer interleave rows across
+  threads.
+- **Search and extraction**: a lab or vital-sign mention can no longer fall
+  back to a medication or drug-class anchor (fixing `"CBC and CMP drawn."`
+  coding CMP as cyclophosphamide), and dose denominators (`m2`) are not
+  coded as labs; restores the canonical ancestor fallback when
   `MEDTERM4DS_DB` is set; caps search `count`/`limit` at `200` and adds
   `result_types` to `Terminology.search`, MCP and CLI; supports library
   source names (`SNOMED CT`, `RXN`, `ICD-10-CM`) in all search modes;
