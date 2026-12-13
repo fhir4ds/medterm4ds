@@ -62,8 +62,11 @@ and `GET /fhir/metadata` all answer within seconds.
 No API key in the browser (none to leak). Instead:
 
 - **Origin allow-list** — configurable via the `DEMO_ALLOWED_ORIGINS` env var
-  (comma-separated; an explicit enumerated list — no wildcards, no suffix
-  matching, no `*.fhir4ds.com` patterns). Default:
+  (comma-separated; exact origins or a port range on one host, such as
+  `http://localhost:5170-5179` for every port from 5170 to 5179; no wildcards,
+  no suffix matching, no `*.fhir4ds.com` patterns; an entry that is not a
+  well-formed origin stops the Space at start). `GET /capabilities` lists the
+  entries, a range shown as a range. Default:
   `https://terminology.fhir4ds.com` (canonical browser Origin — the docs
   site is GitHub Pages with a CNAME, fronted by Cloudflare for DNS only),
   `https://fhir4ds.com`, `https://www.fhir4ds.com` (main fhir4ds site —

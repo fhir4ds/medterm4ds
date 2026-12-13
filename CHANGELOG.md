@@ -100,6 +100,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Obsolete SNOMED `moved_to` links are no longer treated as clinical
   replacements**: those codes resolve as `historical` instead of pointing
   to Extension Namespace placeholder concepts.
+- **The terminology demo Space takes port ranges in `DEMO_ALLOWED_ORIGINS`**
+  (`http://localhost:5170-5179`), so local test suites can run on any port of
+  a range. Exact entries still work. An entry that is not a well-formed origin
+  stops the Space at start instead of matching nothing.
 
 ### Fixed
 
