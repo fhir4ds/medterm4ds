@@ -329,7 +329,7 @@ MAX_SEARCH_COUNT = 200
 # Where ``SearchService._ancestor_fallback`` takes its ancestor rows.
 ANCESTOR_FALLBACK_MODES = ("auto", "prepared", "off")
 # ``prepared``: on ``lookup.duckdb`` (no index on ``mrconso``) ``auto`` costs
-# about two seconds per query that reaches the fallback, on the one database
+# about a second per query that reaches the fallback, on the one database
 # connection every request shares (measured on a database of the Space's size).
 DEFAULT_ANCESTOR_FALLBACK_MODE = "prepared"
 _ANCESTOR_FALLBACK_ENV = "MEDTERM4DS_ANCESTOR_FALLBACK"
@@ -346,7 +346,7 @@ def ancestor_fallback_mode() -> str:
     ``auto``
         The closure table when the database has it; otherwise the raw
         tables, five levels up. Same answer either way. ``lookup.duckdb``
-        has no index on ``mrconso``, so the walk takes about two seconds
+        has no index on ``mrconso``, so the walk takes about a second
         per query there.
     ``off``
         No ancestor fallback.
@@ -403,7 +403,7 @@ _ANCESTORS_FROM_CLOSURE = """
 # The same ancestors from the raw UMLS tables, for a database without the
 # closure table. Direction comes from mrrel REL (``_source_hierarchy_join_sql``),
 # never from RELA. ``lookup.duckdb`` has no index on ``mrconso``: this costs
-# about two seconds per query there (one thread), against milliseconds for
+# about a second per query there (one thread), against milliseconds for
 # the closure table.
 _ANCESTORS_FROM_MRREL = """
                 WITH RECURSIVE ancestors(query_code, ancestor_code, depth) AS (
@@ -2447,7 +2447,7 @@ class SearchService:
                     logger.warning(
                         "Ancestor fallback has no rows: %s has no "
                         "mt4ds.walk_closure_limited and %s is 'prepared'. Set "
-                        "it to 'auto' to walk the raw tables (about two seconds "
+                        "it to 'auto' to walk the raw tables (about a second "
                         "per query on such a database).",
                         db_path, _ANCESTOR_FALLBACK_ENV,
                     )
