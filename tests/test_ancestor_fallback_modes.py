@@ -154,6 +154,11 @@ class TestLookupDb:
         with pytest.raises(ValueError, match="MEDTERM4DS_ANCESTOR_FALLBACK.*sometimes"):
             search_mod.ancestor_fallback_mode()
 
+    def test_the_service_is_not_built_with_a_misspelt_value(self, env, monkeypatch):
+        monkeypatch.setenv(ENV, "sometimes")
+        with pytest.raises(ValueError, match="MEDTERM4DS_ANCESTOR_FALLBACK.*sometimes"):
+            SearchService()
+
     def test_a_blank_value_is_the_default(self, env, monkeypatch):
         monkeypatch.setenv(ENV, "")
         assert search_mod.ancestor_fallback_mode() == "prepared"
@@ -170,33 +175,51 @@ class TestLookupDb:
         assert _grades(service) == ["broader"]
 
 
-    def test_the_walk_stops_at_the_first_level_with_an_anchor(self, lookup_db, env, monkeypatch):
-        monkeypatch.setenv(ENV, "auto")
+    def test_a_child_is_not_an_ancestor(self, lookup_db, env, monkeypatch):
+        """UMLS writes each hierarchy edge twice; the parent is first in the
+        CHD row. A walk that read that row as "parent" returned children."""
         monkeypatch.setenv("MEDTERM4DS_UMLS_DB", str(lookup_db))
         con = duckdb.connect(str(lookup_db))
-        con.execute("INSERT INTO mrconso VALUES ('444', 'PT', 'D4', 'A444', 'N', 'SNOMEDCT_US', 'C444')")
-        con.execute("INSERT INTO mrrel VALUES ('A333', 'A444', 'INVERSE_ISA', 'PAR')")
+        con.execute("INSERT INTO mrconso VALUES ('999', 'PT', 'Narrower finding', 'A999', 'N',"
+                    " 'SNOMEDCT_US', 'C999')")
+        con.execute("INSERT INTO mrrel VALUES ('A999', 'A222', 'INVERSE_ISA', 'PAR')")
+        con.execute("INSERT INTO mrrel VALUES ('A222', 'A999', 'isa', 'CHD')")
         con.close()
+        monkeypatch.setenv(ENV, "auto")
         service, _ = _stub_service()
-        # 222 is an anchor: the walk never asks for the parents of 333.
-        service._canonical_by_anchor = {("SNOMEDCT_US", "222"): "VAL-222"}
+        service._canonical_by_anchor = {("SNOMEDCT_US", c): f"VAL-{c}" for c in ("999", "333")}
         service._canonical_by_id = {
-            "VAL-222": {"canonical_id": "VAL-222", "domain": [], "anchor_system": "SNOMEDCT_US",
-                        "anchor_code": "222", "patient_friendly_name": "Parent finding"},
+            f"VAL-{c}": {"canonical_id": f"VAL-{c}", "domain": [], "anchor_system": "SNOMEDCT_US",
+                         "anchor_code": c, "patient_friendly_name": c}
+            for c in ("999", "333")
         }
-        steps: list = []
-        real = search_mod._parent_step_sql
-
-        def counting():
-            step = real()
-            steps.append(step)
-            return step
-
-        monkeypatch.setattr(search_mod, "_parent_step_sql", counting)
         rows = service._ancestor_fallback("child of parent", count=5)
-        assert [(r.anchor_code, r.matched_via_code) for r in rows] == [("222", "ancestor:222")]
-        # one step: the seed alone was expanded
-        assert len(steps) == 1
+        assert [r.anchor_code for r in rows] == ["333"]
+
+class TestBothModesAgree:
+    def test_auto_and_prepared_answer_the_same_on_the_same_graph(self, lookup_db, env, monkeypatch):
+        con = duckdb.connect(str(lookup_db))
+        con.execute("CREATE SCHEMA mt4ds")
+        con.execute("CREATE TABLE mt4ds.walk_closure_limited "
+                    "(source VARCHAR, from_code VARCHAR, to_code VARCHAR, depth INT)")
+        con.execute("INSERT INTO mt4ds.walk_closure_limited VALUES "
+                    "('SNOMEDCT_US', '111', '222', 1), ('SNOMEDCT_US', '111', '333', 2)")
+        con.close()
+        monkeypatch.setenv("MEDTERM4DS_UMLS_DB", str(lookup_db))
+        answers = {}
+        for mode in ("auto", "prepared"):
+            monkeypatch.setenv(ENV, mode)
+            service, _ = _stub_service()
+            service._canonical_by_anchor = {("SNOMEDCT_US", c): f"VAL-{c}" for c in ("222", "333")}
+            service._canonical_by_id = {
+                f"VAL-{c}": {"canonical_id": f"VAL-{c}", "domain": [], "anchor_system": "SNOMEDCT_US",
+                             "anchor_code": c, "patient_friendly_name": c}
+                for c in ("222", "333")
+            }
+            answers[mode] = [(r.anchor_code, r.match_grade, r.matched_via_code, r.score)
+                             for r in service._ancestor_fallback("child of parent", count=3)]
+        assert answers["auto"] == answers["prepared"]
+        assert [row[0] for row in answers["auto"]] == ["222"]
 
 
 class TestPreparedDb:
@@ -296,7 +319,7 @@ class TestConnection:
         def broken(*args, **kwargs):
             raise TypeError("not a query")
 
-        monkeypatch.setattr(search_mod, "table_exists", broken)
+        monkeypatch.setattr(search_mod, "_closure_table_exists", broken)
         with pytest.raises(TypeError, match="not a query"):
             service._ancestor_fallback("child of parent", count=3)
         assert events == ["opened", "closed"]

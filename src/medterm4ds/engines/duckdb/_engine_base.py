@@ -583,17 +583,19 @@ def _source_hierarchy_join_sql(
             f"CASE WHEN {rel_alias}.AUI2 = {current_aui_expr} "
             f"THEN {rel_alias}.AUI1 ELSE {rel_alias}.AUI2 END",
         )
+    # Direction from REL alone, like the two families above. This form
+    # also matched ``RELA = 'isa'`` rows with the code in AUI1, and UMLS
+    # writes those as CHD rows with the PARENT in AUI1: every child came
+    # back as a parent, so parents and children were the same set.
     if upward:
         return (
-            f"(({rel_alias}.AUI1 = {current_aui_expr} "
-            f"AND ({rel_alias}.RELA = 'isa' OR {rel_alias}.REL = 'PAR')) "
+            f"(({rel_alias}.AUI1 = {current_aui_expr} AND {rel_alias}.REL = 'PAR') "
             f"OR ({rel_alias}.AUI2 = {current_aui_expr} AND {rel_alias}.REL = 'CHD'))",
             f"CASE WHEN {rel_alias}.AUI1 = {current_aui_expr} "
             f"THEN {rel_alias}.AUI2 ELSE {rel_alias}.AUI1 END",
         )
     return (
-        f"(({rel_alias}.AUI2 = {current_aui_expr} "
-        f"AND ({rel_alias}.RELA = 'isa' OR {rel_alias}.REL = 'PAR')) "
+        f"(({rel_alias}.AUI2 = {current_aui_expr} AND {rel_alias}.REL = 'PAR') "
         f"OR ({rel_alias}.AUI1 = {current_aui_expr} AND {rel_alias}.REL = 'CHD'))",
         f"CASE WHEN {rel_alias}.AUI2 = {current_aui_expr} "
         f"THEN {rel_alias}.AUI1 ELSE {rel_alias}.AUI2 END",

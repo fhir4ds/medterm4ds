@@ -38,7 +38,6 @@ from medterm4ds.core.models import CodeRef
 from medterm4ds.core.normalize import SOURCE_LABELS, expand_source_aliases
 from medterm4ds.core.paths import env_pin, terminology_root
 from medterm4ds.engines.duckdb._engine_base import _source_hierarchy_join_sql
-from medterm4ds.services.prepared_primitives import table_exists
 
 logger = logging.getLogger(__name__)
 
@@ -330,9 +329,8 @@ MAX_SEARCH_COUNT = 200
 # Where ``SearchService._ancestor_fallback`` takes its ancestor rows.
 ANCESTOR_FALLBACK_MODES = ("auto", "prepared", "off")
 # ``prepared``: on ``lookup.duckdb`` (no index on ``mrconso``) ``auto`` costs
-# about one second per missed query whose ancestor is an anchor, and several
-# seconds when the walk has to reach the fifth level (measured on a database
-# of the Space's size).
+# about two seconds per query that reaches the fallback, on the one database
+# connection every request shares (measured on a database of the Space's size).
 DEFAULT_ANCESTOR_FALLBACK_MODE = "prepared"
 _ANCESTOR_FALLBACK_ENV = "MEDTERM4DS_ANCESTOR_FALLBACK"
 _ANCESTOR_FALLBACK_MAX_DEPTH = 5
@@ -347,8 +345,9 @@ def ancestor_fallback_mode() -> str:
         answers no fallback rows, with one warning.
     ``auto``
         The closure table when the database has it; otherwise the raw
-        tables, walked up from the seed until a level holds one of its
-        anchors, five levels at most. Slow on ``lookup.duckdb``.
+        tables, five levels up. Same answer either way. ``lookup.duckdb``
+        has no index on ``mrconso``, so the walk takes about two seconds
+        per query there.
     ``off``
         No ancestor fallback.
 
@@ -370,6 +369,20 @@ def ancestor_fallback_mode() -> str:
 _missing_closure_warned: set[str] = set()
 
 
+def _closure_table_exists(con) -> bool:
+    """Whether the connection's database has ``mt4ds.walk_closure_limited``.
+
+    Unlike ``services.prepared_primitives.table_exists`` this does not
+    turn an error into "absent": here "absent" answers no fallback rows,
+    and a database that cannot be asked is an operational failure.
+    """
+    row = con.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_schema = 'mt4ds' AND table_name = 'walk_closure_limited' LIMIT 1"
+    ).fetchone()
+    return row is not None
+
+
 def _column_exists(con, table: str, column: str) -> bool:
     row = con.execute(
         "SELECT 1 FROM information_schema.columns "
@@ -379,7 +392,7 @@ def _column_exists(con, table: str, column: str) -> bool:
     return row is not None
 
 
-# Ancestors of the seed codes from the prepared closure table.
+# The ancestors of the seed codes from the prepared closure table.
 _ANCESTORS_FROM_CLOSURE = """
                 SELECT DISTINCT c.from_code AS query_code, c.to_code AS ancestor_code, c.depth
                 FROM mt4ds.walk_closure_limited c
@@ -387,85 +400,39 @@ _ANCESTORS_FROM_CLOSURE = """
                   AND c.from_code IN (SELECT unnest(?))
                   AND c.depth <= 5
 """
-# One parent step over the raw UMLS tables: the codes in the bound list and
-# their parents. Direction comes from mrrel REL
-# (``_source_hierarchy_join_sql``), never from RELA.
-_PARENT_STEP = """
-                SELECT DISTINCT s.code AS child, p.CODE AS parent
-                FROM (SELECT unnest(?) AS code) s
-                JOIN mrconso c ON c.SAB = 'SNOMEDCT_US' AND c.CODE = s.code
-                JOIN mrrel r ON {parent_edge}
-                JOIN mrconso p ON p.AUI = {parent_aui} AND p.SAB = 'SNOMEDCT_US'
-"""
-# ``has_chv`` for the ancestor codes in the bound list.
-_CHV_FLAGS = """
-            SELECT a.code,
-                CASE WHEN EXISTS (
-                    SELECT 1 FROM mrconso m1
-                    JOIN mrconso m2 ON m2.CUI = m1.CUI
-                        AND m2.SAB IN ('CHV', 'MEDLINEPLUS')
-                        AND m2.SUPPRESS = 'N'{lat_filter}
-                    WHERE m1.CODE = a.code
-                      AND m1.SAB = 'SNOMEDCT_US'
-                      AND m1.SUPPRESS = 'N'
-                ) THEN 1 ELSE 0 END AS has_chv
-            FROM (SELECT unnest(?) AS code) a
+# The same ancestors from the raw UMLS tables, for a database without the
+# closure table. Direction comes from mrrel REL (``_source_hierarchy_join_sql``),
+# never from RELA. ``lookup.duckdb`` has no index on ``mrconso``: this costs
+# about two seconds per query there (one thread), against milliseconds for
+# the closure table.
+_ANCESTORS_FROM_MRREL = """
+                WITH RECURSIVE ancestors(query_code, ancestor_code, depth) AS (
+                    SELECT s.code, p.CODE, 1
+                    FROM (SELECT unnest(?) AS code) s
+                    JOIN mrconso c ON c.SAB = 'SNOMEDCT_US' AND c.CODE = s.code
+                    JOIN mrrel r ON {parent_edge}
+                    JOIN mrconso p ON p.AUI = {parent_aui} AND p.SAB = 'SNOMEDCT_US'
+                    UNION
+                    SELECT a.query_code, p.CODE, a.depth + 1
+                    FROM ancestors a
+                    JOIN mrconso c ON c.SAB = 'SNOMEDCT_US' AND c.CODE = a.ancestor_code
+                    JOIN mrrel r ON {parent_edge}
+                    JOIN mrconso p ON p.AUI = {parent_aui} AND p.SAB = 'SNOMEDCT_US'
+                    WHERE a.depth < {max_depth}
+                )
+                SELECT query_code, ancestor_code, depth FROM ancestors
 """
 
 
-def _parent_step_sql() -> str:
+def _ancestors_from_mrrel_sql(max_depth: int) -> str:
     edge, parent_aui = _source_hierarchy_join_sql("SNOMEDCT_US", "c.AUI", upward=True)
-    return _PARENT_STEP.replace("{parent_edge}", edge).replace("{parent_aui}", parent_aui)
-
-
-def _walk_mrrel(
-    con,
-    seed_codes: list[str],
-    *,
-    is_anchor,
-    max_depth: int,
-) -> list[tuple[str, str, int]]:
-    """Ancestors of ``seed_codes`` from the raw tables, one level at a time.
-
-    ``lookup.duckdb`` has no index on ``mrconso``, so a level costs one scan
-    of it, and SNOMED ancestors multiply by about fifteen per level: all
-    ancestors of one code to depth 5 are 87,000 to 143,000 rows and take one
-    to two and a half minutes. The walk therefore stops on a seed at the
-    first level that holds one of its anchors (``is_anchor(code)``), which is
-    where the answer is taken from; a seed with no anchor ancestor is walked
-    to ``max_depth``. Returns ``(query_code, ancestor_code, depth)``.
-    """
-    step = _parent_step_sql()
-    rows: dict[tuple[str, str], int] = {}
-    # The codes still to expand, per seed; a code can be under several seeds.
-    frontier: dict[str, list[str]] = {code: [code] for code in seed_codes}
-    for depth in range(1, max_depth + 1):
-        seeds_under: dict[str, list[str]] = {}
-        for seed, codes in frontier.items():
-            for code in codes:
-                seeds_under.setdefault(code, []).append(seed)
-        if not seeds_under:
-            break
-        pairs = con.execute(step, [sorted(seeds_under)]).fetchall()
-        found: dict[str, list[str]] = {}
-        for child, parent in pairs:
-            for seed in seeds_under[child]:
-                rows.setdefault((seed, parent), depth)
-                found.setdefault(seed, []).append(parent)
-        frontier = {
-            seed: parents for seed, parents in found.items()
-            if not any(is_anchor(parent) for parent in parents)
-        }
-    return [(seed, ancestor, depth) for (seed, ancestor), depth in rows.items()]
+    return _ANCESTORS_FROM_MRREL.format(
+        parent_edge=edge, parent_aui=parent_aui, max_depth=max_depth,
+    )
 
 
 _ANCESTOR_ROWS = """
-            WITH ancestors AS (
-                SELECT DISTINCT c.from_code AS query_code, c.to_code AS ancestor_code, c.depth
-                FROM mt4ds.walk_closure_limited c
-                WHERE c.source = 'SNOMEDCT_US'
-                  AND c.from_code IN (SELECT unnest(?))
-                  AND c.depth <= {max_depth}
+            WITH ancestors AS ({ancestors}
             ),
             chv_check AS (
                 SELECT DISTINCT a.query_code, a.ancestor_code, a.depth,
@@ -1329,6 +1296,10 @@ class SearchService:
         self._bm25_indexes: dict[str, dict] = {}
         self._semantic_engine = None
         self._bm25_loaded = False
+        # Refuse a misspelt MEDTERM4DS_ANCESTOR_FALLBACK here, where a server
+        # starts, rather than at the first canonical search that needs the
+        # fallback.
+        ancestor_fallback_mode()
         # Lazy-load locks (FHIR4-22): the check-then-load lazy init must not
         # race across threads (double BM25 load / dict swap under readers).
         # One lock per resource (CR-015, QC-16 review 2): under a single lock
@@ -2460,43 +2431,33 @@ class SearchService:
         # first form of this query crashed on the second.
         seed_codes = [c for c, _ in snomed_codes]
         try:
+            # No exception is caught around the two schema probes: an error
+            # there is the database failing, not a table being absent.
             # ``lookup.duckdb`` and ``data build-duckdb`` store no language
             # column; CHV and MEDLINEPLUS are English-only vocabularies.
             lat_filter = (
                 " AND m2.LAT = 'ENG'" if _column_exists(con, "mrconso", "LAT") else ""
             )
             max_depth = _ANCESTOR_FALLBACK_MAX_DEPTH
-            if table_exists(con, "walk_closure_limited"):
-                anc_rows = con.execute(
-                    _ANCESTOR_ROWS.format(lat_filter=lat_filter, max_depth=max_depth),
-                    [seed_codes],
-                ).fetchall()
+            if _closure_table_exists(con):
+                ancestors_sql = _ANCESTORS_FROM_CLOSURE
             elif mode == "prepared":
                 if db_path not in _missing_closure_warned:
                     _missing_closure_warned.add(db_path)
                     logger.warning(
                         "Ancestor fallback has no rows: %s has no "
                         "mt4ds.walk_closure_limited and %s is 'prepared'. Set "
-                        "it to 'auto' to walk the raw tables (about a second "
+                        "it to 'auto' to walk the raw tables (about two seconds "
                         "per query on such a database).",
                         db_path, _ANCESTOR_FALLBACK_ENV,
                     )
                 return []
             else:
-                walked = _walk_mrrel(
-                    con, seed_codes,
-                    is_anchor=lambda code: ("SNOMEDCT_US", code) in self._canonical_by_anchor,
-                    max_depth=max_depth,
-                )
-                flags = dict(con.execute(
-                    _CHV_FLAGS.format(lat_filter=lat_filter),
-                    [sorted({ancestor for _, ancestor, _ in walked})],
-                ).fetchall())
-                anc_rows = sorted(
-                    ((seed, ancestor, depth, flags[ancestor])
-                     for seed, ancestor, depth in walked),
-                    key=lambda row: (row[0], -row[3], row[2]),
-                )
+                ancestors_sql = _ancestors_from_mrrel_sql(max_depth)
+            anc_rows = con.execute(
+                _ANCESTOR_ROWS.format(ancestors=ancestors_sql, lat_filter=lat_filter),
+                [seed_codes],
+            ).fetchall()
         finally:
             con.close()
 

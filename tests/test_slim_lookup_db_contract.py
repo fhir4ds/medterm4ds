@@ -16,6 +16,8 @@ from pathlib import Path
 import pytest
 from slim_lookup_fixture import NDC, assert_lookup_schema, build_lookup_db
 
+from medterm4ds.services.search import SearchService
+
 SCT = "http://snomed.info/sct"
 ICD10CM = "http://hl7.org/fhir/sid/icd-10-cm"
 
@@ -86,8 +88,11 @@ class TestPythonFacade:
 
         terms = mt.connect(str(env))
         try:
-            assert [r.target.code for r in terms.parents("SNOMEDCT_US", "73211009")] == ["44054006"]
-            assert [r.target.code for r in terms.children("SNOMEDCT_US", "44054006")] == ["73211009"]
+            # Type 2 diabetes is a kind of diabetes mellitus: one direction.
+            assert [r.target.code for r in terms.parents("SNOMEDCT_US", "44054006")] == ["73211009"]
+            assert [r.target.code for r in terms.children("SNOMEDCT_US", "73211009")] == ["44054006"]
+            assert terms.parents("SNOMEDCT_US", "73211009") == []
+            assert terms.children("SNOMEDCT_US", "44054006") == []
             assert [r.target.code for r in terms.ancestors("SNOMEDCT_US", "111", max_depth=2)] == ["222", "333"]
         finally:
             terms.close()
@@ -158,8 +163,17 @@ class TestSearchAndExtraction:
         assert service.canonical("metformin", count=3)[0].anchor_code == "6809"
 
     @pytest.mark.parametrize("query", ["warmup", "zzzqxv nonsensical phrase"])
-    def test_a_canonical_miss_reaches_the_fallback_and_answers(self, service, query):
+    def test_a_canonical_miss_reaches_the_fallback_and_answers(self, service, env, monkeypatch, query):
+        reached: list = []
+        real = SearchService._ancestor_fallback
+
+        def spy(self, *args, **kwargs):
+            reached.append(args[0])
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(SearchService, "_ancestor_fallback", spy)
         assert service.canonical(query, count=3) == []
+        assert reached == [query]
 
     def test_extract_codes_a_note(self, env):
         import medterm4ds as mt
@@ -184,11 +198,14 @@ class TestFhirServer:
     def test_hierarchy_operations(self, env):
         client = _fhir_client(env)
         with client:
-            outcome = client.get(
-                "/fhir/CodeSystem/$subsumes",
-                params={"system": SCT, "codeA": "44054006", "codeB": "73211009"},
-            )
-            assert outcome.json()["parameter"][0]["valueCode"] == "subsumes"
+            def outcome_of(code_a: str, code_b: str) -> str:
+                response = client.get(
+                    "/fhir/CodeSystem/$subsumes", params={"system": SCT, "codeA": code_a, "codeB": code_b},
+                )
+                return response.json()["parameter"][0]["valueCode"]
+
+            assert outcome_of("73211009", "44054006") == "subsumes"
+            assert outcome_of("44054006", "73211009") == "subsumed-by"
             assert client.get(
                 "/fhir/ConceptMap/$translate",
                 params={"system": SCT, "code": "44054006", "targetSystem": ICD10CM},
