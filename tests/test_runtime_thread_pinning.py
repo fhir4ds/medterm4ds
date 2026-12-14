@@ -206,7 +206,8 @@ def test_ancestor_fallback_sizes_duckdb_only_when_opted_in(monkeypatch, tmp_path
 
     class _FakeCon:
         def execute(self, *a, **k):
-            return SimpleNamespace(fetchall=lambda: [])
+            # fetchone answers the schema probes (closure table, LAT column)
+            return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)
 
         def close(self):
             pass

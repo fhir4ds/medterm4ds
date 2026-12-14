@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.17] - 2026-12-14
+
+### Added
+
+- **`MEDTERM4DS_ANCESTOR_FALLBACK`** says where the ancestor fallback of a
+  canonical search takes its rows. `prepared` (the default) reads the
+  prepared closure table; `auto` walks the raw UMLS tables when that table
+  is absent; `off` disables the fallback. An unknown value is refused by
+  name.
+
+### Fixed
+
+- **A canonical search or an extraction failed on `lookup.duckdb`.** When
+  no anchor matched a query directly, the fallback for broader matches read
+  a table that only `data build-duckdb` writes, and a language column that
+  neither database builder writes. On the database `mt.connect()` builds by
+  default (and the one the terminology demo Space ships) that raised an
+  error from Python and answered 503 from the FHIR server; on a fresh
+  database from `data build-duckdb` it raised a binder error. Both cases
+  now answer. The connection the fallback opens is closed on every path.
+
+
 ## [0.0.16] - 2026-12-13
 
 ### Added

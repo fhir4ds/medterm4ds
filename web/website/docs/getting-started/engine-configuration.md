@@ -89,6 +89,24 @@ Background downloads are never automatic unless a component is first used
 and nothing is cached; campaigns stay reproducible by pinning
 `MEDTERM4DS_DATA_REVISION` (and/or the layout kill-switch).
 
+## Ancestor fallback
+
+A canonical search that finds no anchor of its own looks for one among the
+ancestors of the nearest SNOMED concepts and returns it as a `broader` match.
+`MEDTERM4DS_ANCESTOR_FALLBACK` says where the ancestors come from:
+
+- `prepared` (the default) reads `mt4ds.walk_closure_limited`, which
+  `medterm4ds data build-duckdb` and `data prepare-derived` write.
+- `auto` reads that table when the database has it and otherwise walks the
+  raw UMLS tables. `lookup.duckdb` (built by `mt.connect()` and shipped in
+  the demo Space) has only the raw tables and no index on them: the walk
+  takes about a second per query there, and several seconds when it has to
+  climb to the fifth level.
+- `off` never runs the fallback.
+
+On a database without the prepared table, `prepared` answers no fallback
+rows and logs one warning.
+
 ## GPU acceleration (extraction and semantic search)
 
 Text extraction (GLiNER) and semantic search (SapBERT) run their transformer

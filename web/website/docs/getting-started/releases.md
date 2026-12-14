@@ -4,6 +4,19 @@ title: Releases
 
 This page tracks Medical Terminology for Data Science package releases.
 
+## 0.0.17
+
+A fix release for the default database.
+
+- **Fixed**: a canonical search or an extraction that reached the ancestor
+  fallback failed on `lookup.duckdb` (the database `mt.connect()` builds
+  and the demo Space ships), answering 503 from the FHIR server; it also
+  failed on a fresh database from `data build-duckdb`, which has no
+  language column. Both now answer.
+- **`MEDTERM4DS_ANCESTOR_FALLBACK`**: `prepared` (default), `auto` or
+  `off`. `auto` gives `lookup.duckdb` broader matches by walking the raw
+  tables, at about a second per query.
+
 ## 0.0.16
 
 The athena concept map as a Parquet bulk export, terminology release
