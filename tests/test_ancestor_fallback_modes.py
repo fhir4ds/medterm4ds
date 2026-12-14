@@ -180,32 +180,73 @@ class TestLookupDb:
         CHD row. A walk that read that row as "parent" returned children."""
         monkeypatch.setenv("MEDTERM4DS_UMLS_DB", str(lookup_db))
         con = duckdb.connect(str(lookup_db))
-        con.execute("INSERT INTO mrconso VALUES ('999', 'PT', 'Narrower finding', 'A999', 'N',"
-                    " 'SNOMEDCT_US', 'C999')")
-        con.execute("INSERT INTO mrrel VALUES ('A999', 'A222', 'INVERSE_ISA', 'PAR')")
-        con.execute("INSERT INTO mrrel VALUES ('A222', 'A999', 'isa', 'CHD')")
+        con.execute("INSERT INTO mrconso VALUES ('888', 'PT', 'Child of the seed', 'A888', 'N',"
+                    " 'SNOMEDCT_US', 'C888')")
+        con.execute("INSERT INTO mrrel VALUES ('A888', 'A111', 'inverse_isa', 'PAR')")
+        con.execute("INSERT INTO mrrel VALUES ('A111', 'A888', 'isa', 'CHD')")
         con.close()
         monkeypatch.setenv(ENV, "auto")
         service, _ = _stub_service()
-        service._canonical_by_anchor = {("SNOMEDCT_US", c): f"VAL-{c}" for c in ("999", "333")}
+        service._canonical_by_anchor = {("SNOMEDCT_US", c): f"VAL-{c}" for c in ("888", "333")}
         service._canonical_by_id = {
             f"VAL-{c}": {"canonical_id": f"VAL-{c}", "domain": [], "anchor_system": "SNOMEDCT_US",
                          "anchor_code": c, "patient_friendly_name": c}
-            for c in ("999", "333")
+            for c in ("888", "333")
         }
         rows = service._ancestor_fallback("child of parent", count=5)
         assert [r.anchor_code for r in rows] == ["333"]
 
+
 class TestBothModesAgree:
-    def test_auto_and_prepared_answer_the_same_on_the_same_graph(self, lookup_db, env, monkeypatch):
-        con = duckdb.connect(str(lookup_db))
+    """``auto`` reads the closure table when there is one, so comparing the
+    two modes on one database compares nothing. The two queries are compared
+    directly, on a graph with a shared ancestor and a cycle."""
+
+    @pytest.fixture()
+    def graph_db(self, tmp_path: Path) -> Path:
+        # 111 and 555 sit under 222; 222 and 333 are parents of each other.
+        db = build_lookup_db(tmp_path / "graph.duckdb")
+        con = duckdb.connect(str(db))
+        con.execute("INSERT INTO mrconso VALUES ('555', 'PT', 'Other child finding', 'A555', 'N',"
+                    " 'SNOMEDCT_US', 'C555')")
+        con.execute("INSERT INTO mrrel VALUES ('A555', 'A222', 'inverse_isa', 'PAR')")
+        con.execute("INSERT INTO mrrel VALUES ('A222', 'A555', 'isa', 'CHD')")
+        con.execute("INSERT INTO mrrel VALUES ('A333', 'A222', 'inverse_isa', 'PAR')")
+        con.execute("INSERT INTO mrrel VALUES ('A222', 'A333', 'isa', 'CHD')")
         con.execute("CREATE SCHEMA mt4ds")
         con.execute("CREATE TABLE mt4ds.walk_closure_limited "
                     "(source VARCHAR, from_code VARCHAR, to_code VARCHAR, depth INT)")
         con.execute("INSERT INTO mt4ds.walk_closure_limited VALUES "
-                    "('SNOMEDCT_US', '111', '222', 1), ('SNOMEDCT_US', '111', '333', 2)")
+                    "('SNOMEDCT_US', '111', '222', 1), ('SNOMEDCT_US', '111', '333', 2),"
+                    "('SNOMEDCT_US', '555', '222', 1), ('SNOMEDCT_US', '555', '333', 2)")
         con.close()
-        monkeypatch.setenv("MEDTERM4DS_UMLS_DB", str(lookup_db))
+        return db
+
+    def test_the_raw_walk_and_the_closure_table_give_the_same_rows(self, graph_db):
+        con = duckdb.connect(str(graph_db), read_only=True)
+        try:
+            seeds = ["111", "555"]
+            from_closure = con.execute(
+                search_mod._ANCESTORS_FROM_CLOSURE.format(max_depth=5), [seeds],
+            ).fetchall()
+            from_raw = con.execute(search_mod._ancestors_from_mrrel_sql(5), [seeds]).fetchall()
+        finally:
+            con.close()
+        expected = [("111", "222", 1), ("111", "333", 2), ("555", "222", 1), ("555", "333", 2)]
+        assert sorted(from_closure) == expected
+        assert sorted(from_raw) == expected
+
+    def test_the_walk_stops_at_the_configured_depth(self, graph_db):
+        con = duckdb.connect(str(graph_db), read_only=True)
+        try:
+            assert con.execute(search_mod._ancestors_from_mrrel_sql(1), [["111"]]).fetchall() == [
+                ("111", "222", 1),
+            ]
+        finally:
+            con.close()
+
+    def test_both_modes_answer_the_same_through_the_service(self, graph_db, env, monkeypatch):
+        monkeypatch.setenv("MEDTERM4DS_UMLS_DB", str(graph_db))
         answers = {}
         for mode in ("auto", "prepared"):
             monkeypatch.setenv(ENV, mode)
@@ -218,13 +259,11 @@ class TestBothModesAgree:
             }
             answers[mode] = [(r.anchor_code, r.match_grade, r.matched_via_code, r.score)
                              for r in service._ancestor_fallback("child of parent", count=3)]
+        assert [row[0] for row in answers["prepared"]] == ["222"]
         assert answers["auto"] == answers["prepared"]
-        assert [row[0] for row in answers["auto"]] == ["222"]
 
 
 class TestPreparedDb:
-    """``mt4ds.walk_closure_limited`` present."""
-
     def test_auto_takes_the_closure_table_over_mrrel(self, lookup_db, env, monkeypatch):
         _add_closure_table(lookup_db)
         # The raw edge is removed: rows can only come from the closure table.

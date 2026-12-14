@@ -13,10 +13,9 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import duckdb
 import pytest
 from slim_lookup_fixture import NDC, assert_lookup_schema, build_lookup_db
-
-from medterm4ds.services.search import SearchService
 
 SCT = "http://snomed.info/sct"
 ICD10CM = "http://hl7.org/fhir/sid/icd-10-cm"
@@ -149,6 +148,53 @@ class TestPythonFacade:
             terms.close()
 
 
+class TestRawHierarchyRows:
+    """UMLS mirrors each hierarchy edge as PAR/CHD and as RB/RN. A vocabulary
+    can carry the mirrors only, and SNOMED's RN rows are not hierarchy."""
+
+    @pytest.fixture()
+    def db(self, tmp_path: Path) -> Path:
+        db = build_lookup_db(tmp_path / "mirrors.duckdb")
+        con = duckdb.connect(str(db))
+        con.executemany(
+            "INSERT INTO mrconso VALUES (?, 'PT', ?, ?, 'N', ?, ?)",
+            [("v-parent", "VANDF parent", "AVP", "VANDF", "CVP"),
+             ("v-child", "VANDF child", "AVC", "VANDF", "CVC"),
+             ("111", "Child finding", "A111", "SNOMEDCT_US", "C111"),
+             ("av", "Attribute value", "AAV", "SNOMEDCT_US", "CAV")],
+        )
+        con.executemany(
+            "INSERT INTO mrrel VALUES (?, ?, ?, ?)",
+            [("AVC", "AVP", "inverse_isa", "RB"), ("AVP", "AVC", "isa", "RN"),
+             # SNOMED: a procedure and the attribute value it carries
+             ("A111", "AAV", "isa", "RN")],
+        )
+        con.close()
+        return db
+
+    def test_a_vocabulary_with_only_the_mirrored_rows_walks_both_ways(self, db, env):
+        import medterm4ds as mt
+
+        terms = mt.connect(str(db))
+        try:
+            assert [r.target.code for r in terms.parents("VANDF", "v-child")] == ["v-parent"]
+            assert [r.target.code for r in terms.children("VANDF", "v-parent")] == ["v-child"]
+            assert terms.parents("VANDF", "v-parent") == []
+        finally:
+            terms.close()
+
+    def test_a_snomed_narrower_row_is_not_a_parent(self, db, env):
+        import medterm4ds as mt
+
+        terms = mt.connect(str(db))
+        try:
+            # 222 is the parent written as a PAR row; the attribute value is not
+            assert [r.target.code for r in terms.parents("SNOMEDCT_US", "111")] == ["222"]
+            assert [r.target.code for r in terms.children("SNOMEDCT_US", "av")] == []
+        finally:
+            terms.close()
+
+
 class TestSearchAndExtraction:
     @pytest.fixture()
     def service(self, env, monkeypatch):
@@ -165,13 +211,16 @@ class TestSearchAndExtraction:
     @pytest.mark.parametrize("query", ["warmup", "zzzqxv nonsensical phrase"])
     def test_a_canonical_miss_reaches_the_fallback_and_answers(self, service, env, monkeypatch, query):
         reached: list = []
-        real = SearchService._ancestor_fallback
+        # The class is taken at run time: earlier tests reload the module.
+        from medterm4ds.services import search as search_mod
+
+        real = search_mod.SearchService._ancestor_fallback
 
         def spy(self, *args, **kwargs):
             reached.append(args[0])
             return real(self, *args, **kwargs)
 
-        monkeypatch.setattr(SearchService, "_ancestor_fallback", spy)
+        monkeypatch.setattr(search_mod.SearchService, "_ancestor_fallback", spy)
         assert service.canonical(query, count=3) == []
         assert reached == [query]
 
@@ -230,6 +279,18 @@ class TestFhirServer:
             )
             assert response.status_code == 200, response.text
             assert [e["resource"]["code"] for e in response.json()["entry"]] == ["44054006"]
+
+
+    def test_a_misspelt_fallback_setting_stops_the_server_at_start(self, env, monkeypatch):
+        from starlette.testclient import TestClient
+
+        from medterm4ds.apps.fhir_api import FhirApiSettings, create_fhir_app
+
+        monkeypatch.setenv("MEDTERM4DS_ANCESTOR_FALLBACK", "sometimes")
+        app = create_fhir_app(FhirApiSettings(db_path=env, prepare_cache=False))
+        with pytest.raises(ValueError, match="MEDTERM4DS_ANCESTOR_FALLBACK.*sometimes"):
+            with TestClient(app):
+                pass
 
 
 class TestRestServer:

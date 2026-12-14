@@ -100,7 +100,7 @@ ancestors of the nearest SNOMED concepts and returns it as a `broader` match.
 - `auto` reads that table when the database has it and otherwise walks the
   raw UMLS tables. `lookup.duckdb` (built by `mt.connect()` and shipped in
   the demo Space) has only the raw tables and no index on them: the walk
-  takes about a second per query there.
+  takes two to five seconds per query there, on the connection every request shares.
 - `off` never runs the fallback.
 
 On a database without the prepared table, `prepared` answers no fallback

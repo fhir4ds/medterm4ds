@@ -329,8 +329,9 @@ MAX_SEARCH_COUNT = 200
 # Where ``SearchService._ancestor_fallback`` takes its ancestor rows.
 ANCESTOR_FALLBACK_MODES = ("auto", "prepared", "off")
 # ``prepared``: on ``lookup.duckdb`` (no index on ``mrconso``) ``auto`` costs
-# about a second per query that reaches the fallback, on the one database
-# connection every request shares (measured on a database of the Space's size).
+# two to five seconds per query that reaches the fallback (more seeds cost
+# more), on the one database connection every request shares; measured on a
+# database of the Space's size.
 DEFAULT_ANCESTOR_FALLBACK_MODE = "prepared"
 _ANCESTOR_FALLBACK_ENV = "MEDTERM4DS_ANCESTOR_FALLBACK"
 _ANCESTOR_FALLBACK_MAX_DEPTH = 5
@@ -346,7 +347,7 @@ def ancestor_fallback_mode() -> str:
     ``auto``
         The closure table when the database has it; otherwise the raw
         tables, five levels up. Same answer either way. ``lookup.duckdb``
-        has no index on ``mrconso``, so the walk takes about a second
+        has no index on ``mrconso``, so the walk takes two to five seconds
         per query there.
     ``off``
         No ancestor fallback.
@@ -398,13 +399,13 @@ _ANCESTORS_FROM_CLOSURE = """
                 FROM mt4ds.walk_closure_limited c
                 WHERE c.source = 'SNOMEDCT_US'
                   AND c.from_code IN (SELECT unnest(?))
-                  AND c.depth <= 5
+                  AND c.depth <= {max_depth}
 """
 # The same ancestors from the raw UMLS tables, for a database without the
 # closure table. Direction comes from mrrel REL (``_source_hierarchy_join_sql``),
 # never from RELA. ``lookup.duckdb`` has no index on ``mrconso``: this costs
-# about a second per query there (one thread), against milliseconds for
-# the closure table.
+# two to five seconds per query there (one thread; the fallback seeds up to
+# ``max(count * 3, 10)`` codes), against milliseconds for the closure table.
 _ANCESTORS_FROM_MRREL = """
                 WITH RECURSIVE ancestors(query_code, ancestor_code, depth) AS (
                     SELECT s.code, p.CODE, 1
@@ -420,7 +421,8 @@ _ANCESTORS_FROM_MRREL = """
                     JOIN mrconso p ON p.AUI = {parent_aui} AND p.SAB = 'SNOMEDCT_US'
                     WHERE a.depth < {max_depth}
                 )
-                SELECT query_code, ancestor_code, depth FROM ancestors
+                SELECT query_code, ancestor_code, MIN(depth) AS depth
+                FROM ancestors GROUP BY 1, 2
 """
 
 
@@ -2396,9 +2398,8 @@ class SearchService:
         if not db_path:
             logger.warning(
                 "Ancestor fallback disabled: no UMLS DB configured. Set "
-                "MEDTERM4DS_UMLS_DB (or MEDTERM4DS_DB) to the DuckDB file "
-                "with mt4ds.walk_closure_limited to enable broader-result "
-                "fallback for semantic queries."
+                "MEDTERM4DS_UMLS_DB (or MEDTERM4DS_DB) to a UMLS DuckDB file "
+                "to enable broader-result fallback for canonical queries."
             )
             return []
         # Size the pool this library opens when the operator opted in
@@ -2419,8 +2420,7 @@ class SearchService:
             # programming error is not caught here: it propagates.
             logger.warning(
                 "Ancestor fallback disabled: cannot open UMLS DB at %s "
-                "(%s: %s). Set MEDTERM4DS_UMLS_DB to a valid DuckDB file "
-                "with mt4ds.walk_closure_limited.",
+                "(%s: %s). Set MEDTERM4DS_UMLS_DB to a readable DuckDB file.",
                 db_path, type(exc).__name__, exc,
             )
             return []
@@ -2440,15 +2440,15 @@ class SearchService:
             )
             max_depth = _ANCESTOR_FALLBACK_MAX_DEPTH
             if _closure_table_exists(con):
-                ancestors_sql = _ANCESTORS_FROM_CLOSURE
+                ancestors_sql = _ANCESTORS_FROM_CLOSURE.format(max_depth=max_depth)
             elif mode == "prepared":
                 if db_path not in _missing_closure_warned:
                     _missing_closure_warned.add(db_path)
                     logger.warning(
                         "Ancestor fallback has no rows: %s has no "
                         "mt4ds.walk_closure_limited and %s is 'prepared'. Set "
-                        "it to 'auto' to walk the raw tables (about a second "
-                        "per query on such a database).",
+                        "it to 'auto' to walk the raw tables (two to five "
+                        "seconds per query on such a database).",
                         db_path, _ANCESTOR_FALLBACK_ENV,
                     )
                 return []

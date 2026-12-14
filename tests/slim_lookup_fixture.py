@@ -40,11 +40,11 @@ _ATOMS = [
 # (AUI1, AUI2, RELA, REL). UMLS writes each hierarchy edge twice: PAR
 # rows store the child first, CHD rows the parent first.
 _EDGES = [
-    ("A44054006", "A73211009", "INVERSE_ISA", "PAR"),
+    ("A44054006", "A73211009", "inverse_isa", "PAR"),
     ("A73211009", "A44054006", "isa", "CHD"),
-    ("A111", "A222", "INVERSE_ISA", "PAR"),
+    ("A111", "A222", "inverse_isa", "PAR"),
     ("A222", "A111", "isa", "CHD"),
-    ("A222", "A333", "INVERSE_ISA", "PAR"),
+    ("A222", "A333", "inverse_isa", "PAR"),
     ("A333", "A222", "isa", "CHD"),
 ]
 

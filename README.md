@@ -129,7 +129,7 @@ Valid result types: `condition`, `symptom`, `lab`, `vital`, `medication`,
   `search canonical` takes its rows. `prepared` (the default) reads
   `mt4ds.walk_closure_limited`, which `data build-duckdb` writes;
   `auto` walks the raw tables when that table is absent (`lookup.duckdb`),
-  about a second per query there; `off` disables the fallback
+  two to five seconds per query there; `off` disables the fallback
 - `MEDTERM4DS_SEARCH_INDEX_DIR` — BM25 index directory
 - `MEDTERM4DS_EMBEDDING_MODEL_DIR` — SapBERT model directory
 

@@ -583,20 +583,37 @@ def _source_hierarchy_join_sql(
             f"CASE WHEN {rel_alias}.AUI2 = {current_aui_expr} "
             f"THEN {rel_alias}.AUI1 ELSE {rel_alias}.AUI2 END",
         )
-    # Direction from REL alone, like the two families above. This form
-    # also matched ``RELA = 'isa'`` rows with the code in AUI1, and UMLS
-    # writes those as CHD rows with the PARENT in AUI1: every child came
-    # back as a parent, so parents and children were the same set.
+    # Direction from REL alone, like the two families above. The earlier
+    # form also matched ``RELA = 'isa'`` rows with the code in AUI1; UMLS
+    # writes those as CHD or RN rows with the PARENT in AUI1, so every child
+    # came back as a parent and parents and children were the same set.
+    #
+    # PAR and CHD are mirrored by RB (``inverse_isa``) and RN (``isa``).
+    # SNOMED writes both mirrors and its RN rows link a procedure to the
+    # attribute value it carries, not to a relative: it keeps the PAR/CHD
+    # rows only, which is also what its ``walk_edges`` builder reads. A
+    # vocabulary with nothing else (VANDF, MMSL, UWDA) needs the mirrors.
+    isa_rela = (
+        f" AND (COALESCE(lower({rel_alias}.RELA), '') IN ('isa', 'inverse_isa'))"
+    )
+    if source.upper() == "SNOMEDCT_US":
+        child_rows, parent_rows = "'PAR'", "'CHD'"
+    else:
+        child_rows, parent_rows = "'PAR', 'RB'", "'CHD', 'RN'"
     if upward:
         return (
-            f"(({rel_alias}.AUI1 = {current_aui_expr} AND {rel_alias}.REL = 'PAR') "
-            f"OR ({rel_alias}.AUI2 = {current_aui_expr} AND {rel_alias}.REL = 'CHD'))",
+            f"(({rel_alias}.AUI1 = {current_aui_expr} AND {rel_alias}.REL IN ({child_rows})"
+            f"{isa_rela}) "
+            f"OR ({rel_alias}.AUI2 = {current_aui_expr} AND {rel_alias}.REL IN ({parent_rows})"
+            f"{isa_rela}))",
             f"CASE WHEN {rel_alias}.AUI1 = {current_aui_expr} "
             f"THEN {rel_alias}.AUI2 ELSE {rel_alias}.AUI1 END",
         )
     return (
-        f"(({rel_alias}.AUI2 = {current_aui_expr} AND {rel_alias}.REL = 'PAR') "
-        f"OR ({rel_alias}.AUI1 = {current_aui_expr} AND {rel_alias}.REL = 'CHD'))",
+        f"(({rel_alias}.AUI2 = {current_aui_expr} AND {rel_alias}.REL IN ({child_rows})"
+        f"{isa_rela}) "
+        f"OR ({rel_alias}.AUI1 = {current_aui_expr} AND {rel_alias}.REL IN ({parent_rows})"
+        f"{isa_rela}))",
         f"CASE WHEN {rel_alias}.AUI2 = {current_aui_expr} "
         f"THEN {rel_alias}.AUI1 ELSE {rel_alias}.AUI2 END",
     )
