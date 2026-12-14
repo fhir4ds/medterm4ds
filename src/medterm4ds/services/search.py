@@ -37,6 +37,7 @@ from medterm4ds.core.env import env_str
 from medterm4ds.core.models import CodeRef
 from medterm4ds.core.normalize import SOURCE_LABELS, expand_source_aliases
 from medterm4ds.core.paths import env_pin, terminology_root
+from medterm4ds.engines.duckdb._engine_base import _source_hierarchy_join_sql
 
 logger = logging.getLogger(__name__)
 
@@ -324,6 +325,134 @@ MAX_QUERY_CHARS = 1000
 # $search page cap; the route's ``Query(le=...)`` and POST parser read it
 # from here so the surfaces cannot drift apart again.
 MAX_SEARCH_COUNT = 200
+
+# Where ``SearchService._ancestor_fallback`` takes its ancestor rows.
+ANCESTOR_FALLBACK_MODES = ("auto", "prepared", "off")
+# ``prepared``: on ``lookup.duckdb`` (no index on ``mrconso``) ``auto`` costs
+# two to five seconds per query that reaches the fallback (more seeds cost
+# more), on the one database connection every request shares; measured on a
+# database of the Space's size.
+DEFAULT_ANCESTOR_FALLBACK_MODE = "prepared"
+_ANCESTOR_FALLBACK_ENV = "MEDTERM4DS_ANCESTOR_FALLBACK"
+_ANCESTOR_FALLBACK_MAX_DEPTH = 5
+
+
+def ancestor_fallback_mode() -> str:
+    """``MEDTERM4DS_ANCESTOR_FALLBACK``, read at call time.
+
+    ``prepared`` (the default)
+        ``mt4ds.walk_closure_limited`` only. A database without it
+        (``lookup.duckdb``, the auto-provisioned and Space database)
+        answers no fallback rows, with one warning.
+    ``auto``
+        The closure table when the database has it; otherwise the raw
+        tables, five levels up. Same answer either way. ``lookup.duckdb``
+        has no index on ``mrconso``, so the walk takes two to five seconds
+        per query there.
+    ``off``
+        No ancestor fallback.
+
+    Unset or blank is ``DEFAULT_ANCESTOR_FALLBACK_MODE``. Any other value
+    is a ``ValueError`` that names the variable.
+    """
+    value = env_str(_ANCESTOR_FALLBACK_ENV)
+    if value is None:
+        return DEFAULT_ANCESTOR_FALLBACK_MODE
+    mode = value.strip().lower()
+    if mode not in ANCESTOR_FALLBACK_MODES:
+        raise ValueError(
+            f"environment variable {_ANCESTOR_FALLBACK_ENV} must be one of "
+            f"{', '.join(ANCESTOR_FALLBACK_MODES)}; got {value!r}"
+        )
+    return mode
+
+
+_missing_closure_warned: set[str] = set()
+
+
+def _closure_table_exists(con) -> bool:
+    """Whether the connection's database has ``mt4ds.walk_closure_limited``.
+
+    Unlike ``services.prepared_primitives.table_exists`` this does not
+    turn an error into "absent": here "absent" answers no fallback rows,
+    and a database that cannot be asked is an operational failure.
+    """
+    row = con.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_schema = 'mt4ds' AND table_name = 'walk_closure_limited' LIMIT 1"
+    ).fetchone()
+    return row is not None
+
+
+def _column_exists(con, table: str, column: str) -> bool:
+    row = con.execute(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE lower(table_name) = ? AND lower(column_name) = ? LIMIT 1",
+        [table.lower(), column.lower()],
+    ).fetchone()
+    return row is not None
+
+
+# The ancestors of the seed codes from the prepared closure table.
+_ANCESTORS_FROM_CLOSURE = """
+                SELECT DISTINCT c.from_code AS query_code, c.to_code AS ancestor_code, c.depth
+                FROM mt4ds.walk_closure_limited c
+                WHERE c.source = 'SNOMEDCT_US'
+                  AND c.from_code IN (SELECT unnest(?))
+                  AND c.depth <= {max_depth}
+"""
+# The same ancestors from the raw UMLS tables, for a database without the
+# closure table. Direction comes from mrrel REL (``_source_hierarchy_join_sql``),
+# never from RELA. ``lookup.duckdb`` has no index on ``mrconso``: this costs
+# two to five seconds per query there (one thread; the fallback seeds up to
+# ``max(count * 3, 10)`` codes), against milliseconds for the closure table.
+_ANCESTORS_FROM_MRREL = """
+                WITH RECURSIVE ancestors(query_code, ancestor_code, depth) AS (
+                    SELECT s.code, p.CODE, 1
+                    FROM (SELECT unnest(?) AS code) s
+                    JOIN mrconso c ON c.SAB = 'SNOMEDCT_US' AND c.CODE = s.code
+                    JOIN mrrel r ON {parent_edge}
+                    JOIN mrconso p ON p.AUI = {parent_aui} AND p.SAB = 'SNOMEDCT_US'
+                    UNION
+                    SELECT a.query_code, p.CODE, a.depth + 1
+                    FROM ancestors a
+                    JOIN mrconso c ON c.SAB = 'SNOMEDCT_US' AND c.CODE = a.ancestor_code
+                    JOIN mrrel r ON {parent_edge}
+                    JOIN mrconso p ON p.AUI = {parent_aui} AND p.SAB = 'SNOMEDCT_US'
+                    WHERE a.depth < {max_depth}
+                )
+                SELECT query_code, ancestor_code, MIN(depth) AS depth
+                FROM ancestors GROUP BY 1, 2
+"""
+
+
+def _ancestors_from_mrrel_sql(max_depth: int) -> str:
+    edge, parent_aui = _source_hierarchy_join_sql("SNOMEDCT_US", "c.AUI", upward=True)
+    return _ANCESTORS_FROM_MRREL.format(
+        parent_edge=edge, parent_aui=parent_aui, max_depth=max_depth,
+    )
+
+
+_ANCESTOR_ROWS = """
+            WITH ancestors AS ({ancestors}
+            ),
+            chv_check AS (
+                SELECT DISTINCT a.query_code, a.ancestor_code, a.depth,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM mrconso m1
+                        JOIN mrconso m2 ON m2.CUI = m1.CUI
+                            AND m2.SAB IN ('CHV', 'MEDLINEPLUS')
+                            AND m2.SUPPRESS = 'N'{lat_filter}
+                        WHERE m1.CODE = a.ancestor_code
+                          AND m1.SAB = 'SNOMEDCT_US'
+                          AND m1.SUPPRESS = 'N'
+                    ) THEN 1 ELSE 0 END AS has_chv
+                FROM ancestors a
+            )
+            SELECT query_code, ancestor_code, depth, has_chv
+            FROM chv_check
+            ORDER BY query_code, has_chv DESC, depth
+"""
 
 
 def _grade_concept_hit(score: float, query: str, surface: str) -> str:
@@ -1169,6 +1298,10 @@ class SearchService:
         self._bm25_indexes: dict[str, dict] = {}
         self._semantic_engine = None
         self._bm25_loaded = False
+        # Refuse a misspelt MEDTERM4DS_ANCESTOR_FALLBACK here, where a server
+        # starts, rather than at the first canonical search that needs the
+        # fallback.
+        ancestor_fallback_mode()
         # Lazy-load locks (FHIR4-22): the check-then-load lazy init must not
         # race across threads (double BM25 load / dict swap under readers).
         # One lock per resource (CR-015, QC-16 review 2): under a single lock
@@ -2221,6 +2354,9 @@ class SearchService:
         if sources:
             if "SNOMEDCT_US" not in expand_source_aliases(sources):
                 return []
+        mode = ancestor_fallback_mode()
+        if mode == "off":
+            return []
 
         engine = self._ensure_semantic()
         engine._ensure_loaded()
@@ -2262,9 +2398,8 @@ class SearchService:
         if not db_path:
             logger.warning(
                 "Ancestor fallback disabled: no UMLS DB configured. Set "
-                "MEDTERM4DS_UMLS_DB (or MEDTERM4DS_DB) to the DuckDB file "
-                "with mt4ds.walk_closure_limited to enable broader-result "
-                "fallback for semantic queries."
+                "MEDTERM4DS_UMLS_DB (or MEDTERM4DS_DB) to a UMLS DuckDB file "
+                "to enable broader-result fallback for canonical queries."
             )
             return []
         # Size the pool this library opens when the operator opted in
@@ -2285,45 +2420,46 @@ class SearchService:
             # programming error is not caught here: it propagates.
             logger.warning(
                 "Ancestor fallback disabled: cannot open UMLS DB at %s "
-                "(%s: %s). Set MEDTERM4DS_UMLS_DB to a valid DuckDB file "
-                "with mt4ds.walk_closure_limited.",
+                "(%s: %s). Set MEDTERM4DS_UMLS_DB to a readable DuckDB file.",
                 db_path, type(exc).__name__, exc,
             )
             return []
 
-        codes_str = ','.join(f"'{c}'" for c, _ in snomed_codes)
-        # walk_closure_limited: from_code=descendant, to_code=ancestor
-        # Find ancestors of the query codes. For each ancestor, also check if
-        # it has a CHV/MLP consumer name — CHV/MLP presence indicates the
-        # ancestor is at the right consumer level (not too broad). We prefer
-        # CHV-bearing ancestors over non-CHV ones at the same depth.
-        anc_rows = con.execute(f"""
-            WITH ancestors AS (
-                SELECT c.from_code AS query_code, c.to_code AS ancestor_code, c.depth
-                FROM mt4ds.walk_closure_limited c
-                WHERE c.source = 'SNOMEDCT_US'
-                  AND c.from_code IN ({codes_str})
-                  AND c.depth <= 5
-            ),
-            chv_check AS (
-                SELECT DISTINCT a.query_code, a.ancestor_code, a.depth,
-                    CASE WHEN EXISTS (
-                        SELECT 1 FROM mrconso m1
-                        JOIN mrconso m2 ON m2.CUI = m1.CUI
-                            AND m2.SAB IN ('CHV', 'MEDLINEPLUS')
-                            AND m2.SUPPRESS = 'N'
-                            AND m2.LAT = 'ENG'
-                        WHERE m1.CODE = a.ancestor_code
-                          AND m1.SAB = 'SNOMEDCT_US'
-                          AND m1.SUPPRESS = 'N'
-                    ) THEN 1 ELSE 0 END AS has_chv
-                FROM ancestors a
+        # Both real database schemas are served (v0.0.17): the prepared
+        # one (``data build-duckdb``) and ``lookup.duckdb`` (auto-provisioned,
+        # Space), which has no ``mt4ds`` schema and no ``LAT`` column. The
+        # first form of this query crashed on the second.
+        seed_codes = [c for c, _ in snomed_codes]
+        try:
+            # No exception is caught around the two schema probes: an error
+            # there is the database failing, not a table being absent.
+            # ``lookup.duckdb`` and ``data build-duckdb`` store no language
+            # column; CHV and MEDLINEPLUS are English-only vocabularies.
+            lat_filter = (
+                " AND m2.LAT = 'ENG'" if _column_exists(con, "mrconso", "LAT") else ""
             )
-            SELECT query_code, ancestor_code, depth, has_chv
-            FROM chv_check
-            ORDER BY query_code, has_chv DESC, depth
-        """).fetchall()
-        con.close()
+            max_depth = _ANCESTOR_FALLBACK_MAX_DEPTH
+            if _closure_table_exists(con):
+                ancestors_sql = _ANCESTORS_FROM_CLOSURE.format(max_depth=max_depth)
+            elif mode == "prepared":
+                if db_path not in _missing_closure_warned:
+                    _missing_closure_warned.add(db_path)
+                    logger.warning(
+                        "Ancestor fallback has no rows: %s has no "
+                        "mt4ds.walk_closure_limited and %s is 'prepared'. Set "
+                        "it to 'auto' to walk the raw tables (two to five "
+                        "seconds per query on such a database).",
+                        db_path, _ANCESTOR_FALLBACK_ENV,
+                    )
+                return []
+            else:
+                ancestors_sql = _ancestors_from_mrrel_sql(max_depth)
+            anc_rows = con.execute(
+                _ANCESTOR_ROWS.format(ancestors=ancestors_sql, lat_filter=lat_filter),
+                [seed_codes],
+            ).fetchall()
+        finally:
+            con.close()
 
         # Build: query_code → [(ancestor_code, depth, has_chv), ...] sorted by
         # CHV preference first, then depth. CHV-bearing ancestors are preferred

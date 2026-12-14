@@ -4,6 +4,25 @@ title: Releases
 
 This page tracks Medical Terminology for Data Science package releases.
 
+## 0.0.17
+
+A fix release for the default database.
+
+- **Fixed**: a canonical search or an extraction that reached the ancestor
+  fallback failed on `lookup.duckdb` (the database `mt.connect()` builds
+  and the demo Space ships), answering 503 from the FHIR server; it also
+  failed on a fresh database from `data build-duckdb`, which has no
+  language column. Both now answer. By default such a database answers no
+  broader matches; set `MEDTERM4DS_ANCESTOR_FALLBACK` to `auto` to get them
+  (two to five seconds per query there).
+- **Fixed**: on `lookup.duckdb` the SNOMED hierarchy was inverted (every
+  child also came back as a parent, and `$subsumes` answered `subsumes`
+  both ways). `parents`, `children`, `ancestors`, `descendants`, `$subsumes`
+  and `is-a` expansion now follow the row direction.
+- **`MEDTERM4DS_ANCESTOR_FALLBACK`**: `prepared` (default), `auto` or
+  `off`. `auto` gives `lookup.duckdb` broader matches by walking the raw
+  tables, at two to five seconds per query.
+
 ## 0.0.16
 
 The athena concept map as a Parquet bulk export, terminology release
