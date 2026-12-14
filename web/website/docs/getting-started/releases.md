@@ -18,9 +18,7 @@ A fix release for the default database.
 - **Fixed**: on `lookup.duckdb` the SNOMED hierarchy was inverted (every
   child also came back as a parent, and `$subsumes` answered `subsumes`
   both ways). `parents`, `children`, `ancestors`, `descendants`, `$subsumes`
-  and `is-a` expansion now follow the row direction. SNOMED to ICD-10
-  mappings that fall back to broader SNOMED concepts change on every
-  database, because the same walk fed them.
+  and `is-a` expansion now follow the row direction.
 - **`MEDTERM4DS_ANCESTOR_FALLBACK`**: `prepared` (default), `auto` or
   `off`. `auto` gives `lookup.duckdb` broader matches by walking the raw
   tables, at two to five seconds per query.

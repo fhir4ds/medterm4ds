@@ -39,11 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their hierarchy in the mirrored broader/narrower rows (VANDF, MMSL, UWDA
   and similar) had the narrower half returned as parents and are corrected
   by the same change.
-- **SNOMED to ICD-10-CM and ICD-10-PCS mappings that fall back to broader
-  SNOMED concepts change.** The fallback read the semantic types of a
-  concept's relatives from the raw tables with the inverted direction
-  above, so a child's types counted. It now reads its ancestors'. This
-  path runs on every database, prepared ones included.
 
 
 ## [0.0.16] - 2026-12-13
