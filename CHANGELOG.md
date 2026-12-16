@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.18] - 2026-12-16
+
+### Changed
+
+- **The DuckDB range admits 2.0.1: `duckdb>=0.9.0,<2.0.2`** (was
+  `<2.0.1`). The earlier cap mirrored fhir4ds, whose DuckDB extension needs
+  an exact version; medterm4ds loads no DuckDB extension, so it follows
+  fhir4ds to the latest patch of each minor line. The CI matrix now runs the
+  full suite on 1.5.6 and 2.0.1 (it ran on 1.5.5, 1.5.6 and 2.0.0), so an
+  install of medterm4ds and fhir4ds resolves one DuckDB. 1.5.5 and 2.0.0
+  are no longer tested. The floor is unchanged.
+
 ## [0.0.17] - 2026-12-14
 
 ### Added

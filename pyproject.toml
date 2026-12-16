@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "medterm4ds"
-version = "0.0.17"
+version = "0.0.18"
 description = "Medical terminology utilities for data science workflows"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,7 +23,11 @@ authors = [
     { name = "Montavon Informatics LLC" }
 ]
 dependencies = [
-    "duckdb>=0.9.0,<2.0.1",  # CI matrix: 1.5.5/1.5.6/2.0.0. 2.0.1 cap mirrors fhir4ds (exact-version extension loading); lift when 2.0.1 is matrix-tested
+    # CI matrix (duckdb-versions): the full suite on 1.5.6 and 2.0.1, the
+    # latest patch of each minor line, as in fhir4ds. medterm4ds loads no
+    # DuckDB extension, so the exact-version extension rule of 2.0.1 does not
+    # bind it; the top of the range follows the newest matrix-tested release.
+    "duckdb>=0.9.0,<2.0.2",
     "huggingface_hub>=0.20.0",
 ]
 
