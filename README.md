@@ -135,14 +135,15 @@ Valid result types: `condition`, `symptom`, `lab`, `vital`, `medication`,
 
 ### DuckDB compatibility
 
-Default installs pin `duckdb>=0.9.0,<2`; the 1.x line is the supported
-default. **DuckDB 2.x is opt-in** — the full test suite passes on it
-(CI covers 1.5.5, 1.5.6 and 2.0.0), but it is not installed by default,
-so an upgrade is an explicit operator decision:
+The dependency range is `duckdb>=0.9.0,<2.0.2`. The full test suite is run
+on the latest patch of each minor line (CI: 1.5.6 and 2.0.1), the same two
+versions fhir4ds tests, so installing both packages resolves one DuckDB. A
+fresh install takes the newest release in the range. To stay on the 1.5
+line instead:
 
 ```bash
 pip install medterm4ds
-pip install --no-deps "duckdb>=2.0.0,<3"   # explicit 2.x opt-in
+pip install --no-deps "duckdb>=1.5.6,<2"   # stay on the 1.5 line
 medterm4ds --version                       # sanity check (prints medterm4ds <version>)
 ```
 

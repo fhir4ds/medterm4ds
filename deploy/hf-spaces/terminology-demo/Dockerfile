@@ -24,13 +24,13 @@ RUN pip install --no-cache-dir -r /app/requirements.txt \
     && pip install --no-cache-dir \
         https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
 
-# medterm4ds v0.0.17 from PyPI (the ancestor fallback and the SNOMED
+# medterm4ds v0.0.18 from PyPI (the DuckDB range that follows fhir4ds; the
 # hierarchy no longer fail or invert on lookup.duckdb; the
 # OMOP code -> concept_id map builder and
 # the wider athena $translate that athena_concept_map.py imports; everything
 # of v0.0.15: validated arguments at every boundary, FHIR request-body and
 # advertised-address repairs, stage-then-swap cache repairs).
-RUN pip install --no-cache-dir "medterm4ds[fhir,search,extraction]==0.0.17"
+RUN pip install --no-cache-dir "medterm4ds[fhir,search,extraction]==0.0.18"
 
 # Bake the pinned GLiNER NER weights into the image so /extract needs no
 # runtime download (pinned revision from services/extraction.py).
