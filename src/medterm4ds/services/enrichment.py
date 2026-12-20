@@ -29,6 +29,7 @@ from typing import Any, Sequence
 
 from medterm4ds.core.enrichment_contract import (
     ENRICHMENT_CONTRACT_VERSION,
+    FINDING_CODE_REPLACED,
     FINDING_NO_TARGETS,
     FINDING_VERSION_MISMATCH,
     OUTCOME_AMBIGUOUS,
@@ -242,8 +243,9 @@ def enrich_codes(
         if key in by_key:
             continue
         sab = _resolve_system(inp.system)
-        if sab is None or not inp.code.strip():
-            reason = "unknown system" if sab is None else "empty code"
+        # invalid_code: unknown/URI-form system. (Empty codes cannot
+        # occur here — EnrichmentInput's constructor rejects them.)
+        if sab is None:
             by_key[key] = EnrichmentResult(
                 input=inp,
                 outcome=OUTCOME_INVALID_CODE,
@@ -253,7 +255,7 @@ def enrich_codes(
                 findings=(),
                 policy_digest=digest,
             )
-            logger.warning("Enrichment invalid input (%s): %r", reason, inp)
+            logger.warning("Enrichment invalid input (unknown system): %r", inp)
         else:
             pending.append((inp, sab))
 
@@ -307,7 +309,6 @@ def _enrich_distinct(
                 _evaluate(
                     inp,
                     sab,
-                    ref,
                     resolutions.get(ref),
                     infos.get(ref),
                     mappings_by_ref.get(ref, []),
@@ -323,7 +324,6 @@ def _enrich_distinct(
 def _evaluate(
     inp: EnrichmentInput,
     sab: str,
-    ref: CodeRef,
     resolution: CodeResolution | None,
     info: CodeInfo | None,
     mappings: list[CodeMapping],
@@ -341,16 +341,21 @@ def _evaluate(
     ):
         findings.append(FINDING_VERSION_MISMATCH)
 
-    # Outcome precedence (design §5.2/§5.3): ambiguous and inactive win
-    # over everything — nothing unsafe is ever automatic.
+    # Outcome precedence (design §5.2/§5.3): ambiguous, inactive and
+    # replaced win over everything — nothing unsafe is ever automatic.
+    # A replaced code has a current replacement (mrrel replaced_by) but
+    # intra-vocabulary replacement is not in the v0 catalogue, so the
+    # honest answer is inactive + a code_replaced finding (CR-001).
     if resolution is not None and resolution.status == "ambiguous":
         outcome = OUTCOME_AMBIGUOUS
         targets: tuple[EnrichmentTarget, ...] = ()
-    elif resolution is not None and resolution.status == "historical":
+    elif resolution is not None and resolution.status in ("historical", "replaced"):
         outcome = OUTCOME_INACTIVE
         targets = ()
+        if resolution.status == "replaced":
+            findings.append(FINDING_CODE_REPLACED)
     else:
-        targets = tuple(_collect_targets(sab, ref, resolution, mappings, pol))
+        targets = tuple(_collect_targets(sab, resolution, mappings, pol))
         if targets and _is_automatic(sab, targets, pol):
             outcome = OUTCOME_AUTO_ENRICHED
         elif targets:
@@ -378,7 +383,6 @@ def _evaluate(
 
 def _collect_targets(
     sab: str,
-    ref: CodeRef,
     resolution: CodeResolution | None,
     mappings: list[CodeMapping],
     pol: EnrichmentPolicy,

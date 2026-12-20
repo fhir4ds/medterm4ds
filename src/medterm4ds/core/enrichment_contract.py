@@ -54,6 +54,7 @@ ENRICHMENT_OUTCOMES = frozenset(
 # Machine-readable finding codes carried on EnrichmentResult.findings.
 FINDING_VERSION_MISMATCH = "declared_version_differs"
 FINDING_NO_TARGETS = "no_mapping_targets"
+FINDING_CODE_REPLACED = "code_replaced"
 FINDING_TARGETS_TRUNCATED = "mapping_targets_truncated"
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")

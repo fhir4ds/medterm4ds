@@ -214,6 +214,28 @@ class TestOutcomes:
         assert res.outcome == "inactive"
         assert res.lookup is not None and res.lookup["suppress"] == "O"
 
+    def test_replaced_code_reports_inactive_not_validated(self, tmp_path: Path) -> None:
+        # CR-001 regression: an obsolete code WITH a current replacement
+        # (mrrel RELA replaced_by) must not fall through to 'validated'
+        # with the obsolete display.
+        db = build_lookup_db(tmp_path / "repl.duckdb")
+        con = duckdb.connect(str(db))
+        try:
+            con.execute(
+                "INSERT INTO mrconso VALUES"
+                " ('777', 'PT', 'Retired concept', 'A777', 'O', 'ICD10CM', 'C777'),"
+                " ('778', 'PT', 'Current concept', 'A778', 'N', 'ICD10CM', 'C777')"
+            )
+            con.execute(
+                "INSERT INTO mrrel VALUES ('A777', 'A778', 'replaced_by', 'RB')"
+            )
+        finally:
+            con.close()
+        (res,) = enrich_codes([EnrichmentInput(system="ICD10CM", code="777")], _engine(db))
+        assert res.outcome == "inactive"
+        assert "code_replaced" in res.findings
+        assert res.outcome != "validated"
+
 
 class TestInvariants:
     def test_invariant_1_release_and_contract_version_everywhere(
