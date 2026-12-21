@@ -3310,11 +3310,14 @@ class SearchService:
             # Stop on satisfaction, or when the engine has nothing more to
             # give. ``search`` truncates to top_k, so the row count is NOT
             # an exhaustion signal — ask the engine (it caps each category
-            # at its index size).
+            # at its index size). An engine without that answer keeps
+            # growing to the cap; provenance of exhaustion must never be
+            # the reason a query breaks.
+            exhausted = getattr(engine, "search_exhausted", None)
             if (
                 len(results) >= count
-                or engine.search_exhausted(categories, k)
                 or k >= MAX_SEARCH_COUNT
+                or (exhausted is not None and exhausted(categories, k))
             ):
                 return results
             k = min(k * 3, MAX_SEARCH_COUNT)
