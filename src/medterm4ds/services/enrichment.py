@@ -24,8 +24,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Sequence
+from typing import Any
 
 from medterm4ds.core.enrichment_contract import (
     ENRICHMENT_CONTRACT_VERSION,
@@ -281,27 +282,27 @@ def _enrich_distinct(
     refs = [CodeRef(source=sab, code=inp.code) for inp, sab in pending]
 
     resolutions = dict(
-        zip(refs, resolve_codes(refs, engine, resolve_mode=pol.resolve_mode))
+        zip(refs, resolve_codes(refs, engine, resolve_mode=pol.resolve_mode), strict=True)
     )
     infos = dict(
-        zip(refs, get_code_infos(refs, engine, resolve_mode=pol.resolve_mode))
+        zip(refs, get_code_infos(refs, engine, resolve_mode=pol.resolve_mode), strict=True)
     )
 
     # One batched mapping call per (source SAB, target SAB) catalogue pair.
     pair_refs: dict[tuple[str, str], list[CodeRef]] = {}
-    for (_, sab), ref in zip(pending, refs):
+    for (_, sab), ref in zip(pending, refs, strict=True):
         for entry in pol.entries_for_source(sab):
             if entry.target is not None and entry.target != sab:
                 pair_refs.setdefault((sab, entry.target), []).append(ref)
     mappings_by_ref: dict[CodeRef, list[CodeMapping]] = {}
-    for (src, tgt), prefs in pair_refs.items():
+    for (_src, tgt), prefs in pair_refs.items():
         for m in get_code_mappings(
             prefs, engine, target_sources=[tgt], resolve_mode=pol.resolve_mode
         ):
             mappings_by_ref.setdefault(m.source, []).append(m)
 
     out: list[tuple[EnrichmentInput, str, EnrichmentResult]] = []
-    for (inp, sab), ref in zip(pending, refs):
+    for (inp, sab), ref in zip(pending, refs, strict=True):
         out.append(
             (
                 inp,

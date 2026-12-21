@@ -22,7 +22,7 @@ Contract shape (v1):
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 #: Contract version. Bump on any wire-shape change; consumers pin it.
@@ -91,7 +91,7 @@ class EnrichmentInput:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "EnrichmentInput":
+    def from_dict(cls, data: dict[str, Any]) -> EnrichmentInput:
         return cls(
             system=data["system"],
             code=data["code"],
@@ -127,7 +127,7 @@ class EnrichmentTarget:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "EnrichmentTarget":
+    def from_dict(cls, data: dict[str, Any]) -> EnrichmentTarget:
         return cls(
             source=data["source"],
             code=data["code"],
@@ -180,7 +180,7 @@ class EnrichmentResult:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "EnrichmentResult":
+    def from_dict(cls, data: dict[str, Any]) -> EnrichmentResult:
         return cls(
             input=EnrichmentInput.from_dict(data["input"]),
             outcome=data["outcome"],
