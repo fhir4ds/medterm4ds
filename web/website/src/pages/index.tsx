@@ -215,7 +215,7 @@ export default function Home() {
       <header className={styles.hero}>
         <div className={styles.grid} />
         <div className={`container ${styles.heroInner}`}>
-          <span className={styles.badge}>medterm4ds v0.0.18 · UMLS 2026AA · Athena-serving</span>
+          <span className={styles.badge}>medterm4ds v0.0.17 · UMLS 2026AA · Athena-serving</span>
           <Heading as="h1" className={styles.title}>
             Medical Terminology<br />for Data Science
           </Heading>
