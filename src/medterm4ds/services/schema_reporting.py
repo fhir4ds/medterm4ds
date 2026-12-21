@@ -72,3 +72,77 @@ def schema_report_metadata(schema_report: Mapping[str, Any]) -> dict[str, Any]:
 def empty_schema_report_metadata() -> dict[str, Any]:
     """Return report metadata used when schema verification cannot run."""
     return schema_report_metadata({})
+
+
+def terminology_snapshot(engine: Any) -> dict[str, Any]:
+    """Identity of the terminology snapshot ``engine`` is actually serving.
+
+    MT35-R03: the enrichment contract's release stamp must not be a
+    detached environment label. This best-effort probe reads the engine's
+    prepared-schema manifest (``umls_release``) through the existing
+    ``verify_mt4ds_schema`` interface and compares it with the configured
+    release label. Databases without a manifest (e.g. the slim
+    ``lookup.duckdb``) answer ``unverified`` — explicit, not silent.
+
+    The result is memoized on the engine object: a read-only connection's
+    manifest cannot change under it, and enrichment batches repeat the
+    probe per call (RR-1).
+
+    Returns ``{release_label, manifest_release, verification}`` where
+    verification is ``manifest_verified`` / ``manifest_mismatch`` /
+    ``unverified``.
+    """
+    import logging
+
+    from medterm4ds.core.terminology import release as terminology_release
+
+    logger = logging.getLogger(__name__)
+    label = terminology_release()
+    cached = getattr(engine, "_enrichment_manifest_release", None)
+    if cached is None or not isinstance(cached, tuple):
+        con = getattr(engine, "con", None)
+        manifest_release: str | None = None
+        if con is None:
+            # Engines without a local connection (e.g. the remote HTTP
+            # engine) have no manifest to verify — clean unverified, no
+            # warning spam per call (RR-2).
+            cached = (None,)
+        else:
+            try:
+                from medterm4ds.engines.duckdb.prepared import (
+                    verify_mt4ds_schema,
+                )
+
+                report = verify_mt4ds_schema(con)
+                raw = (
+                    report.get("umls_release")
+                    if isinstance(report, Mapping)
+                    else None
+                )
+                if raw is not None and str(raw).strip():
+                    manifest_release = str(raw).strip()
+            except Exception as exc:  # noqa: BLE001 - best-effort probe
+                logger.warning(
+                    "terminology_snapshot: manifest identity probe failed "
+                    "(%s); release stamp stays %r", exc, label,
+                )
+            # Memoize the MANIFEST identity only (stable under a
+            # read-only connection); the env label is recomputed every
+            # call (RR-1).
+            cached = (manifest_release,)
+        try:
+            engine._enrichment_manifest_release = cached  # noqa: B010
+        except (AttributeError, TypeError):  # pragma: no cover - exotic engines
+            pass
+    manifest_release = cached[0]
+    if manifest_release is None:
+        verification = "unverified"
+    elif manifest_release == label:
+        verification = "manifest_verified"
+    else:
+        verification = "manifest_mismatch"
+    return {
+        "release_label": label,
+        "manifest_release": manifest_release,
+        "verification": verification,
+    }
