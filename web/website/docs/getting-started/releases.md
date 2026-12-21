@@ -4,14 +4,6 @@ title: Releases
 
 This page tracks Medical Terminology for Data Science package releases.
 
-## 0.0.18 (unreleased)
-
-A packaging release.
-
-- **DuckDB range**: `duckdb>=0.9.0,<2.0.2` (was `<2.0.1`). The full suite is
-  tested on 1.5.6 and 2.0.1, the same versions fhir4ds tests, so the two
-  packages install together on one DuckDB.
-
 ## 0.0.17
 
 A fix release for the default database.
