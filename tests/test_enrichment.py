@@ -375,3 +375,207 @@ class TestBatchSemantics:
             [{"system": "ICD10CM", "code": "E11.9"}], engine
         )
         assert res.outcome == "auto_enriched"
+
+
+class TestReviewMT35R01:
+    """Repeated / versioned inputs must not change the clinical outcome."""
+
+    def test_repeated_identical_inputs_match_single_run(self, engine) -> None:
+        single = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)[0]
+        a, b = enrich_codes(
+            [{"system": "ICD10CM", "code": "E11.9"}] * 2, engine
+        )
+        for r in (a, b):
+            assert r.outcome == single.outcome == "auto_enriched"
+            assert r.targets == single.targets
+            assert len(r.targets) == 1  # not duplicated by repetition
+
+    def test_distinct_declared_versions_share_clinical_answer(self, engine) -> None:
+        single = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)[0]
+        a, b = enrich_codes(
+            [
+                {"system": "ICD10CM", "code": "E11.9",
+                 "declared_source_version": "2024"},
+                {"system": "ICD10CM", "code": "E11.9",
+                 "declared_source_version": "2025"},
+            ],
+            engine,
+        )
+        for r in (a, b):
+            assert r.outcome == single.outcome == "auto_enriched"
+            assert r.targets == single.targets and len(r.targets) == 1
+            # per-occurrence version finding, both differ from the release
+            assert "declared_version_differs" in r.findings
+        assert a.input.declared_source_version == "2024"
+        assert b.input.declared_source_version == "2025"
+
+    def test_repeated_ndc_inputs_stay_automatic(self, engine) -> None:
+        results = enrich_codes(
+            [{"system": "NDC", "code": "00093726710"}] * 3, engine
+        )
+        assert all(r.outcome == "auto_enriched" for r in results)
+        assert all(len(r.targets) == 1 for r in results)
+
+    def test_mixed_batch_repeats_and_aliases(self, engine) -> None:
+        single = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)[0]
+        results = enrich_codes(
+            [
+                {"system": "http://hl7.org/fhir/sid/icd-10-cm", "code": "E11.9"},
+                {"system": "ICD10CM", "code": "ZZZ99"},
+                {"system": "ICD10CM", "code": "E11.9"},
+            ],
+            engine,
+        )
+        assert results[0].outcome == results[2].outcome == single.outcome
+        assert results[0].targets == results[2].targets == single.targets
+        assert results[1].outcome == "unresolved"
+
+
+class TestReviewMT35R02:
+    """One malformed coding must never abort the batch."""
+
+    def test_whitespace_code_is_isolated(self, engine) -> None:
+        results = enrich_codes(
+            [
+                {"system": "ICD10CM", "code": "E11.9"},
+                {"system": "ICD10CM", "code": " "},
+            ],
+            engine,
+        )
+        assert results[0].outcome == "auto_enriched"
+        assert results[1].outcome == "invalid_code"
+        assert results[1].input is None
+        assert results[1].invalid_reason
+
+    def test_missing_and_malformed_fields_isolated(self, engine) -> None:
+        results = enrich_codes(
+            [
+                {"code": "E11.9"},                      # missing system
+                {"system": "ICD10CM"},                  # missing code
+                {"system": "ICD10CM", "code": 5},       # wrong type
+                "not-a-dict",                           # wrong container
+                {"system": "ICD10CM", "code": "E11.9"},  # valid neighbor
+            ],
+            engine,
+        )
+        assert [r.outcome for r in results[:4]] == ["invalid_code"] * 4
+        assert all(r.invalid_reason for r in results[:4])
+        assert results[4].outcome == "auto_enriched"
+
+    def test_bad_service_date_isolated(self, engine) -> None:
+        results = enrich_codes(
+            [
+                {"system": "ICD10CM", "code": "E11.9",
+                 "service_date": "2026/01/02"},
+                {"system": "ICD10CM", "code": "E11.9"},
+            ],
+            engine,
+        )
+        assert results[0].outcome == "invalid_code"
+        assert results[1].outcome == "auto_enriched"
+
+
+class TestReviewMT35R03:
+    """Release stamp provenance: verified against the engine manifest."""
+
+    def test_slim_db_stamp_is_unverified(self, engine) -> None:
+        (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert res.release_verification == "unverified"
+
+    def test_manifest_match_and_mismatch(self, engine, monkeypatch) -> None:
+        prepared = "medterm4ds.engines.duckdb.prepared"
+        import medterm4ds.services.schema_reporting as sr
+
+        def fake_verify(con, _release=RELEASE):
+            return {"umls_release": _release}
+
+        monkeypatch.setattr(f"{prepared}.verify_mt4ds_schema", fake_verify)
+        (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert res.release_verification == "manifest_verified"
+        assert "release_label_mismatch" not in res.findings
+
+        monkeypatch.setattr(
+            f"{prepared}.verify_mt4ds_schema",
+            lambda con: {"umls_release": "other-release"},
+        )
+        # snapshot memoization: fresh call through the service again
+        (res2,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert res2.release_verification == "manifest_mismatch"
+        assert "release_label_mismatch" in res2.findings
+
+    def test_manifest_probe_failure_is_unverified(self, engine, monkeypatch) -> None:
+        prepared = "medterm4ds.engines.duckdb.prepared"
+
+        def boom(con):
+            raise RuntimeError("probe failure")
+
+        monkeypatch.setattr(f"{prepared}.verify_mt4ds_schema", boom)
+        (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert res.release_verification == "unverified"
+        assert res.outcome == "auto_enriched"  # identity probe never blocks
+
+    def test_env_label_change_visible_in_stamp(self, engine, monkeypatch) -> None:
+        monkeypatch.setenv("MEDTERM4DS_TERMINOLOGY_RELEASE", "fake-A")
+        (a,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        monkeypatch.setenv("MEDTERM4DS_TERMINOLOGY_RELEASE", "fake-B")
+        (b,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert a.terminology_release == "fake-A"
+        assert b.terminology_release == "fake-B"
+        # both unverified against a slim DB: the label alone is not evidence
+        assert a.release_verification == b.release_verification == "unverified"
+
+
+class TestReviewF123R06PolicyParser:
+    """Strict policy parsing: misspelled safety knobs must be rejected."""
+
+    def test_misspelled_field_rejected(self) -> None:
+        with pytest.raises(ValueError, match="unknown policy fields"):
+            EnrichmentPolicy.from_dict({"automatic_max_target": 0})
+
+    def test_non_dict_rejected(self) -> None:
+        with pytest.raises(TypeError):
+            EnrichmentPolicy.from_dict("automatic")
+
+    def test_bad_resolve_mode_rejected(self) -> None:
+        with pytest.raises(ValueError, match="resolve_mode"):
+            EnrichmentPolicy.from_dict({"resolve_mode": "yolo"})
+
+    def test_bad_cap_rejected(self) -> None:
+        with pytest.raises(ValueError, match="automatic_max_targets"):
+            EnrichmentPolicy.from_dict({"automatic_max_targets": 0})
+
+    def test_catalogue_entry_unknown_field_rejected(self) -> None:
+        with pytest.raises(ValueError, match="unknown catalogue entry fields"):
+            EnrichmentPolicy.from_dict(
+                {"catalogue": [{"source": "ICD10CM", "targets": "SNOMEDCT_US"}]}
+            )
+
+    def test_duplicate_catalogue_pair_rejected(self) -> None:
+        with pytest.raises(ValueError, match="duplicate catalogue entry"):
+            EnrichmentPolicy.from_dict(
+                {
+                    "catalogue": [
+                        {"source": "ICD10CM", "target": "SNOMEDCT_US"},
+                        {"source": "ICD10CM", "target": "SNOMEDCT_US",
+                         "mode": "candidates_only"},
+                    ]
+                }
+            )
+
+    def test_empty_relationship_set_rejected(self) -> None:
+        with pytest.raises(ValueError, match="automatic_relationships"):
+            EnrichmentPolicy.from_dict(
+                {
+                    "catalogue": [
+                        {"source": "ICD10CM", "target": "SNOMEDCT_US",
+                         "automatic_relationships": []}
+                    ]
+                }
+            )
+
+    def test_round_trip_valid_policy(self) -> None:
+        policy = EnrichmentPolicy.from_dict(
+            {"catalogue": [{"source": "ICD10CM", "target": "SNOMEDCT_US"}]}
+        )
+        assert policy.catalogue[0].mode == "automatic"
+        assert policy.digest()

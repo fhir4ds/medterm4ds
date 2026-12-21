@@ -6,17 +6,26 @@ performs **no SQL of its own** — every clinical answer comes from the
 audited service paths (design invariant 7):
 
 * :func:`medterm4ds.services.resolution.resolve_codes` — NDC→RxNorm,
-  historical/ambiguous/not-found statuses, resolution provenance;
+  historical/ambiguous/replaced/not-found statuses, resolution provenance;
 * :func:`medterm4ds.services.lookup.get_code_infos` — validation,
   canonical display, SUPPRESS;
 * :func:`medterm4ds.services.mapping.get_code_mappings` — cross-vocabulary
   targets with relationship + provenance;
-* :func:`medterm4ds.core.terminology.release` — the release stamp.
+* :func:`medterm4ds.services.schema_reporting.terminology_snapshot` —
+  the release stamp, verified against the engine's manifest (MT35-R03).
 
 Policy is data, not code (design §5.3): a catalogue of
 :class:`CatalogueEntry` rows plus a small :class:`EnrichmentPolicy`
 decide what is automatic. Joel's open strategy decision #7 amends the
 DEFAULT_CATALOGUE via config, not via code changes.
+
+Batch identity (MT35-R01): the *clinical* answer is computed once per
+unique :class:`CodeRef` (system + code) — repeated occurrences and
+different declared versions share it. Per-occurrence identity (declared
+version, service date, context) is bound onto the shared answer, and the
+declared-version finding is evaluated per occurrence. Mapping targets
+are deduplicated by target identity + relationship before the automatic
+cap is applied.
 """
 
 from __future__ import annotations
@@ -25,13 +34,14 @@ import hashlib
 import json
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 from medterm4ds.core.enrichment_contract import (
     ENRICHMENT_CONTRACT_VERSION,
     FINDING_CODE_REPLACED,
     FINDING_NO_TARGETS,
+    FINDING_RELEASE_LABEL_MISMATCH,
     FINDING_VERSION_MISMATCH,
     OUTCOME_AMBIGUOUS,
     OUTCOME_AUTO_ENRICHED,
@@ -46,12 +56,12 @@ from medterm4ds.core.enrichment_contract import (
 )
 from medterm4ds.core.models import CodeInfo, CodeMapping, CodeRef, CodeResolution
 from medterm4ds.core.normalize import normalize_source
-from medterm4ds.core.terminology import release as terminology_release
 from medterm4ds.engines.fhir import fhir_uri_to_system, system_to_fhir_uri
 from medterm4ds.engines.fhir.equivalence import fhir_equivalence
 from medterm4ds.services.lookup import get_code_infos
 from medterm4ds.services.mapping import get_code_mappings
-from medterm4ds.services.resolution import resolve_codes
+from medterm4ds.services.resolution import ALLOWED_RESOLVE_MODES, resolve_codes
+from medterm4ds.services.schema_reporting import terminology_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -60,9 +70,9 @@ MODE_AUTOMATIC = "automatic"
 MODE_CANDIDATES_ONLY = "candidates_only"
 
 #: Resolution statuses that make an NDC→RxNorm resolution usable as a
-#: target proposal. ``ambiguous`` and ``historical`` are excluded by the
-#: outcome precedence before targets are ever considered.
-_NDC_RESOLUTION_STATUSES = frozenset({"resolved", "active", "ndc_resolved"})
+#: target proposal. ``ambiguous``/``historical``/``replaced`` are excluded
+#: by the outcome precedence before targets are ever considered.
+_NDC_RESOLUTION_STATUSES = frozenset({"active", "ndc_resolved"})
 
 
 @dataclass(frozen=True)
@@ -90,6 +100,51 @@ class CatalogueEntry:
         if self.target is not None:
             object.__setattr__(self, "target", normalize_source(self.target))
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "target": self.target,
+            "mode": self.mode,
+            "automatic_relationships": sorted(self.automatic_relationships),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CatalogueEntry:
+        """Strict parser (F123-R06, producer side): unknown keys rejected."""
+        if not isinstance(data, dict):
+            raise TypeError(
+                f"catalogue entry must be a dict, got {type(data).__name__}"
+            )
+        known = {"source", "target", "mode", "automatic_relationships"}
+        unknown = set(data) - known
+        if unknown:
+            raise ValueError(
+                f"unknown catalogue entry fields: {sorted(unknown)}; "
+                f"expected one of {sorted(known)}"
+            )
+        if "source" not in data:
+            raise ValueError("catalogue entry requires 'source'")
+        rels = data.get("automatic_relationships")
+        if rels is not None:
+            if not isinstance(rels, Sequence) or isinstance(rels, (str, bytes)):
+                raise TypeError(
+                    "automatic_relationships must be a sequence of strings"
+                )
+            rels = frozenset(rels)
+            if not rels:
+                raise ValueError(
+                    "automatic_relationships must not be empty — use mode "
+                    f"{MODE_CANDIDATES_ONLY!r} to disable automatic enrichment"
+                )
+        return cls(
+            source=data["source"],
+            target=data.get("target"),
+            mode=data.get("mode", MODE_AUTOMATIC),
+            automatic_relationships=frozenset({"equivalent"})
+            if rels is None
+            else rels,
+        )
+
 
 #: v0 default catalogue (design §5.3; Joel decision #7 amends these
 #: defaults — via config, never code).
@@ -107,6 +162,10 @@ DEFAULT_CATALOGUE: tuple[CatalogueEntry, ...] = (
     CatalogueEntry(source="RXNORM", target=None),
 )
 
+_POLICY_FIELDS = frozenset(
+    {"catalogue", "automatic_max_targets", "resolve_mode"}
+)
+
 
 @dataclass(frozen=True)
 class EnrichmentPolicy:
@@ -115,6 +174,10 @@ class EnrichmentPolicy:
     Reproducibility: :meth:`digest` hashes the canonical JSON of the
     catalogue + knobs, and the digest rides on every result
     (``policy_digest``) so a before/after diff can attribute changes.
+
+    :meth:`from_dict` is the strict parser (F123-R06): unknown fields are
+    rejected so a misspelled safety knob can never silently fall back to
+    automatic-enrichment defaults.
     """
 
     catalogue: tuple[CatalogueEntry, ...] = DEFAULT_CATALOGUE
@@ -132,6 +195,45 @@ class EnrichmentPolicy:
             raise ValueError("automatic_max_targets must be a positive int")
         if not self.catalogue:
             raise ValueError("catalogue must not be empty")
+        if self.resolve_mode not in ALLOWED_RESOLVE_MODES:
+            raise ValueError(
+                f"resolve_mode must be one of {sorted(ALLOWED_RESOLVE_MODES)!r}, "
+                f"got {self.resolve_mode!r}"
+            )
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> EnrichmentPolicy:
+        """Strict parser (F123-R06): unknown or malformed keys rejected."""
+        if not isinstance(data, dict):
+            raise TypeError(f"policy must be a dict, got {type(data).__name__}")
+        unknown = set(data) - _POLICY_FIELDS
+        if unknown:
+            raise ValueError(
+                f"unknown policy fields: {sorted(unknown)}; expected one of "
+                f"{sorted(_POLICY_FIELDS)}"
+            )
+        catalogue = data.get("catalogue")
+        if catalogue is not None:
+            if not isinstance(catalogue, Sequence) or isinstance(
+                catalogue, (str, bytes)
+            ):
+                raise TypeError("catalogue must be a sequence of entry dicts")
+            entries = [CatalogueEntry.from_dict(e) for e in catalogue]
+            # Duplicate/conflicting (source, target) pairs are a policy bug.
+            seen: dict[tuple[str, str | None], CatalogueEntry] = {}
+            for entry in entries:
+                key = (entry.source, entry.target)
+                if key in seen:
+                    raise ValueError(
+                        f"duplicate catalogue entry for {key!r}"
+                    )
+                seen[key] = entry
+            catalogue = tuple(entries)
+        return cls(
+            catalogue=DEFAULT_CATALOGUE if catalogue is None else catalogue,
+            automatic_max_targets=data.get("automatic_max_targets", 1),
+            resolve_mode=data.get("resolve_mode", "historical"),
+        )
 
     def entries_for_source(self, source: str) -> tuple[CatalogueEntry, ...]:
         return tuple(e for e in self.catalogue if e.source == source)
@@ -141,15 +243,7 @@ class EnrichmentPolicy:
             "contract_version": ENRICHMENT_CONTRACT_VERSION,
             "automatic_max_targets": self.automatic_max_targets,
             "resolve_mode": self.resolve_mode,
-            "catalogue": [
-                {
-                    "source": e.source,
-                    "target": e.target,
-                    "mode": e.mode,
-                    "automatic_relationships": sorted(e.automatic_relationships),
-                }
-                for e in self.catalogue
-            ],
+            "catalogue": [e.to_dict() for e in self.catalogue],
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True).encode("utf-8")
@@ -170,6 +264,29 @@ def _resolve_system(system: str) -> str | None:
         return normalize_source(system)
     except ValueError:
         return None
+
+
+def _parse_input(
+    raw: EnrichmentInput | dict[str, Any],
+) -> tuple[EnrichmentInput | None, str | None]:
+    """Best-effort raw parse for batch isolation (MT35-R02).
+
+    Pre-validated :class:`EnrichmentInput` instances pass through; raw
+    dicts that fail construction become ``(None, reason)`` so one
+    malformed coding yields an ``invalid_code`` result instead of
+    aborting the batch.
+    """
+    if isinstance(raw, EnrichmentInput):
+        return raw, None
+    if not isinstance(raw, dict):
+        return None, (
+            f"input entry must be a dict or EnrichmentInput, "
+            f"got {type(raw).__name__}"
+        )
+    try:
+        return EnrichmentInput.from_dict(raw), None
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, str(exc)
 
 
 def _code_info_dict(info: CodeInfo | None) -> dict[str, Any] | None:
@@ -206,6 +323,34 @@ def _target_from_resolution(r: CodeResolution) -> EnrichmentTarget:
     )
 
 
+def _dedupe_targets(targets: list[EnrichmentTarget]) -> list[EnrichmentTarget]:
+    """Drop duplicate proposals by (source, code, relationship) — MT35-R01.
+
+    Duplicate input occurrences must not double-count against the
+    automatic cap; distinct relationships to the same target stay.
+    """
+    seen: set[tuple[str, str, str]] = set()
+    out: list[EnrichmentTarget] = []
+    for t in targets:
+        key = (t.source, t.code, t.relationship)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(t)
+    return out
+
+
+@dataclass(frozen=True)
+class _ClinicalAnswer:
+    """Version-independent clinical answer for one unique CodeRef."""
+
+    outcome: str
+    lookup: dict[str, Any] | None
+    canonical_display: str | None
+    targets: tuple[EnrichmentTarget, ...]
+    findings: tuple[str, ...]
+
+
 def enrich_codes(
     inputs: Sequence[EnrichmentInput | dict[str, Any]],
     engine: Any,
@@ -214,133 +359,169 @@ def enrich_codes(
 ) -> list[EnrichmentResult]:
     """Validate and normalize a batch of codings (design §5.2, §5.6).
 
-    Batch semantics mirror ``get_code_infos``: per-input outcome
-    isolation — one malformed input yields an ``invalid_code`` result,
-    never a whole-batch exception. Distinct ``(system, code,
-    declared_source_version)`` tuples are computed once and replicated
-    (version-aware reuse, design §5.6); the function is stateless, so a
-    repeated run returns equal results (idempotent).
+    Batch semantics (MT35-R01/R02):
+
+    * per-input outcome isolation — a malformed raw entry yields an
+      ``invalid_code`` result (with ``invalid_reason``), never a
+      whole-batch exception;
+    * the clinical answer is computed once per unique
+      ``(system, code)``; repeated occurrences and differently-versioned
+      declarations of the same coding share it, each occurrence carrying
+      its own input, context and declared-version finding;
+    * mapping targets are deduplicated by target identity before the
+      automatic cap, so repetition never fabricates ambiguity.
+
+    The function is stateless: a repeated run returns equal results.
     """
     pol = policy if policy is not None else EnrichmentPolicy()
-    normalized_inputs = [
-        i if isinstance(i, EnrichmentInput) else EnrichmentInput.from_dict(i)
-        for i in inputs
-    ]
-    release = terminology_release()
+    snapshot = terminology_snapshot(engine)
+    release = snapshot["release_label"]
     digest = pol.digest()
 
-    # Dedup (design §5.6): each distinct tuple is computed exactly once.
-    # The key keeps the declared version distinct (version-aware reuse);
-    # service_date/context differ per occurrence and are re-bound when
-    # the cached answer is replicated.
-    def _key(inp: EnrichmentInput) -> tuple[str, str, str | None]:
-        sab = _resolve_system(inp.system)
-        return (sab or inp.system, inp.code, inp.declared_source_version)
-
-    by_key: dict[tuple[str, str, str | None], EnrichmentResult] = {}
-    pending: list[tuple[EnrichmentInput, str]] = []
-    for inp in normalized_inputs:
-        key = _key(inp)
-        if key in by_key:
+    results: list[EnrichmentResult | None] = []
+    pending: list[tuple[EnrichmentInput, CodeRef]] = []
+    for raw in inputs:
+        inp, reason = _parse_input(raw)
+        if inp is None:
+            results.append(
+                EnrichmentResult(
+                    input=None,
+                    outcome=OUTCOME_INVALID_CODE,
+                    lookup=None,
+                    canonical_display=None,
+                    terminology_release=release,
+                    findings=(),
+                    policy_digest=digest,
+                    invalid_reason=reason,
+                    release_verification=snapshot["verification"],
+                )
+            )
+            logger.warning("Enrichment invalid input: %s (%r)", reason, raw)
             continue
         sab = _resolve_system(inp.system)
-        # invalid_code: unknown/URI-form system. (Empty codes cannot
-        # occur here — EnrichmentInput's constructor rejects them.)
         if sab is None:
-            by_key[key] = EnrichmentResult(
-                input=inp,
-                outcome=OUTCOME_INVALID_CODE,
-                lookup=None,
-                canonical_display=None,
-                terminology_release=release,
-                findings=(),
-                policy_digest=digest,
+            results.append(
+                EnrichmentResult(
+                    input=inp,
+                    outcome=OUTCOME_INVALID_CODE,
+                    lookup=None,
+                    canonical_display=None,
+                    terminology_release=release,
+                    findings=(),
+                    policy_digest=digest,
+                    invalid_reason=f"unknown system {inp.system!r}",
+                    release_verification=snapshot["verification"],
+                )
             )
             logger.warning("Enrichment invalid input (unknown system): %r", inp)
-        else:
-            pending.append((inp, sab))
+            continue
+        results.append(None)  # placeholder, filled from clinical answers
+        pending.append((inp, CodeRef(source=sab, code=inp.code)))
 
-    for inp, sab, result in _enrich_distinct(pending, engine, pol, release, digest):
-        by_key[(sab, inp.code, inp.declared_source_version)] = result
+    # One clinical answer per unique CodeRef (MT35-R01).
+    unique_refs = list(dict.fromkeys(ref for _, ref in pending))
+    answers = _clinical_answers(unique_refs, engine, pol)
 
-    # Replicate: every occurrence carries its own input (source codings
-    # preserved per-input — design invariant 3) and the shared clinical
-    # answer of its distinct tuple.
-    return [
-        replace(by_key[_key(inp)], input=inp) for inp in normalized_inputs
-    ]
-
-
-def _enrich_distinct(
-    pending: list[tuple[EnrichmentInput, str]],
-    engine: Any,
-    pol: EnrichmentPolicy,
-    release: str,
-    digest: str,
-) -> list[tuple[EnrichmentInput, str, EnrichmentResult]]:
-    """Batched evaluation of the distinct, valid (input, SAB) pairs."""
-    refs = [CodeRef(source=sab, code=inp.code) for inp, sab in pending]
-
-    resolutions = dict(
-        zip(refs, resolve_codes(refs, engine, resolve_mode=pol.resolve_mode), strict=True)
+    # Bind the shared clinical answer onto each occurrence, evaluating
+    # the per-occurrence declared-version finding (MT35-R01).
+    snapshot_findings: tuple[str, ...] = (
+        (FINDING_RELEASE_LABEL_MISMATCH,)
+        if snapshot["verification"] == "manifest_mismatch"
+        else ()
     )
-    infos = dict(
-        zip(refs, get_code_infos(refs, engine, resolve_mode=pol.resolve_mode), strict=True)
-    )
-
-    # One batched mapping call per (source SAB, target SAB) catalogue pair.
-    pair_refs: dict[tuple[str, str], list[CodeRef]] = {}
-    for (_, sab), ref in zip(pending, refs, strict=True):
-        for entry in pol.entries_for_source(sab):
-            if entry.target is not None and entry.target != sab:
-                pair_refs.setdefault((sab, entry.target), []).append(ref)
-    mappings_by_ref: dict[CodeRef, list[CodeMapping]] = {}
-    for (_src, tgt), prefs in pair_refs.items():
-        for m in get_code_mappings(
-            prefs, engine, target_sources=[tgt], resolve_mode=pol.resolve_mode
+    out: list[EnrichmentResult] = []
+    pending_iter = iter(pending)
+    for slot in results:
+        occurrence = next(pending_iter, None) if slot is None else None
+        if occurrence is None:
+            assert slot is not None  # invalid entries are already built
+            out.append(slot)
+            continue
+        inp, ref = occurrence
+        base = answers[ref]
+        findings = tuple(f for f in base.findings if f != FINDING_VERSION_MISMATCH)
+        if (
+            inp.declared_source_version is not None
+            and inp.declared_source_version != release
         ):
-            mappings_by_ref.setdefault(m.source, []).append(m)
-
-    out: list[tuple[EnrichmentInput, str, EnrichmentResult]] = []
-    for (inp, sab), ref in zip(pending, refs, strict=True):
+            findings = (FINDING_VERSION_MISMATCH,) + findings
         out.append(
-            (
-                inp,
-                sab,
-                _evaluate(
-                    inp,
-                    sab,
-                    resolutions.get(ref),
-                    infos.get(ref),
-                    mappings_by_ref.get(ref, []),
-                    pol,
-                    release,
-                    digest,
-                ),
+            EnrichmentResult(
+                input=inp,
+                outcome=base.outcome,
+                lookup=base.lookup,
+                canonical_display=base.canonical_display,
+                targets=base.targets,
+                terminology_release=release,
+                findings=findings + snapshot_findings,
+                policy_digest=digest,
+                release_verification=snapshot["verification"],
             )
         )
     return out
 
 
+def _clinical_answers(
+    refs: list[CodeRef],
+    engine: Any,
+    pol: EnrichmentPolicy,
+) -> dict[CodeRef, _ClinicalAnswer]:
+    """Batched clinical evaluation of the unique code refs."""
+    resolutions = dict(
+        zip(
+            refs,
+            resolve_codes(refs, engine, resolve_mode=pol.resolve_mode),
+            strict=True,
+        )
+    )
+    infos = dict(
+        zip(
+            refs,
+            get_code_infos(refs, engine, resolve_mode=pol.resolve_mode),
+            strict=True,
+        )
+    )
+
+    # One batched mapping call per (source SAB, target SAB) catalogue
+    # pair, over the UNIQUE refs; results deduplicated by target identity
+    # (MT35-R01: repetition must not double-count proposals).
+    pair_refs: dict[tuple[str, str], list[CodeRef]] = {}
+    for ref in refs:
+        for entry in pol.entries_for_source(ref.source):
+            if entry.target is not None and entry.target != ref.source:
+                pair_refs.setdefault((ref.source, entry.target), []).append(ref)
+    mappings_by_ref: dict[CodeRef, list[CodeMapping]] = {}
+    for (_src, tgt), prefs in pair_refs.items():
+        seen_pairs: set[tuple[CodeRef, str, str, str]] = set()
+        for m in get_code_mappings(
+            prefs, engine, target_sources=[tgt], resolve_mode=pol.resolve_mode
+        ):
+            key = (m.source, m.target.source, m.target.code, m.relationship)
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            mappings_by_ref.setdefault(m.source, []).append(m)
+
+    answers: dict[CodeRef, _ClinicalAnswer] = {}
+    for ref in refs:
+        answers[ref] = _evaluate(
+            ref,
+            resolutions.get(ref),
+            infos.get(ref),
+            mappings_by_ref.get(ref, []),
+            pol,
+        )
+    return answers
+
+
 def _evaluate(
-    inp: EnrichmentInput,
-    sab: str,
+    ref: CodeRef,
     resolution: CodeResolution | None,
     info: CodeInfo | None,
     mappings: list[CodeMapping],
     pol: EnrichmentPolicy,
-    release: str,
-    digest: str,
-) -> EnrichmentResult:
+) -> _ClinicalAnswer:
     findings: list[str] = []
-
-    # Declared vs served version: recorded and compared, never served
-    # (single-snapshot engine — design §5.2, invariant 4).
-    if (
-        inp.declared_source_version is not None
-        and inp.declared_source_version != release
-    ):
-        findings.append(FINDING_VERSION_MISMATCH)
 
     # Outcome precedence (design §5.2/§5.3): ambiguous, inactive and
     # replaced win over everything — nothing unsafe is ever automatic.
@@ -356,8 +537,10 @@ def _evaluate(
         if resolution.status == "replaced":
             findings.append(FINDING_CODE_REPLACED)
     else:
-        targets = tuple(_collect_targets(sab, resolution, mappings, pol))
-        if targets and _is_automatic(sab, targets, pol):
+        targets = tuple(
+            _dedupe_targets(_collect_targets(ref, resolution, mappings, pol))
+        )
+        if targets and _is_automatic(ref.source, targets, pol):
             outcome = OUTCOME_AUTO_ENRICHED
         elif targets:
             outcome = OUTCOME_CANDIDATE
@@ -370,25 +553,23 @@ def _evaluate(
             outcome = OUTCOME_UNRESOLVED
             findings.append(FINDING_NO_TARGETS)
 
-    return EnrichmentResult(
-        input=inp,
+    return _ClinicalAnswer(
         outcome=outcome,
         lookup=_code_info_dict(info),
         canonical_display=info.name if info is not None else None,
         targets=targets,
-        terminology_release=release,
         findings=tuple(findings),
-        policy_digest=digest,
     )
 
 
 def _collect_targets(
-    sab: str,
+    ref: CodeRef,
     resolution: CodeResolution | None,
     mappings: list[CodeMapping],
     pol: EnrichmentPolicy,
 ) -> list[EnrichmentTarget]:
     """Gather proposal targets for every mapping entry of the source."""
+    sab = ref.source
     targets: list[EnrichmentTarget] = []
     for entry in pol.entries_for_source(sab):
         if entry.target is None:
