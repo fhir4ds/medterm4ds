@@ -130,6 +130,12 @@ class CatalogueEntry:
                 raise TypeError(
                     "automatic_relationships must be a sequence of strings"
                 )
+            bad = [r for r in rels if not isinstance(r, str) or not r.strip()]
+            if bad:
+                raise TypeError(
+                    "automatic_relationships entries must be non-empty "
+                    f"strings, got {bad!r}"
+                )
             rels = frozenset(rels)
             if not rels:
                 raise ValueError(
@@ -377,6 +383,11 @@ def enrich_codes(
     snapshot = terminology_snapshot(engine)
     release = snapshot["release_label"]
     digest = pol.digest()
+    snapshot_findings: tuple[str, ...] = (
+        (FINDING_RELEASE_LABEL_MISMATCH,)
+        if snapshot["verification"] == "manifest_mismatch"
+        else ()
+    )
 
     results: list[EnrichmentResult | None] = []
     pending: list[tuple[EnrichmentInput, CodeRef]] = []
@@ -390,7 +401,7 @@ def enrich_codes(
                     lookup=None,
                     canonical_display=None,
                     terminology_release=release,
-                    findings=(),
+                    findings=snapshot_findings,
                     policy_digest=digest,
                     invalid_reason=reason,
                     release_verification=snapshot["verification"],
@@ -407,7 +418,7 @@ def enrich_codes(
                     lookup=None,
                     canonical_display=None,
                     terminology_release=release,
-                    findings=(),
+                    findings=snapshot_findings,
                     policy_digest=digest,
                     invalid_reason=f"unknown system {inp.system!r}",
                     release_verification=snapshot["verification"],
@@ -424,11 +435,6 @@ def enrich_codes(
 
     # Bind the shared clinical answer onto each occurrence, evaluating
     # the per-occurrence declared-version finding (MT35-R01).
-    snapshot_findings: tuple[str, ...] = (
-        (FINDING_RELEASE_LABEL_MISMATCH,)
-        if snapshot["verification"] == "manifest_mismatch"
-        else ()
-    )
     out: list[EnrichmentResult] = []
     pending_iter = iter(pending)
     for slot in results:

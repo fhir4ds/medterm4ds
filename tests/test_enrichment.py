@@ -484,7 +484,6 @@ class TestReviewMT35R03:
 
     def test_manifest_match_and_mismatch(self, engine, monkeypatch) -> None:
         prepared = "medterm4ds.engines.duckdb.prepared"
-        import medterm4ds.services.schema_reporting as sr
 
         def fake_verify(con, _release=RELEASE):
             return {"umls_release": _release}
@@ -494,11 +493,13 @@ class TestReviewMT35R03:
         assert res.release_verification == "manifest_verified"
         assert "release_label_mismatch" not in res.findings
 
+        # clear the per-engine manifest memo to observe a new manifest
+        if hasattr(engine, "_enrichment_manifest_release"):
+            del engine._enrichment_manifest_release
         monkeypatch.setattr(
             f"{prepared}.verify_mt4ds_schema",
             lambda con: {"umls_release": "other-release"},
         )
-        # snapshot memoization: fresh call through the service again
         (res2,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert res2.release_verification == "manifest_mismatch"
         assert "release_label_mismatch" in res2.findings
@@ -513,6 +514,54 @@ class TestReviewMT35R03:
         (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert res.release_verification == "unverified"
         assert res.outcome == "auto_enriched"  # identity probe never blocks
+
+    def test_manifest_probe_memoized_per_engine(self, engine, monkeypatch) -> None:
+        # RR-1: the manifest identity is probed once per engine, not per
+        # enrich_codes call (label stays live, manifest does not).
+        prepared = "medterm4ds.engines.duckdb.prepared"
+        calls = []
+
+        def counting_verify(con):
+            calls.append(1)
+            return {"umls_release": RELEASE}
+
+        monkeypatch.setattr(f"{prepared}.verify_mt4ds_schema", counting_verify)
+        for _ in range(3):
+            enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert len(calls) == 1
+
+    def test_engine_without_connection_is_clean_unverified(
+        self, monkeypatch, caplog
+    ) -> None:
+        # RR-2: remote-style engines (no .con) answer unverified without
+        # warning spam.
+        import logging as _logging
+
+        from medterm4ds.services.schema_reporting import terminology_snapshot
+
+        class _Remoteish:
+            pass
+
+        with caplog.at_level(_logging.WARNING):
+            snap = terminology_snapshot(_Remoteish())  # type: ignore[arg-type]
+        assert snap["verification"] == "unverified"
+        assert snap["manifest_release"] is None
+        assert not [r for r in caplog.records if r.levelno >= _logging.WARNING]
+
+    def test_mismatch_finding_also_on_invalid_results(
+        self, engine, monkeypatch
+    ) -> None:
+        # RR-3: invalid_code results carry the snapshot mismatch finding too.
+        prepared = "medterm4ds.engines.duckdb.prepared"
+        monkeypatch.setattr(
+            f"{prepared}.verify_mt4ds_schema",
+            lambda con: {"umls_release": "other-release"},
+        )
+        (res,) = enrich_codes(
+            [{"system": "ICD10CM", "code": " "}], engine
+        )
+        assert res.outcome == "invalid_code"
+        assert "release_label_mismatch" in res.findings
 
     def test_env_label_change_visible_in_stamp(self, engine, monkeypatch) -> None:
         monkeypatch.setenv("MEDTERM4DS_TERMINOLOGY_RELEASE", "fake-A")
@@ -569,6 +618,18 @@ class TestReviewF123R06PolicyParser:
                     "catalogue": [
                         {"source": "ICD10CM", "target": "SNOMEDCT_US",
                          "automatic_relationships": []}
+                    ]
+                }
+            )
+
+    def test_non_string_relationship_elements_rejected(self) -> None:
+        # RR-4: [1, 2] must not silently never-match.
+        with pytest.raises(TypeError, match="non-empty"):
+            EnrichmentPolicy.from_dict(
+                {
+                    "catalogue": [
+                        {"source": "ICD10CM", "target": "SNOMEDCT_US",
+                         "automatic_relationships": [1, 2]}
                     ]
                 }
             )
