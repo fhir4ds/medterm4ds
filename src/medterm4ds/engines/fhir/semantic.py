@@ -307,6 +307,24 @@ class SemanticSearchEngine:
         results.sort(key=lambda r: r["score"], reverse=True)
         return results[:top_k]
 
+    def search_exhausted(self, categories: list[str], top_k: int) -> bool:
+        """True when ``search(categories, top_k)`` has returned every row.
+
+        Each category is searched with ``min(top_k, index.ntotal)``, so a
+        fetch is complete once ``top_k`` reaches the smallest category
+        index. ``search`` truncates its output to ``top_k`` regardless, so
+        a caller cannot infer exhaustion from the row count — it must ask
+        here (WP-68 item 4: the service grows its fetch until a source
+        filter is satisfied, and must know when to stop).
+        """
+        for cat in categories:
+            index = self._faiss_indexes.get(cat)
+            if index is None:
+                continue
+            if top_k < index.ntotal:
+                return False
+        return True
+
     def rerank(
         self,
         query: str,

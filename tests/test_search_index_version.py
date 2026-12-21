@@ -228,3 +228,97 @@ class TestIndexCoverage:
         from medterm4ds.services.search import _loinc_code_class
 
         assert _loinc_code_class(code) == expected
+
+
+class TestSemanticSourceFilterMonotonic:
+    """WP-68 item 4 — the real defect behind the probe's 18 IndexErrors.
+
+    ``_semantic_impl`` fetched a fixed ``count * 3`` and only THEN applied
+    the source filter. When hits from other vocabularies crowd the head
+    of the list, ``count=1`` returns fewer rows than ``count=5`` — the
+    best result is dropped exactly where it matters most (top-1). The
+    fetch must grow until the filter is satisfied (bounded by
+    MAX_SEARCH_COUNT), so a larger page never reveals a better answer.
+    """
+
+    def _service(self, raw: list[dict]) -> tuple[SearchService, list[int]]:
+        s = SearchService.__new__(SearchService)
+        seen_k: list[int] = []
+        total = len(raw)
+
+        class _Engine:
+            space_id = "esp_x"
+            index_dir = None
+
+            def search(self, query, categories, top_k):
+                # Mirrors SemanticSearchEngine.search: fetches per category
+                # up to the index size, then TRUNCATES the output to top_k.
+                seen_k.append(top_k)
+                return raw[: min(top_k, total)]
+
+            def search_exhausted(self, categories, top_k):
+                return top_k >= total
+
+        s._semantic_engine = _Engine()
+        s._ensure_semantic = lambda: s._semantic_engine  # type: ignore[method-assign]
+        return s, seen_k
+
+    @staticmethod
+    def _raw(n_other: int, n_target: int) -> list[dict]:
+        rows = [
+            {"code": f"R{i}", "system": "rxnorm", "display": f"other {i}",
+             "score": 0.99 - i * 0.001, "match_grade": "certain"}
+            for i in range(n_other)
+        ]
+        rows += [
+            {"code": f"S{i}", "system": "snomedct_us", "display": f"target {i}",
+             "score": 0.90 - i * 0.001, "match_grade": "probable"}
+            for i in range(n_target)
+        ]
+        return rows
+
+    def test_count_one_finds_a_target_ranked_sixth(self) -> None:
+        # Measured on terminology 2026.12.9.1: for 'alteplase 50 MG
+        # Injection' restricted to SNOMED CT, the nearest SNOMED hit ranks
+        # 6th, behind 5 RxNorm rows. The old k=count*3=3 returned nothing.
+        s, _ = self._service(self._raw(5, 1))
+        got = s._semantic_impl("q", ["medication"], sources=["SNOMEDCT_US"], count=1)
+        assert [r.code for r in got] == ["S0"]
+
+    def test_a_larger_page_never_returns_fewer_rows(self) -> None:
+        s, _ = self._service(self._raw(14, 6))
+        sizes = [
+            len(s._semantic_impl("q", ["medication"], sources=["SNOMEDCT_US"], count=c))
+            for c in range(1, 7)
+        ]
+        assert sizes == sorted(sizes), sizes
+        assert sizes[-1] == 6
+
+    def test_fetch_grows_until_satisfied_then_stops(self) -> None:
+        s, seen_k = self._service(self._raw(5, 1))
+        s._semantic_impl("q", ["medication"], sources=["SNOMEDCT_US"], count=1)
+        # 3 misses, then the growth reaches the 6th row; no unbounded loop.
+        assert len(seen_k) <= 4, seen_k
+
+    def test_without_a_source_filter_nothing_changes(self) -> None:
+        s, seen_k = self._service(self._raw(5, 1))
+        got = s._semantic_impl("q", ["medication"], sources=None, count=2)
+        assert seen_k == [2] and len(got) == 2
+
+    def test_growth_is_capped_at_max_search_count(self) -> None:
+        # The engine holds nothing from the target vocabulary: must stop
+        # at the cap rather than loop, returning an honest empty list.
+        s, seen_k = self._service(self._raw(1000, 0))
+        got = s._semantic_impl("q", ["medication"], sources=["SNOMEDCT_US"], count=1)
+        assert got == []
+        assert max(seen_k) <= search_mod.MAX_SEARCH_COUNT
+
+    def test_stops_as_soon_as_the_index_is_exhausted(self) -> None:
+        # Regression against inferring exhaustion from the row count: the
+        # engine truncates to top_k, so a small index always "fills" the
+        # page. Growth must stop once top_k covers the index (here 10
+        # rows), not run on to the 200 cap.
+        s, seen_k = self._service(self._raw(10, 0))
+        got = s._semantic_impl("q", ["medication"], sources=["SNOMEDCT_US"], count=1)
+        assert got == []
+        assert seen_k == [3, 9, 27], seen_k  # 27 >= 10 rows -> exhausted

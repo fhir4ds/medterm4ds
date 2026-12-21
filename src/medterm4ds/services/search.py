@@ -3289,12 +3289,44 @@ class SearchService:
         unbounded ``count``: the ancestor fallback and the old canonical
         pipeline over-fetch through here with several times the page size."""
         engine = self._ensure_semantic()
-        # Over-fetch when filtering by source so we still have `count` results
-        # after the source filter drops cross-source hits (e.g., ICD-10 codes
-        # that share a name with a SNOMED concept).
-        k = count * 3 if sources else count
-        raw = engine.search(query, categories=categories, top_k=k)
+        # Fetch just enough, THEN filter by source. A fixed over-fetch
+        # (the previous ``count * 3``) starves the head of the list: hits
+        # from other vocabularies crowd out the target, so ``count=1``
+        # returned FEWER rows than ``count=5`` and dropped the best answer
+        # exactly where it is most used (WP-68 item 4, measured: for
+        # 'alteplase 50 MG Injection' restricted to SNOMED CT the nearest
+        # SNOMED hit ranked 6th). Grow the fetch until the filter has
+        # ``count`` rows, bounded by MAX_SEARCH_COUNT; without a source
+        # filter nothing is dropped, so one fetch of ``count`` suffices.
+        if not sources:
+            return self._rank_semantic(
+                engine.search(query, categories=categories, top_k=count),
+                query, sources, count,
+            )
+        k = max(count, 3)
+        while True:
+            raw = engine.search(query, categories=categories, top_k=k)
+            results = self._rank_semantic(raw, query, sources, count)
+            # Stop on satisfaction, or when the engine has nothing more to
+            # give. ``search`` truncates to top_k, so the row count is NOT
+            # an exhaustion signal — ask the engine (it caps each category
+            # at its index size).
+            if (
+                len(results) >= count
+                or engine.search_exhausted(categories, k)
+                or k >= MAX_SEARCH_COUNT
+            ):
+                return results
+            k = min(k * 3, MAX_SEARCH_COUNT)
 
+    def _rank_semantic(
+        self,
+        raw: list[dict[str, Any]],
+        query: str,
+        sources: list[str] | None,
+        count: int,
+    ) -> list[SearchResult]:
+        """Build, sort and source-filter semantic rows for one fetch."""
         results: list[SearchResult] = []
         for r in raw:
             sys_name = r.get("system", "").upper()
