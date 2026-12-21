@@ -90,6 +90,16 @@ class SemanticSearchEngine:
         return self._space_id
 
     @property
+    def index_dir(self) -> Path | None:
+        """Directory the per-category FAISS indexes are served from.
+
+        None until the engine is loaded (WP-68 item 2: the service stamps
+        this onto results as index provenance, so it must be the directory
+        actually read, not a configured source).
+        """
+        return self._index_root if self._loaded else None
+
+    @property
     def _index_root(self) -> Path:
         """Directory holding the per-category FAISS indexes."""
         return self._index_dir or self._model_dir
@@ -296,6 +306,43 @@ class SemanticSearchEngine:
 
         results.sort(key=lambda r: r["score"], reverse=True)
         return results[:top_k]
+
+    def search_exhausted(self, categories: list[str], top_k: int) -> bool:
+        """True when ``search(categories, top_k)`` has returned every row.
+
+        Each category is searched with ``min(top_k, index.ntotal)``, so a
+        fetch is complete once ``top_k`` reaches the smallest category
+        index. ``search`` truncates its output to ``top_k`` regardless, so
+        a caller cannot infer exhaustion from the row count — it must ask
+        here (WP-68 item 4: the service grows its fetch until a source
+        filter is satisfied, and must know when to stop).
+        """
+        for cat in categories:
+            index = self._faiss_indexes.get(cat)
+            if index is None:
+                continue
+            if top_k < index.ntotal:
+                return False
+        return True
+
+    def coverage(self) -> dict[str, dict[str, int]]:
+        """Rows per vocabulary (uppercase UMLS SAB), read from the loaded
+        per-category metadata (WP-68 item 3).
+
+        The published metadata stores system names inconsistently (the
+        ``lab`` index mixes ``snomedct_us`` and ``SNOMEDCT_US``); names are
+        normalized here so one vocabulary is never split in two.
+        """
+        counts: dict[str, dict[str, int]] = {}
+        for cat, rows in self._metadata.items():
+            for row in rows:
+                sab = str(row.get("system") or "").upper()
+                if not sab:
+                    continue
+                entry = counts.setdefault(sab, {"rows": 0, "categories": {}})
+                entry["rows"] += 1
+                entry["categories"][cat] = entry["categories"].get(cat, 0) + 1
+        return counts
 
     def rerank(
         self,

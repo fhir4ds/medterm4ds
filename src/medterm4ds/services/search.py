@@ -19,6 +19,7 @@ No GPU required. Runs on CPU (~1ms lexical, ~100ms semantic).
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -79,6 +80,41 @@ DEFAULT_CANONICAL_VALUE_SETS_PATH = _paths.DEFAULT_CANONICAL_VALUE_SETS_PATH
 DEFAULT_CANONICAL_CONCEPTS_INDEX = _paths.DEFAULT_CANONICAL_CONCEPTS_INDEX
 DEFAULT_CANONICAL_CONCEPTS_META = _paths.DEFAULT_CANONICAL_CONCEPTS_META
 SEARCH_CATEGORIES = ("condition", "lab", "medication", "procedure", "vaccine", "body_structure")
+
+
+def _loinc_code_class(code: str) -> str:
+    """Class of an LOINC code for index-coverage reporting (WP-68 item 3).
+
+    LOINC has three code spaces a consumer must not conflate: numeric
+    observation codes (``24876-5``), answer codes (``LA…``) and
+    form/panel codes (``LP…``). The published indexes carry only the
+    first, so a miss on an ``LA``/``LP`` code means "not indexed", not
+    "no such concept". Returns ``"numeric"``, ``"LA"``, ``"LP"`` or
+    ``"other"``.
+    """
+    if code.startswith("LA"):
+        return "LA"
+    if code.startswith("LP"):
+        return "LP"
+    if code[:1].isdigit():
+        return "numeric"
+    return "other"
+
+
+def _seed_lnc_classes(vocab: dict[str, dict[str, Any]]) -> None:
+    """Give the LOINC entry a ``code_classes`` with every class present.
+
+    An absent class must read as a measured 0, not as "not measured"
+    (WP-68 item 3): the published indexes hold LOINC numeric codes only,
+    and the consumer's whole need is to tell ``LA/LP not indexed`` from
+    ``no such concept``.
+    """
+    lnc = vocab.get("LNC")
+    if lnc is None:
+        return
+    classes = lnc.setdefault("code_classes", {})
+    for name in ("numeric", "LA", "LP", "other"):
+        classes.setdefault(name, 0)
 
 # AMUX-46 hybrid fusion constants (benchmark winner; see
 # benchmarks/fusion_benchmark.py — RRF k=10 + agreement-aware grades).
@@ -785,6 +821,12 @@ class SearchResult:
     score: float  # 0.0–1.0
     match_grade: str  # "certain" | "probable" | "possible"
     category: str = ""  # "condition", "medication", etc.
+    # WP-68 item 2: identity of the index that produced this row, so a
+    # consumer can stamp provenance from the result itself instead of
+    # probing the endpoint. Empty string when the mode serves no
+    # versioned index (a mode that never reached one). See
+    # SearchService.served_index_version() for the per-mode composition.
+    index_version: str = ""
     # AMUX-18: query surface equals the row's indexed name or friendly
     # display (computed in lexical; carry-only everywhere else). Excluded
     # from repr/compare and from to_dict — ranking metadata, not contract.
@@ -804,6 +846,7 @@ class SearchResult:
             "score": self.score,
             "match_grade": self.match_grade,
             "category": self.category,
+            "index_version": self.index_version,
         }
 
     def to_coderef(self) -> CodeRef:
@@ -1296,6 +1339,8 @@ class SearchService:
         self._concepts_data_manifest: dict | None = None
         self._concepts_space_checked = False
         self._bm25_indexes: dict[str, dict] = {}
+        # Memoized index_coverage() keyed by the BM25 directory (WP-68).
+        self._bm25_coverage: tuple[Path, dict[str, Any]] | None = None
         self._semantic_engine = None
         self._bm25_loaded = False
         # Refuse a misspelt MEDTERM4DS_ANCESTOR_FALLBACK here, where a server
@@ -3263,12 +3308,47 @@ class SearchService:
         unbounded ``count``: the ancestor fallback and the old canonical
         pipeline over-fetch through here with several times the page size."""
         engine = self._ensure_semantic()
-        # Over-fetch when filtering by source so we still have `count` results
-        # after the source filter drops cross-source hits (e.g., ICD-10 codes
-        # that share a name with a SNOMED concept).
-        k = count * 3 if sources else count
-        raw = engine.search(query, categories=categories, top_k=k)
+        # Fetch just enough, THEN filter by source. A fixed over-fetch
+        # (the previous ``count * 3``) starves the head of the list: hits
+        # from other vocabularies crowd out the target, so ``count=1``
+        # returned FEWER rows than ``count=5`` and dropped the best answer
+        # exactly where it is most used (WP-68 item 4, measured: for
+        # 'alteplase 50 MG Injection' restricted to SNOMED CT the nearest
+        # SNOMED hit ranked 6th). Grow the fetch until the filter has
+        # ``count`` rows, bounded by MAX_SEARCH_COUNT; without a source
+        # filter nothing is dropped, so one fetch of ``count`` suffices.
+        if not sources:
+            return self._rank_semantic(
+                engine.search(query, categories=categories, top_k=count),
+                query, sources, count,
+            )
+        k = max(count, 3)
+        while True:
+            raw = engine.search(query, categories=categories, top_k=k)
+            results = self._rank_semantic(raw, query, sources, count)
+            # Stop on satisfaction, or when the engine has nothing more to
+            # give. ``search`` truncates to top_k, so the row count is NOT
+            # an exhaustion signal — ask the engine (it caps each category
+            # at its index size). An engine without that answer keeps
+            # growing to the cap; provenance of exhaustion must never be
+            # the reason a query breaks.
+            exhausted = getattr(engine, "search_exhausted", None)
+            if (
+                len(results) >= count
+                or k >= MAX_SEARCH_COUNT
+                or (exhausted is not None and exhausted(categories, k))
+            ):
+                return results
+            k = min(k * 3, MAX_SEARCH_COUNT)
 
+    def _rank_semantic(
+        self,
+        raw: list[dict[str, Any]],
+        query: str,
+        sources: list[str] | None,
+        count: int,
+    ) -> list[SearchResult]:
+        """Build, sort and source-filter semantic rows for one fetch."""
         results: list[SearchResult] = []
         for r in raw:
             sys_name = r.get("system", "").upper()
@@ -3493,9 +3573,181 @@ class SearchService:
             raise ValueError(
                 f"Unknown search mode: {mode}. Use 'lexical', 'semantic', 'hybrid', or 'canonical'."
             )
+        # WP-68 item 2: stamp the index that actually served this mode, so
+        # provenance travels with the row (consumers no longer probe the
+        # endpoint). Computed once per call; ``replace`` keeps every other
+        # field (apply_preferred_display below does the same).
+        version = self.served_index_version(mode)
+        if version:
+            results = [replace(r, index_version=version) for r in results]
         if engine is not None and results:
             results = apply_preferred_display(results, engine)
         return results
+
+    def served_index_version(self, mode: str) -> str:
+        """Identity of the versioned index that serves ``mode`` (WP-68 item 2).
+
+        The value reports what is ACTUALLY served, not what configuration
+        asked for — the documented lexicographic model fallback
+        (``_local_split_model_dir``) can serve a different space than the
+        effective one, and a result stamped with the configured space would
+        then be false provenance.
+
+        Composition per mode (each names what is ACTUALLY loaded):
+
+        * ``semantic`` / ``hybrid``: ``"<space>@<index-dir-name>"`` where
+          space is the embedding space the loaded engine validated from its
+          own model manifest (``SemanticSearchEngine.space_id``) and the
+          index is the directory the per-category FAISS indexes were
+          loaded from.
+        * ``lexical``: ``"bm25@<index-dir-name>"`` — the BM25 index
+          directory actually loaded (``MEDTERM4DS_SEARCH_INDEX_DIR`` wins
+          over the default). The lexical index has no embedding space.
+        * ``canonical``: ``"canonical@<release>"`` — the terminology
+          release (canonical artifacts are release-keyed).
+
+        Directory names are used because that is the identity the engine
+        verifiably holds; the configured HF revision is NOT reported, since
+        a pinned index directory can legitimately differ from it and a
+        revision stamp would then be false provenance.
+
+        For ``semantic``/``hybrid`` a half the engine cannot identify reads
+        ``unverified`` — the row is still attributable, and never fails
+        because provenance was unavailable. Returns ``""`` only when the
+        semantic engine identifies neither a space nor an index.
+        """
+        if mode == "canonical":
+            from medterm4ds.core.terminology import release as _release
+
+            return f"canonical@{_release()}"
+        if mode == "lexical":
+            return f"bm25@{self._bm25_dir.name}"
+        if mode in ("semantic", "hybrid"):
+            engine = self._ensure_semantic()
+            space = getattr(engine, "space_id", None)
+            index_dir = getattr(engine, "index_dir", None)
+            index_name = Path(index_dir).name if index_dir is not None else None
+            if space is None and index_name is None:
+                return ""
+            return f"{space or 'unverified'}@{index_name or 'unverified'}"
+        raise ValueError(
+            f"Unknown search mode: {mode!r}. Use 'lexical', 'semantic', "
+            "'hybrid', or 'canonical'."
+        )
+
+    def index_coverage(self, mode: str = "lexical") -> dict[str, Any]:
+        """What the serving index actually holds, per vocabulary (WP-68 item 3).
+
+        A consumer must be able to tell ``not indexed`` from ``no such
+        concept``: search over LOINC returning only numeric observation
+        codes means an LOINC answer (``LA…``) or form (``LP…``) code is
+        ABSENT from the index, not nonexistent. Reading that from the
+        engine keeps the answer true for whatever release is served — a
+        table on the consumer side silently goes stale.
+
+        Read from the loaded indexes (never a hardcoded inventory). System
+        names are normalized to uppercase UMLS SABs: the published indexes
+        store them inconsistently — ``lab`` alone mixes ``snomedct_us``
+        and ``SNOMEDCT_US`` — and a naive count would split one
+        vocabulary in two.
+
+        Returns, for ``mode="lexical"`` (the BM25 indexes) or
+        ``"semantic"`` (the per-category FAISS metadata)::
+
+            {
+              "mode": "lexical",
+              "index_version": "bm25@<dir>",
+              "vocabularies": {
+                "LNC": {
+                  "rows": 104334,
+                  "categories": {"lab": 104334},
+                  "code_classes": {"numeric": 104334, "LA": 0, "LP": 0, "other": 0},
+                },
+                ...
+              },
+              "categories": ["body_structure", ...],
+            }
+
+        A vocabulary absent from ``vocabularies`` is not indexed at all
+        (CPT in the public data). ``code_classes`` is populated for LOINC
+        in BOTH modes (the LOINC gap is identical in the lexical and the
+        semantic index — measured on 2026.12.9.1: numeric only); every
+        other vocabulary carries an empty ``code_classes``.
+        """
+        if mode not in ("lexical", "semantic"):
+            raise ValueError(
+                f"Unknown search mode: {mode!r}. Use 'lexical' or 'semantic'."
+            )
+        if mode == "semantic":
+            return self._semantic_coverage()
+        self._ensure_bm25()
+        # The coverage is a property of the loaded indexes, which do not
+        # change under a service instance — computing it walks every row
+        # (~790k, measured ~200 ms), so memoize per BM25 directory rather
+        # than rescan on each call (CR-01 of the WP-68 review).
+        cached = self._bm25_coverage
+        if cached is not None and cached[0] == self._bm25_dir:
+            # A copy: a caller that mutates the report must not corrupt the
+            # memo (small structure — 8 vocabularies — so the copy is cheap).
+            return copy.deepcopy(cached[1])
+        vocab: dict[str, dict[str, Any]] = {}
+        categories: set[str] = set()
+        for category, index in self._bm25_indexes.items():
+            if not isinstance(index, dict) or "rid_to_system" not in index:
+                continue
+            categories.add(category)
+            systems = index.get("rid_to_system") or []
+            codes = index.get("rid_to_code") or []
+            for pos, raw in enumerate(systems):
+                sab = str(raw or "").upper()
+                if not sab:
+                    continue
+                entry = vocab.setdefault(
+                    sab, {"rows": 0, "categories": {}, "code_classes": {}}
+                )
+                entry["rows"] += 1
+                entry["categories"][category] = entry["categories"].get(category, 0) + 1
+                if sab == "LNC":
+                    if pos < len(codes):
+                        cls = _loinc_code_class(str(codes[pos]))
+                        entry["code_classes"][cls] = entry["code_classes"].get(cls, 0) + 1
+        _seed_lnc_classes(vocab)
+        result = {
+            "mode": "lexical",
+            "index_version": self.served_index_version("lexical"),
+            "vocabularies": vocab,
+            "categories": sorted(categories),
+        }
+        self._bm25_coverage = (self._bm25_dir, result)
+        return copy.deepcopy(result)
+
+    def _semantic_coverage(self) -> dict[str, Any]:
+        """``index_coverage("semantic")`` from the engine's loaded metadata.
+
+        Loads the semantic engine (the same lazy load ``semantic()``
+        performs); its metadata is only populated once loaded, so this
+        call pays the model load on a cold process.
+        """
+        engine = self._ensure_semantic()
+        engine._ensure_loaded()
+        vocab: dict[str, dict[str, Any]] = {
+            sab: {"rows": e["rows"], "categories": dict(e["categories"]), "code_classes": {}}
+            for sab, e in engine.coverage().items()
+        }
+        _seed_lnc_classes(vocab)
+        lnc = vocab.get("LNC")
+        if lnc is not None:
+            for rows in engine._metadata.values():
+                for row in rows:
+                    if str(row.get("system") or "").upper() == "LNC":
+                        cls = _loinc_code_class(str(row.get("code", "")))
+                        lnc["code_classes"][cls] = lnc["code_classes"].get(cls, 0) + 1
+        return {
+            "mode": "semantic",
+            "index_version": self.served_index_version("semantic"),
+            "vocabularies": vocab,
+            "categories": sorted(engine._metadata.keys()),
+        }
 
 
 # Reverse lookup: lowercase system label → internal source name
