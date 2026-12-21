@@ -19,6 +19,7 @@ No GPU required. Runs on CPU (~1ms lexical, ~100ms semantic).
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -98,6 +99,22 @@ def _loinc_code_class(code: str) -> str:
     if code[:1].isdigit():
         return "numeric"
     return "other"
+
+
+def _seed_lnc_classes(vocab: dict[str, dict[str, Any]]) -> None:
+    """Give the LOINC entry a ``code_classes`` with every class present.
+
+    An absent class must read as a measured 0, not as "not measured"
+    (WP-68 item 3): the published indexes hold LOINC numeric codes only,
+    and the consumer's whole need is to tell ``LA/LP not indexed`` from
+    ``no such concept``.
+    """
+    lnc = vocab.get("LNC")
+    if lnc is None:
+        return
+    classes = lnc.setdefault("code_classes", {})
+    for name in ("numeric", "LA", "LP", "other"):
+        classes.setdefault(name, 0)
 
 # AMUX-46 hybrid fusion constants (benchmark winner; see
 # benchmarks/fusion_benchmark.py — RRF k=10 + agreement-aware grades).
@@ -1322,6 +1339,8 @@ class SearchService:
         self._concepts_data_manifest: dict | None = None
         self._concepts_space_checked = False
         self._bm25_indexes: dict[str, dict] = {}
+        # Memoized index_coverage() keyed by the BM25 directory (WP-68).
+        self._bm25_coverage: tuple[Path, dict[str, Any]] | None = None
         self._semantic_engine = None
         self._bm25_loaded = False
         # Refuse a misspelt MEDTERM4DS_ANCESTOR_FALLBACK here, where a server
@@ -3626,13 +3645,14 @@ class SearchService:
         engine keeps the answer true for whatever release is served — a
         table on the consumer side silently goes stale.
 
-        Read from the loaded index (never a hardcoded inventory). System
-        names are normalized to uppercase UMLS SABs: the published
-        indexes store them inconsistently — ``lab`` alone mixes
-        ``snomedct_us`` and ``SNOMEDCT_US`` — and a naive count would
-        split one vocabulary in two.
+        Read from the loaded indexes (never a hardcoded inventory). System
+        names are normalized to uppercase UMLS SABs: the published indexes
+        store them inconsistently — ``lab`` alone mixes ``snomedct_us``
+        and ``SNOMEDCT_US`` — and a naive count would split one
+        vocabulary in two.
 
-        Returns, for ``mode="lexical"`` (the BM25 indexes)::
+        Returns, for ``mode="lexical"`` (the BM25 indexes) or
+        ``"semantic"`` (the per-category FAISS metadata)::
 
             {
               "mode": "lexical",
@@ -3641,9 +3661,7 @@ class SearchService:
                 "LNC": {
                   "rows": 104334,
                   "categories": {"lab": 104334},
-                  # code-class breakdown for the classes a consumer must
-                  # not mistake for "no such concept"; "" is the rest.
-                  "code_classes": {"numeric": 104334, "LA": 0, "LP": 0},
+                  "code_classes": {"numeric": 104334, "LA": 0, "LP": 0, "other": 0},
                 },
                 ...
               },
@@ -3651,16 +3669,27 @@ class SearchService:
             }
 
         A vocabulary absent from ``vocabularies`` is not indexed at all
-        (CPT in the public data). ``code_classes`` is populated only for
-        LOINC; other vocabularies carry ``rows``/``categories`` and an
-        empty ``code_classes``.
+        (CPT in the public data). ``code_classes`` is populated for LOINC
+        in BOTH modes (the LOINC gap is identical in the lexical and the
+        semantic index — measured on 2026.12.9.1: numeric only); every
+        other vocabulary carries an empty ``code_classes``.
         """
-        if mode != "lexical":
-            raise NotImplementedError(
-                "index_coverage supports mode='lexical' only; the semantic "
-                "per-category metadata is not loaded as a countable table."
+        if mode not in ("lexical", "semantic"):
+            raise ValueError(
+                f"Unknown search mode: {mode!r}. Use 'lexical' or 'semantic'."
             )
+        if mode == "semantic":
+            return self._semantic_coverage()
         self._ensure_bm25()
+        # The coverage is a property of the loaded indexes, which do not
+        # change under a service instance — computing it walks every row
+        # (~790k, measured ~200 ms), so memoize per BM25 directory rather
+        # than rescan on each call (CR-01 of the WP-68 review).
+        cached = self._bm25_coverage
+        if cached is not None and cached[0] == self._bm25_dir:
+            # A copy: a caller that mutates the report must not corrupt the
+            # memo (small structure — 8 vocabularies — so the copy is cheap).
+            return copy.deepcopy(cached[1])
         vocab: dict[str, dict[str, Any]] = {}
         categories: set[str] = set()
         for category, index in self._bm25_indexes.items():
@@ -3674,26 +3703,50 @@ class SearchService:
                 if not sab:
                     continue
                 entry = vocab.setdefault(
-                    sab,
-                    {"rows": 0, "categories": {}, "code_classes": {}},
+                    sab, {"rows": 0, "categories": {}, "code_classes": {}}
                 )
                 entry["rows"] += 1
-                entry["categories"][category] = (
-                    entry["categories"].get(category, 0) + 1
-                )
+                entry["categories"][category] = entry["categories"].get(category, 0) + 1
                 if sab == "LNC":
-                    # Seed every class on first sight so an absent one reads
-                    # as a measured 0, not as "not measured".
-                    if "numeric" not in entry["code_classes"]:
-                        entry["code_classes"] = {"numeric": 0, "LA": 0, "LP": 0, "other": 0}
                     if pos < len(codes):
                         cls = _loinc_code_class(str(codes[pos]))
-                        entry["code_classes"][cls] += 1
-        return {
+                        entry["code_classes"][cls] = entry["code_classes"].get(cls, 0) + 1
+        _seed_lnc_classes(vocab)
+        result = {
             "mode": "lexical",
             "index_version": self.served_index_version("lexical"),
             "vocabularies": vocab,
             "categories": sorted(categories),
+        }
+        self._bm25_coverage = (self._bm25_dir, result)
+        return copy.deepcopy(result)
+
+    def _semantic_coverage(self) -> dict[str, Any]:
+        """``index_coverage("semantic")`` from the engine's loaded metadata.
+
+        Loads the semantic engine (the same lazy load ``semantic()``
+        performs); its metadata is only populated once loaded, so this
+        call pays the model load on a cold process.
+        """
+        engine = self._ensure_semantic()
+        engine._ensure_loaded()
+        vocab: dict[str, dict[str, Any]] = {
+            sab: {"rows": e["rows"], "categories": dict(e["categories"]), "code_classes": {}}
+            for sab, e in engine.coverage().items()
+        }
+        _seed_lnc_classes(vocab)
+        lnc = vocab.get("LNC")
+        if lnc is not None:
+            for rows in engine._metadata.values():
+                for row in rows:
+                    if str(row.get("system") or "").upper() == "LNC":
+                        cls = _loinc_code_class(str(row.get("code", "")))
+                        lnc["code_classes"][cls] = lnc["code_classes"].get(cls, 0) + 1
+        return {
+            "mode": "semantic",
+            "index_version": self.served_index_version("semantic"),
+            "vocabularies": vocab,
+            "categories": sorted(engine._metadata.keys()),
         }
 
 

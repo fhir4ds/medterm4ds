@@ -177,6 +177,7 @@ class TestIndexCoverage:
         s = SearchService.__new__(SearchService)
         s._bm25_indexes = indexes
         s._bm25_dir = Path("/x/idx")
+        s._bm25_coverage = None
         s._ensure_bm25 = lambda: None  # type: ignore[method-assign]
         return s
 
@@ -214,10 +215,27 @@ class TestIndexCoverage:
         assert cov["vocabularies"]["ICD10CM"]["categories"] == {"condition": 1}
         assert cov["vocabularies"]["ICD10PCS"]["categories"] == {"procedure": 1}
 
-    def test_non_lexical_mode_is_explicitly_unsupported(self) -> None:
+    def test_unknown_mode_is_rejected(self) -> None:
         s = self._service({})
-        with pytest.raises(NotImplementedError, match="mode='lexical' only"):
-            s.index_coverage("semantic")
+        with pytest.raises(ValueError, match="Unknown search mode"):
+            s.index_coverage("bogus")
+
+    def test_result_is_memoized_and_returned_as_a_copy(self) -> None:
+        # CR-01: the scan is ~200 ms on the real index; it must run once
+        # per BM25 directory, and a caller's mutation must not stick.
+        s = self._service({"lab": _tiny_index([("24876-5", "lnc"), ("1", "rxnorm")])})
+        calls = []
+        real = s._ensure_bm25
+        s._ensure_bm25 = lambda: (calls.append(1), real())  # type: ignore[assignment]
+        first = s.index_coverage()
+        first["vocabularies"]["LNC"]["rows"] = 999
+        second = s.index_coverage()
+        assert second["vocabularies"]["LNC"]["rows"] == 1  # not 999
+        assert s._bm25_coverage[0] == Path("/x/idx")
+        # a different BM25 directory invalidates the memo
+        s._bm25_dir = Path("/x/other")
+        s.index_coverage()
+        assert s._bm25_coverage[0] == Path("/x/other")
 
     @pytest.mark.parametrize(
         "code, expected",
@@ -322,3 +340,57 @@ class TestSemanticSourceFilterMonotonic:
         got = s._semantic_impl("q", ["medication"], sources=["SNOMEDCT_US"], count=1)
         assert got == []
         assert seen_k == [3, 9, 27], seen_k  # 27 >= 10 rows -> exhausted
+
+
+class TestSemanticCoverage:
+    """CR-02: the LOINC gap is reportable for the semantic index too."""
+
+    def _service(self, metadata: dict) -> SearchService:
+        s = SearchService.__new__(SearchService)
+
+        class _Engine:
+            space_id = "esp_x"
+            index_dir = Path("/x/semantic/rel-1")
+            _metadata = metadata
+
+            def _ensure_loaded(self):
+                pass
+
+            def coverage(self):
+                counts: dict = {}
+                for cat, rows in self._metadata.items():
+                    for row in rows:
+                        sab = str(row.get("system") or "").upper()
+                        e = counts.setdefault(sab, {"rows": 0, "categories": {}})
+                        e["rows"] += 1
+                        e["categories"][cat] = e["categories"].get(cat, 0) + 1
+                return counts
+
+        s._semantic_engine = _Engine()
+        s._ensure_semantic = lambda: s._semantic_engine  # type: ignore[method-assign]
+        return s
+
+    def test_lnc_classes_from_semantic_metadata(self) -> None:
+        s = self._service({"lab": [
+            {"code": "24876-5", "system": "lnc"},
+            {"code": "LA2-8", "system": "lnc"},
+            {"code": "105781000119102", "system": "SNOMEDCT_US"},
+        ]})
+        cov = s.index_coverage("semantic")
+        assert cov["mode"] == "semantic"
+        assert cov["index_version"] == "esp_x@rel-1"
+        assert cov["vocabularies"]["LNC"]["code_classes"] == {
+            "numeric": 1, "LA": 1, "LP": 0, "other": 0,
+        }
+        assert cov["vocabularies"]["SNOMEDCT_US"]["rows"] == 1
+        assert cov["categories"] == ["lab"]
+
+    def test_both_modes_agree_on_what_lnc_holds(self) -> None:
+        # The same rows in both index kinds must give the same LOINC answer.
+        rows = [("24876-5", "lnc"), ("24877-3", "lnc")]
+        lex = TestIndexCoverage()._service({"lab": _tiny_index(rows)}).index_coverage()
+        sem = self._service({"lab": [
+            {"code": c, "system": sys} for c, sys in rows
+        ]}).index_coverage("semantic")
+        assert (lex["vocabularies"]["LNC"]["rows"], lex["vocabularies"]["LNC"]["code_classes"]) == (
+            sem["vocabularies"]["LNC"]["rows"], sem["vocabularies"]["LNC"]["code_classes"])

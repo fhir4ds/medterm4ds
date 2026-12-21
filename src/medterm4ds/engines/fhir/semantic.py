@@ -325,6 +325,25 @@ class SemanticSearchEngine:
                 return False
         return True
 
+    def coverage(self) -> dict[str, dict[str, int]]:
+        """Rows per vocabulary (uppercase UMLS SAB), read from the loaded
+        per-category metadata (WP-68 item 3).
+
+        The published metadata stores system names inconsistently (the
+        ``lab`` index mixes ``snomedct_us`` and ``SNOMEDCT_US``); names are
+        normalized here so one vocabulary is never split in two.
+        """
+        counts: dict[str, dict[str, int]] = {}
+        for cat, rows in self._metadata.items():
+            for row in rows:
+                sab = str(row.get("system") or "").upper()
+                if not sab:
+                    continue
+                entry = counts.setdefault(sab, {"rows": 0, "categories": {}})
+                entry["rows"] += 1
+                entry["categories"][cat] = entry["categories"].get(cat, 0) + 1
+        return counts
+
     def rerank(
         self,
         query: str,
