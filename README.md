@@ -125,6 +125,11 @@ Valid result types: `condition`, `symptom`, `lab`, `vital`, `medication`,
 - `MEDTERM4DS_UMLS_DB` (or `MEDTERM4DS_DB`) — path to the UMLS DuckDB
   file. There is no default: without it, the ancestor fallback of
   `search canonical` is disabled and a warning says so
+- `MEDTERM4DS_ANCESTOR_FALLBACK` — where the ancestor fallback of
+  `search canonical` takes its rows. `prepared` (the default) reads
+  `mt4ds.walk_closure_limited`, which `data build-duckdb` writes;
+  `auto` walks the raw tables when that table is absent (`lookup.duckdb`),
+  two to five seconds per query there; `off` disables the fallback
 - `MEDTERM4DS_SEARCH_INDEX_DIR` — BM25 index directory
 - `MEDTERM4DS_EMBEDDING_MODEL_DIR` — SapBERT model directory
 

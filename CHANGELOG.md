@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.17] - 2026-12-14
+
+### Added
+
+- **`MEDTERM4DS_ANCESTOR_FALLBACK`** says where the ancestor fallback of a
+  canonical search takes its rows. `prepared` (the default) reads the
+  prepared closure table; `auto` walks the raw UMLS tables when that table
+  is absent; `off` disables the fallback. An unknown value is refused by
+  name.
+
+### Fixed
+
+- **A canonical search or an extraction failed on `lookup.duckdb`.** When
+  no anchor matched a query directly, the fallback for broader matches read
+  a table that only `data build-duckdb` writes, and a language column that
+  neither database builder writes. On the database `mt.connect()` builds by
+  default (and the one the terminology demo Space ships) that raised an
+  error from Python and answered 503 from the FHIR server; on a fresh
+  database from `data build-duckdb` it raised a binder error. Both cases
+  now answer. The connection the fallback opens is closed on every path.
+  With the default setting a database without the prepared table answers
+  no broader matches (one warning says why); `auto` turns them on.
+- **The SNOMED hierarchy was inverted on `lookup.duckdb`.** Where the raw
+  UMLS tables are read (`lookup.duckdb`; any database without the prepared
+  hierarchy tables), `parents`, `children`, `ancestors`, `descendants`,
+  `$subsumes` and the `is-a` expansion returned every child as a parent as
+  well: type 2 diabetes had 24 parents and the same 24 children, and
+  `$subsumes` answered `subsumes` in both directions. Parent and child are
+  now told apart by the direction of the row. Other vocabularies that keep
+  their hierarchy in the mirrored broader/narrower rows (VANDF, MMSL, UWDA
+  and similar) had the narrower half returned as parents and are corrected
+  by the same change.
+
+
 ## [0.0.16] - 2026-12-13
 
 ### Added

@@ -2,7 +2,7 @@
 
 Clinical terminology layer for the fhir4ds stack: lexical + semantic + canonical
 serving over UMLS-derived vocabularies, shipped on PyPI as `medterm4ds`
-(v0.0.16). Consumed by fhir4ds (pinned dep) and the canonical curation team.
+(v0.0.17). Consumed by fhir4ds (pinned dep) and the canonical curation team.
 
 ## Layout
 - `src/medterm4ds/` — the library (lexical/semantic/canonical serving, embedding
@@ -15,7 +15,7 @@ serving over UMLS-derived vocabularies, shipped on PyPI as `medterm4ds`
   duplicate GLiNER/HF-download storms — fleet rule, medterm4ds iter-107/110)
 
 ## Commands
-- Install: `.venv/bin/uv sync --frozen --extra dev` (or `pip install medterm4ds==0.0.16` for released)
+- Install: `.venv/bin/uv sync --frozen --extra dev` (or `pip install medterm4ds==0.0.17` for released)
 - Test: `.venv/bin/python -m pytest -x` (serial; see the one-gate rule). The gate
   runs in the repo's lock-built `.venv` (uv-managed CPython 3.13 from `uv.lock`;
   resync: `.venv/bin/uv sync --frozen --extra dev`). Never run it on
@@ -45,6 +45,11 @@ Two environments, one owner each (agreed with the fhir4ds lane, 2026-11-28):
   render policy rp_1891c4cb719d; moved from 2026.11.14.2 on 2026-12-09 by Joel's
   ruling via the canonical lane);
   `data cache-refresh` stages-then-swaps — never pre-deletes families.
+- Two database schemas ship: prepared (`data build-duckdb`: has `mt4ds.*`)
+  and slim `lookup.duckdb` (`mt.connect()` auto-provision, the Space: only
+  mrconso/mrrel/mrsat, no `mt4ds`, no `LAT` column). Code reading either is
+  tested against both (`tests/slim_lookup_fixture.py`); v0.0.16 crashed the
+  canonical search fallback on the slim one.
 - Environment pins: `MEDTERM4DS_EMBEDDING_MODEL_DIR` / `MEDTERM4DS_SPACE` must
   point at the current model stack (see fhir4ds configs).
 - Never edit `docs/.ai_loop/` state files by hand; the loop owns them.
