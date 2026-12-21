@@ -40,7 +40,7 @@ medterm4ds-mcp = "medterm4ds.apps.mcp:main"
 # keeps `pip install medterm4ds[duckdb]` working for existing consumers.
 duckdb = []
 search = [
-    "torch>=2.0.0",
+    "torch>=2.0.0,<2.14",
     "transformers>=4.30.0,<6",
     "faiss-cpu>=1.7.0",
 ]
@@ -77,7 +77,7 @@ dataframe = [
     "polars>=0.20.0",
 ]
 all = [
-    "torch>=2.0.0",
+    "torch>=2.0.0,<2.14",
     "transformers>=4.30.0,<6",
     "faiss-cpu>=1.7.0",
     "gliner>=0.2.28",
@@ -107,7 +107,7 @@ dev = [
     # resolution tests import torch, extraction's PyRuSH sink guard touches
     # loguru, the FHIR suite needs fhir.resources, and the $extract probes
     # exercise the GLiNER pipeline.
-    "torch>=2.0.0",
+    "torch>=2.0.0,<2.14",
     "loguru>=0.7.0",
     "fhir.resources>=7.0.0",
     "gliner>=0.2.28",
