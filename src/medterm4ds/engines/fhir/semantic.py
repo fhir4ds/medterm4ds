@@ -90,6 +90,16 @@ class SemanticSearchEngine:
         return self._space_id
 
     @property
+    def index_dir(self) -> Path | None:
+        """Directory the per-category FAISS indexes are served from.
+
+        None until the engine is loaded (WP-68 item 2: the service stamps
+        this onto results as index provenance, so it must be the directory
+        actually read, not a configured source).
+        """
+        return self._index_root if self._loaded else None
+
+    @property
     def _index_root(self) -> Path:
         """Directory holding the per-category FAISS indexes."""
         return self._index_dir or self._model_dir
