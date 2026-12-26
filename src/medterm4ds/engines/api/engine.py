@@ -395,6 +395,10 @@ def _code_resolution(row: Mapping[str, Any]) -> CodeResolution:
         resolved_aui=row.get("resolved_aui"),
         input_suppress=row.get("input_suppress"),
         resolved_suppress=row.get("resolved_suppress"),
+        # EV5668-1: the atom TTYs of the resolution -> lookup hand-off
+        # (EV1502-1), read back from the REST row.
+        input_tty=row.get("input_tty"),
+        resolved_tty=row.get("resolved_tty"),
         replacement_relationship=row.get("replacement_relationship"),
         normalized_code=row.get("normalized_code"),
         candidates=tuple(

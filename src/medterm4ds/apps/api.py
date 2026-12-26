@@ -14,7 +14,7 @@ from medterm4ds.apps._asyncutil import run_db
 from medterm4ds.apps._request_limits import MAX_REQUEST_BODY_BYTES, RequestBodyGuard
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_port, env_str
-from medterm4ds.core.models import CodeRef
+from medterm4ds.core.models import CodeRef, CodeResolution
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.services.conceptmap import get_concept_map
 from medterm4ds.services.discovery import (
@@ -388,7 +388,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             engine=engine,
             resolve_mode=payload.resolve_mode,
         )
-        return {"results": [result.to_dict() for result in results]}
+        return {"results": [_resolution_row(result) for result in results]}
 
     @app.post("/sources")
     async def sources(
@@ -538,6 +538,22 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         return {"results": [row.to_dict() for row in rows]}
 
     return app
+
+
+def _resolution_row(resolution: CodeResolution) -> dict[str, Any]:
+    """A resolution row on the wire, with the atom TTYs the hand-off needs.
+
+    EV5668-1 (MEDIUM): ``input_tty`` / ``resolved_tty`` are kept out of
+    ``to_dict()`` because they exist for the resolution -> lookup hand-off.
+    The remote engine is that hand-off across this wire: without the two
+    keys a historical lookup over ``connect_remote`` answered ``tty=None``
+    where the local facade answered the atom's TTY.
+    """
+    return {
+        **resolution.to_dict(),
+        "input_tty": resolution.input_tty,
+        "resolved_tty": resolution.resolved_tty,
+    }
 
 
 def _engine(request: Request) -> LocalDuckDBEngine:
