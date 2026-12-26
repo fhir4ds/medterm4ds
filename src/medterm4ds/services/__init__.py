@@ -1,5 +1,13 @@
 """Service-layer entry points."""
 
+from medterm4ds.core.enrichment_contract import (
+    ENRICHMENT_CONTRACT_VERSION,
+    EnrichmentInput,
+    EnrichmentResult,
+    EnrichmentTarget,
+    enrichment_contract_json_schema,
+)
+
 from .bulk import (
     iter_batches,
     iter_hierarchy_bulk,
@@ -34,13 +42,6 @@ from .enrichment import (
     CatalogueEntry,
     EnrichmentPolicy,
     enrich_codes,
-)
-from medterm4ds.core.enrichment_contract import (
-    ENRICHMENT_CONTRACT_VERSION,
-    EnrichmentInput,
-    EnrichmentResult,
-    EnrichmentTarget,
-    enrichment_contract_json_schema,
 )
 from .hierarchy import (
     get_ancestors,

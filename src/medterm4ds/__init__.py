@@ -121,6 +121,13 @@ from .core.config import (
     local_duckdb_config,
     local_lite_config,
 )
+from .core.enrichment_contract import (
+    ENRICHMENT_CONTRACT_VERSION,
+    EnrichmentInput,
+    EnrichmentResult,
+    EnrichmentTarget,
+    enrichment_contract_json_schema,
+)
 
 # ============================================================================
 # Types — what most call sites need
@@ -193,13 +200,6 @@ from .services.conceptmap import (
     get_mapping_concept_map,
     iter_concept_map,
     iter_mapping_concept_map,
-)
-from .core.enrichment_contract import (
-    ENRICHMENT_CONTRACT_VERSION,
-    EnrichmentInput,
-    EnrichmentResult,
-    EnrichmentTarget,
-    enrichment_contract_json_schema,
 )
 from .services.data_setup import (
     DEFAULT_UMLS_RELEASE_TYPE,
