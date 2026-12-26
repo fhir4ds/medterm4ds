@@ -74,6 +74,13 @@ def _one_call_at_a_time(func):
 
     @functools.wraps(func)
     def call(self, *args, **kwargs):
+        # EV5668-3 (LOW): after close() the call reached DuckDB and raised
+        # its own ConnectionException. Name the state instead (QC-468 family).
+        # close() itself stays callable, so closing twice is harmless.
+        if getattr(self, "_closed", False) and func is not getattr(Terminology.close, "__wrapped__", None):
+            raise RuntimeError(
+                "This Terminology is closed; open a new one with mt.connect()."
+            )
         lock = self._call_lock
         if lock is _LOCK_UNSET:
             lock = _make_call_lock(self)
@@ -123,6 +130,7 @@ class Terminology:
 
     # Not set until the first call on an instance built without ``__init__``.
     _call_lock: Any = _LOCK_UNSET
+    _closed: bool = False
 
     def __init__(self, engine: TerminologyEngine, *, connection: Any | None = None):
         self.engine = engine
@@ -138,6 +146,7 @@ class Terminology:
         if self._connection is not None:
             self._connection.close()
             self._connection = None
+        self._closed = True
 
     def __enter__(self) -> Terminology:
         return self
