@@ -3595,19 +3595,24 @@ class SearchService:
 
         Composition per mode (each names what is ACTUALLY loaded):
 
-        * ``semantic`` / ``hybrid``: ``"<space>@<index-dir-name>"`` where
-          space is the embedding space the loaded engine validated from its
-          own model manifest (``SemanticSearchEngine.space_id``) and the
-          index is the directory the per-category FAISS indexes were
-          loaded from.
-        * ``lexical``: ``"bm25@<index-dir-name>"`` — the BM25 index
+        * ``semantic``: ``"<space>@<index-identity>"`` where space is the
+          embedding space the loaded engine validated from its own model
+          manifest (``SemanticSearchEngine.space_id``) and the index is
+          the directory the per-category FAISS indexes were loaded from.
+        * ``hybrid``: ``"bm25@<index-identity>+<space>@<index-identity>"``
+          — hybrid fuses BM25 and semantic candidates, so BOTH indexes
+          that contributed to the row are named (the BM25 half first).
+        * ``lexical``: ``"bm25@<index-identity>"`` — the BM25 index
           directory actually loaded (``MEDTERM4DS_SEARCH_INDEX_DIR`` wins
           over the default). The lexical index has no embedding space.
         * ``canonical``: ``"canonical@<release>"`` — the terminology
           release (canonical artifacts are release-keyed).
 
-        Directory names are used because that is the identity the engine
-        verifiably holds; the configured HF revision is NOT reported, since
+        ``<index-identity>`` (``_index_dir_identity``) is the directory
+        relative to the cache root, so a directory in the terminology
+        layout reads ``lexical/<release>`` and two releases never stamp
+        the same value; a directory outside the cache root is named by its
+        last component. The configured HF revision is NOT reported, since
         a pinned index directory can legitimately differ from it and a
         revision stamp would then be false provenance.
 
@@ -3621,12 +3626,22 @@ class SearchService:
 
             return f"canonical@{_release()}"
         if mode == "lexical":
-            return f"bm25@{self._bm25_dir.name}"
+            return f"bm25@{self._index_dir_identity(self._bm25_dir)}"
         if mode in ("semantic", "hybrid"):
             engine = self._ensure_semantic()
             space = getattr(engine, "space_id", None)
             index_dir = getattr(engine, "index_dir", None)
-            index_name = Path(index_dir).name if index_dir is not None else None
+            index_name = (
+                self._index_dir_identity(Path(index_dir))
+                if index_dir is not None
+                else None
+            )
+            if mode == "hybrid":
+                # Both halves of the fusion are loaded for a hybrid row.
+                return (
+                    f"{self.served_index_version('lexical')}"
+                    f"+{space or 'unverified'}@{index_name or 'unverified'}"
+                )
             if space is None and index_name is None:
                 return ""
             return f"{space or 'unverified'}@{index_name or 'unverified'}"
@@ -3634,6 +3649,23 @@ class SearchService:
             f"Unknown search mode: {mode!r}. Use 'lexical', 'semantic', "
             "'hybrid', or 'canonical'."
         )
+
+    @staticmethod
+    def _index_dir_identity(path: Path) -> str:
+        """Identity of a served index directory that survives a release flip.
+
+        The directory's last component is the same for every release in
+        the terminology layout (``<cache>/terminology/<release>/lexical``),
+        so two releases stamped ``bm25@lexical`` — "same index" for a
+        consumer comparing stamps. Inside the cache root the path relative
+        to it is reported (``lexical/<release>``); outside it (an
+        operator-pinned directory) the last component is all there is.
+        """
+        root = Path(_terminology_root()).resolve()
+        try:
+            return path.resolve().relative_to(root).as_posix()
+        except ValueError:
+            return path.name
 
     def index_coverage(self, mode: str = "lexical") -> dict[str, Any]:
         """What the serving index actually holds, per vocabulary (WP-68 item 3).

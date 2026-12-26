@@ -62,7 +62,21 @@ class TestServedIndexVersion:
 
         service._semantic_engine = _Engine()  # type: ignore[assignment]
         assert service.served_index_version("semantic") == "esp_abc@rel-9"
-        assert service.served_index_version("hybrid") == "esp_abc@rel-9"
+
+    def test_hybrid_names_both_halves_of_the_fusion(
+        self, service: SearchService
+    ) -> None:
+        # CR5-010: a hybrid row is produced by the BM25 AND the semantic
+        # index; a pinned MEDTERM4DS_SEARCH_INDEX_DIR must be visible in
+        # its provenance. Before the fix only the semantic half was named.
+        class _Engine:
+            space_id = "esp_abc"
+            index_dir = Path("/x/semantic/rel-9")
+
+        service._semantic_engine = _Engine()  # type: ignore[assignment]
+        assert service.served_index_version("hybrid") == (
+            "bm25@pinned-bm25+esp_abc@rel-9"
+        )
 
     def test_semantic_before_index_load_is_unverified_not_guessed(
         self, service: SearchService, monkeypatch: pytest.MonkeyPatch
@@ -105,6 +119,44 @@ class TestServedIndexVersion:
     def test_unknown_mode_is_rejected(self, service: SearchService) -> None:
         with pytest.raises(ValueError, match="Unknown search mode"):
             service.served_index_version("bogus")
+
+
+class TestIndexIdentityNamesTheRelease:
+    """CR5-001: the stamp must differ across terminology releases.
+
+    The default layout serves ``<cache>/terminology/<release>/lexical``:
+    the directory's last component is ``lexical`` for EVERY release, so
+    ``bm25@lexical`` was the same stamp before and after a release flip.
+    """
+
+    def test_two_releases_never_stamp_the_same_lexical_index(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(search_mod, "_terminology_root", lambda: tmp_path)
+
+        def stamp(release: str) -> str:
+            s = SearchService.__new__(SearchService)
+            s._bm25_dir = (
+                tmp_path / "terminology" / release / "lexical" / release
+            )
+            return s.served_index_version("lexical")
+
+        assert stamp("2026.11.14.2") == "bm25@terminology/2026.11.14.2/lexical/2026.11.14.2"
+        assert stamp("2026.12.9.1") == "bm25@terminology/2026.12.9.1/lexical/2026.12.9.1"
+
+    def test_semantic_index_identity_relative_to_the_cache_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(search_mod, "_terminology_root", lambda: tmp_path)
+
+        class _Engine:
+            space_id = "esp_abc"
+            index_dir = tmp_path / "terminology" / "2026.12.9.1" / "semantic" / "2026.12.9.1"
+
+        s = SearchService.__new__(SearchService)
+        s._semantic_engine = _Engine()  # type: ignore[assignment]
+        s._ensure_semantic = lambda: s._semantic_engine  # type: ignore[method-assign]
+        assert s.served_index_version("semantic") == "esp_abc@terminology/2026.12.9.1/semantic/2026.12.9.1"
 
 
 class TestStamping:
