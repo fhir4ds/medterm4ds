@@ -71,6 +71,9 @@ FHIR_URI_ALIASES: dict[str, str] = {
     "urn:oid:2.16.840.1.113883.6.103": "ICD9CM",
     "urn:oid:2.16.840.1.113883.6.3": "ICD10",
     "urn:oid:2.16.840.1.113883.6.69": "NDC",
+    # EV5667-2: ATC was the one advertised system without its OID (the
+    # identifier HL7 Terminology lists for http://www.whocc.no/atc).
+    "urn:oid:2.16.840.1.113883.6.77": "ATC",
     # Backwards-compat: the prior (incorrect) HCPCS URI was the THO
     # CodeSystem resource URL rather than the canonical system URI. Keep
     # it as an alias so existing clients that learned the wrong URI still
