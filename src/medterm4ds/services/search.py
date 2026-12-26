@@ -1341,6 +1341,8 @@ class SearchService:
         self._bm25_indexes: dict[str, dict] = {}
         # Memoized index_coverage() keyed by the BM25 directory (WP-68).
         self._bm25_coverage: tuple[Path, dict[str, Any]] | None = None
+        # Memoized semantic index_coverage() keyed by the semantic engine.
+        self._semantic_coverage_memo: tuple[Any, dict[str, Any]] | None = None
         self._semantic_engine = None
         self._bm25_loaded = False
         # Refuse a misspelt MEDTERM4DS_ANCESTOR_FALLBACK here, where a server
@@ -3766,29 +3768,29 @@ class SearchService:
         """``index_coverage("semantic")`` from the engine's loaded metadata.
 
         Loads the semantic engine (the same lazy load ``semantic()``
-        performs); its metadata is only populated once loaded, so this
-        call pays the model load on a cold process.
+        performs); its metadata is only populated once loaded, so the
+        first call pays the model load on a cold process. Like the BM25
+        twin, the walk is memoized: one engine per service instance, one
+        metadata set per engine.
         """
+
+        def classify(sab: str, code: str) -> str | None:
+            return _loinc_code_class(code) if sab == "LNC" else None
+
         engine = self._ensure_semantic()
-        engine._ensure_loaded()
-        vocab: dict[str, dict[str, Any]] = {
-            sab: {"rows": e["rows"], "categories": dict(e["categories"]), "code_classes": {}}
-            for sab, e in engine.coverage().items()
-        }
+        cached = self._semantic_coverage_memo
+        if cached is not None and cached[0] is engine:
+            return copy.deepcopy(cached[1])
+        vocab = engine.coverage(code_classifier=classify)
         _seed_lnc_classes(vocab)
-        lnc = vocab.get("LNC")
-        if lnc is not None:
-            for rows in engine._metadata.values():
-                for row in rows:
-                    if str(row.get("system") or "").upper() == "LNC":
-                        cls = _loinc_code_class(str(row.get("code", "")))
-                        lnc["code_classes"][cls] = lnc["code_classes"].get(cls, 0) + 1
-        return {
+        result = {
             "mode": "semantic",
             "index_version": self.served_index_version("semantic"),
             "vocabularies": vocab,
-            "categories": sorted(engine._metadata.keys()),
+            "categories": engine.loaded_categories,
         }
+        self._semantic_coverage_memo = (engine, result)
+        return copy.deepcopy(result)
 
 
 # Reverse lookup: lowercase system label → internal source name

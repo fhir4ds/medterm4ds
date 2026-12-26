@@ -456,28 +456,20 @@ class TestSemanticSourceFilterOverFetch:
 class TestSemanticCoverage:
     """CR-02: the LOINC gap is reportable for the semantic index too."""
 
+    @staticmethod
+    def _engine(metadata: dict) -> SemanticSearchEngine:
+        # The real engine with seeded metadata: the walk under test is
+        # SemanticSearchEngine.coverage(), not a copy of it.
+        eng = SemanticSearchEngine(model_dir=None, space_id="esp_x",
+                                   index_dir="/x/semantic/rel-1")
+        eng._metadata = metadata
+        eng._loaded = True
+        return eng
+
     def _service(self, metadata: dict) -> SearchService:
         s = SearchService.__new__(SearchService)
-
-        class _Engine:
-            space_id = "esp_x"
-            index_dir = Path("/x/semantic/rel-1")
-            _metadata = metadata
-
-            def _ensure_loaded(self):
-                pass
-
-            def coverage(self):
-                counts: dict = {}
-                for cat, rows in self._metadata.items():
-                    for row in rows:
-                        sab = str(row.get("system") or "").upper()
-                        e = counts.setdefault(sab, {"rows": 0, "categories": {}})
-                        e["rows"] += 1
-                        e["categories"][cat] = e["categories"].get(cat, 0) + 1
-                return counts
-
-        s._semantic_engine = _Engine()
+        s._semantic_engine = self._engine(metadata)
+        s._semantic_coverage_memo = None
         s._ensure_semantic = lambda: s._semantic_engine  # type: ignore[method-assign]
         return s
 
@@ -494,6 +486,7 @@ class TestSemanticCoverage:
             "numeric": 1, "LA": 1, "LP": 0, "other": 0,
         }
         assert cov["vocabularies"]["SNOMEDCT_US"]["rows"] == 1
+        assert cov["vocabularies"]["SNOMEDCT_US"]["code_classes"] == {}
         assert cov["categories"] == ["lab"]
 
     def test_both_modes_agree_on_what_lnc_holds(self) -> None:
@@ -505,3 +498,71 @@ class TestSemanticCoverage:
         ]}).index_coverage("semantic")
         assert (lex["vocabularies"]["LNC"]["rows"], lex["vocabularies"]["LNC"]["code_classes"]) == (
             sem["vocabularies"]["LNC"]["rows"], sem["vocabularies"]["LNC"]["code_classes"])
+
+
+class TestSemanticCoverageOwnership:
+    """CR5-011: the engine owns the metadata walk; the service memoizes."""
+
+    ROWS = {"lab": [{"code": "24876-5", "system": "lnc"},
+                    {"code": "1", "system": "snomedct_us"}]}
+
+    def test_engine_coverage_counts_code_classes_itself(self) -> None:
+        eng = TestSemanticCoverage()._engine(self.ROWS)
+        from medterm4ds.services.search import _loinc_code_class
+
+        cov = eng.coverage(
+            code_classifier=lambda sab, code: (
+                _loinc_code_class(code) if sab == "LNC" else None
+            )
+        )
+        assert cov["LNC"] == {"rows": 1, "categories": {"lab": 1},
+                              "code_classes": {"numeric": 1}}
+        assert cov["SNOMEDCT_US"]["code_classes"] == {}
+        assert eng.loaded_categories == ["lab"]
+
+    def test_engine_coverage_without_a_classifier_leaves_classes_empty(self) -> None:
+        cov = TestSemanticCoverage()._engine(self.ROWS).coverage()
+        assert cov["LNC"] == {"rows": 1, "categories": {"lab": 1},
+                              "code_classes": {}}
+
+    def test_service_walks_the_metadata_once_and_returns_copies(self) -> None:
+        s = TestSemanticCoverage()._service(self.ROWS)
+        walks = []
+        real = s._semantic_engine.coverage
+
+        def counting(*a, **k):
+            walks.append(1)
+            return real(*a, **k)
+
+        s._semantic_engine.coverage = counting  # type: ignore[method-assign]
+        first = s.index_coverage("semantic")
+        first["vocabularies"]["LNC"]["rows"] = 999
+        second = s.index_coverage("semantic")
+        assert len(walks) == 1  # recomputed on every call before the fix
+        assert second["vocabularies"]["LNC"]["rows"] == 1
+
+    def test_service_needs_only_the_engine_public_surface(self) -> None:
+        # The service used to call engine._ensure_loaded() and walk
+        # engine._metadata itself. An engine that offers the public
+        # contract (coverage, loaded_categories, space_id, index_dir) and
+        # no private layout must be enough.
+        class _PublicOnly:
+            space_id = "esp_x"
+            index_dir = Path("/x/semantic/rel-1")
+
+            def coverage(self, code_classifier=None):
+                return {"LNC": {"rows": 1, "categories": {"lab": 1},
+                                "code_classes": {"numeric": 1}}}
+
+            loaded_categories = ["lab"]
+
+        s = SearchService.__new__(SearchService)
+        s._semantic_coverage_memo = None
+        s._semantic_engine = _PublicOnly()
+        s._ensure_semantic = lambda: s._semantic_engine  # type: ignore[method-assign]
+        cov = s.index_coverage("semantic")
+        assert cov["vocabularies"]["LNC"]["code_classes"] == {
+            "numeric": 1, "LA": 0, "LP": 0, "other": 0,
+        }
+        assert cov["categories"] == ["lab"]
+        assert cov["index_version"] == "esp_x@rel-1"
