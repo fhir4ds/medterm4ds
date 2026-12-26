@@ -29,6 +29,19 @@ from .data_setup import (
     verify_umls_duckdb,
 )
 from .discovery import get_code_ttys, get_source_stats, sample_source_codes, search_names
+from .enrichment import (
+    DEFAULT_CATALOGUE,
+    CatalogueEntry,
+    EnrichmentPolicy,
+    enrich_codes,
+)
+from medterm4ds.core.enrichment_contract import (
+    ENRICHMENT_CONTRACT_VERSION,
+    EnrichmentInput,
+    EnrichmentResult,
+    EnrichmentTarget,
+    enrichment_contract_json_schema,
+)
 from .hierarchy import (
     get_ancestors,
     get_children,
@@ -72,12 +85,21 @@ from .walk import (
 )
 
 __all__ = [
+    "DEFAULT_CATALOGUE",
     "DEFAULT_INVENTORY_SOURCES",
     "DEFAULT_UMLS_RELEASE_TYPE",
     "DEFAULT_UMLS_VERIFY_SOURCES",
+    "ENRICHMENT_CONTRACT_VERSION",
+    "CatalogueEntry",
+    "EnrichmentInput",
+    "EnrichmentPolicy",
+    "EnrichmentResult",
+    "EnrichmentTarget",
     "annotate_umls_duckdb",
     "build_duckdb_from_rrf",
     "build_umls_duckdb",
+    "enrich_codes",
+    "enrichment_contract_json_schema",
     "Candidate",
     "count_source_codes",
     "download_release",

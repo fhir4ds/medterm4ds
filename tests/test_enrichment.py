@@ -349,6 +349,52 @@ class TestInvariants:
                 assert node.func.id != "duckdb_connect"
 
 
+class TestPublicApi:
+    """CR5-007: the contract and the service are reachable from the package."""
+
+    NAMES = (
+        "enrich_codes", "EnrichmentPolicy", "EnrichmentInput", "EnrichmentResult",
+        "EnrichmentTarget", "CatalogueEntry", "DEFAULT_CATALOGUE",
+        "ENRICHMENT_CONTRACT_VERSION", "enrichment_contract_json_schema",
+    )
+
+    def test_exported_from_services_and_top_level(self) -> None:
+        import medterm4ds
+        from medterm4ds import services
+
+        for name in self.NAMES:
+            assert name in services.__all__, name
+            assert getattr(services, name) is not None
+            assert name in medterm4ds.__all__, name
+            assert getattr(medterm4ds, name) is getattr(services, name)
+        assert len(medterm4ds.__all__) == len(set(medterm4ds.__all__))
+        assert len(services.__all__) == len(set(services.__all__))
+
+    def test_readme_example_runs_on_the_public_path(
+        self, engine: LocalDuckDBEngine
+    ) -> None:
+        import medterm4ds as mt
+
+        results = mt.enrich_codes(
+            [
+                {"system": "NDC", "code": "00093726710"},
+                {"system": "http://hl7.org/fhir/sid/icd-10-cm", "code": "E11.9"},
+                {"system": "ICD10CM", "code": " "},           # malformed
+            ],
+            engine,
+        )
+        assert [r.outcome for r in results] == [
+            "auto_enriched", "auto_enriched", "invalid_code",
+        ]
+        assert [(t.source, t.code) for t in results[0].targets] == [("RXNORM", "6809")]
+        assert [(t.source, t.code) for t in results[1].targets] == [
+            ("SNOMEDCT_US", "44054006"),
+        ]
+        assert results[2].invalid_reason
+        wire = [r.to_dict() for r in results]
+        assert [mt.EnrichmentResult.from_dict(d) for d in wire] == results
+
+
 class TestPolicy:
     def test_default_catalogue_is_v0_shape(self) -> None:
         mapping = {(e.source, e.target): e.mode for e in DEFAULT_CATALOGUE}
