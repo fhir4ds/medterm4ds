@@ -7,7 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.18] - 2026-12-16
+## [0.0.18] - 2026-12-26
+
+### Added
+
+- **Terminology enrichment (Python API).** `enrich_codes` validates and
+  normalizes a batch of codings against the engine's snapshot and answers
+  one explicit outcome per coding (`auto_enriched`, `candidate`,
+  `validated`, `unresolved`, `ambiguous`, `inactive`, `invalid_code`); a
+  malformed coding never aborts a batch. The result is a versioned
+  contract (`EnrichmentInput`, `EnrichmentResult`, `EnrichmentTarget`,
+  `ENRICHMENT_CONTRACT_VERSION`, with a JSON Schema); what counts as
+  automatic is decided by `EnrichmentPolicy`. Every result carries the
+  terminology release that produced it and whether the engine's
+  manifest was built under that release. It is available from
+  `medterm4ds` and `medterm4ds.services` only: there is no CLI, MCP or
+  FHIR command for it. The README has a section with an example.
+- **`index_version` on every search row.** A lexical, semantic or
+  hybrid search result names the index that produced it.
+  `SearchResult.to_dict()` gains the key, so it appears in every payload
+  built from it: the MCP search results and the FHIR `$search` annotated
+  format. A consumer that compares the keys of a search row between
+  0.0.17 and 0.0.18 sees one new key; its value is a string, empty only
+  when the mode never reached an index. The lexical index reads
+  `bm25@<index identity>`, the semantic index
+  `<embedding space>@<index identity>`, a hybrid row names both halves,
+  and canonical search reads `canonical@<terminology release>`. An index
+  identity is the index directory relative to the cache root, so it
+  changes with the terminology release. `SearchService.served_index_version`
+  answers the same value for a mode without running a search.
+- **Per-vocabulary index coverage.** `SearchService.index_coverage`
+  reports, for the lexical or the semantic index, how many rows each
+  vocabulary has and — for LOINC — how many codes are numeric, `LA`,
+  `LP` or other, so `not indexed` can be told apart from
+  `no such concept`.
 
 ### Changed
 
@@ -18,6 +51,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   full suite on 1.5.6 and 2.0.1 (it ran on 1.5.5, 1.5.6 and 2.0.0), so an
   install of medterm4ds and fhir4ds resolves one DuckDB. 1.5.5 and 2.0.0
   are no longer tested. The floor is unchanged.
+- **A semantic search with a source filter fetches what the filter
+  needs.** It fetched a fixed three times the requested count and applied
+  the filter afterwards, so hits from other vocabularies could push the
+  best match of the requested vocabulary out of the page (`count=1`
+  returned nothing where `count=5` found it). The fetch now starts at
+  three times the count and grows, bounded, until the filter has its rows.
+  Internal callers that ask for several times a page keep that over-fetch.
+- **`torch` is capped below 2.14** (`torch>=2.0.0,<2.14` in the `search`,
+  `all` and `dev` extras). torch 2.14 removes `torch.jit.script`, which
+  the GLiNER model load path uses. The cap goes once GLiNER supports
+  torch 2.14; the development lock is unaffected.
 
 ## [0.0.17] - 2026-12-14
 
