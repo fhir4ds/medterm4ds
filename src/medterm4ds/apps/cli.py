@@ -19,6 +19,7 @@ from medterm4ds.core.config import (
 from medterm4ds.core.display import join_limited
 from medterm4ds.core.env import env_int, env_str
 from medterm4ds.core.models import CodeRef
+from medterm4ds.core.normalize import reject_lone_surrogate
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.outputs import (
     OutputPosition,
@@ -2825,6 +2826,15 @@ def _code_source_pairs(codes: list[str], sources: list[str]) -> list[tuple[str, 
             "--code must be a non-empty terminology code "
             f"(got {join_limited(empty_codes, repr_values=True)})."
         )
+    # EV5666-2 (MEDIUM): a non-UTF-8 argv byte (a Windows-1252 export, say)
+    # arrives as a lone surrogate. It is not a code; before this guard it
+    # reached DuckDB and printed a binder traceback (exit 1).
+    for flag, values in (("--source", sources), ("--code", codes)):
+        for value in values:
+            try:
+                reject_lone_surrogate(flag, value)
+            except ValueError as exc:
+                raise SystemExit(f"{exc} (pass UTF-8 text)") from None
     if len(sources) == 1 and len(codes) > 1:
         sources = sources * len(codes)
     if len(sources) != len(codes):

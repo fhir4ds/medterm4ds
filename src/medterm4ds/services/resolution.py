@@ -5,7 +5,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from medterm4ds.core.models import CodeRef, CodeResolution, Provenance, ProvenanceStep
-from medterm4ds.core.normalize import validate_code_nonempty, validate_source_sab
+from medterm4ds.core.normalize import (
+    reject_lone_surrogate,
+    validate_code_nonempty,
+    validate_source_sab,
+)
 from medterm4ds.engines.base import LookupEngine, ResolutionEngine
 
 ResolveMode = str
@@ -90,6 +94,23 @@ def _not_found(ref: CodeRef) -> CodeResolution:
     )
 
 
+def bindable_source(source: str) -> str:
+    """The source of an isolated batch element: itself, or ``""``.
+
+    EV5666-2 (MEDIUM): an invalid element answers a not-found row through an
+    empty-code ref that keeps its source (a row keeps saying what was asked
+    for). A source holding a lone surrogate cannot be bound to a query at
+    all, so the row it stood for failed the whole batch in DuckDB's binder.
+    For that one case the source is dropped: an empty source binds and
+    matches nothing, like the empty code does. Any other source is kept.
+    """
+    try:
+        reject_lone_surrogate("source", source)
+    except ValueError:
+        return ""
+    return source
+
+
 def _validated_refs(normalized: list[CodeRef]) -> list[CodeRef]:
     """Validate source/code at the resolve service boundary.
 
@@ -118,7 +139,7 @@ def _validated_refs(normalized: list[CodeRef]) -> list[CodeRef]:
             invalid_count += 1
             if first_invalid is None:
                 first_invalid = ref
-            kept.append(CodeRef(source=ref.source, code=""))
+            kept.append(CodeRef(source=bindable_source(ref.source), code=""))
         else:
             kept.append(ref)
     if invalid_count:

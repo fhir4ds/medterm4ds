@@ -36,7 +36,11 @@ from typing import Any
 from medterm4ds.core import paths as _paths
 from medterm4ds.core.env import env_str
 from medterm4ds.core.models import CodeRef
-from medterm4ds.core.normalize import SOURCE_LABELS, expand_source_aliases
+from medterm4ds.core.normalize import (
+    SOURCE_LABELS,
+    expand_source_aliases,
+    reject_lone_surrogate,
+)
 from medterm4ds.core.paths import env_pin, terminology_root
 from medterm4ds.engines.duckdb._engine_base import _source_hierarchy_join_sql
 
@@ -545,12 +549,9 @@ def _validate_query(query: Any) -> str:
     # EV5648-2 (QC-16): a lone UTF-16 surrogate is not encodable text; the
     # SapBERT tokenizer failed on it with an unplaced TypeError (500 on POST
     # $search). Reject it here, where every mode and surface validates.
-    for ch in query:
-        if 0xD800 <= ord(ch) <= 0xDFFF:
-            raise ValueError(
-                f"query contains a lone UTF-16 surrogate (U+{ord(ch):04X}) "
-                f"at position {query.index(ch)}; it is not encodable text"
-            )
+    # The check and its message are shared with the lookup validators
+    # (EV5666-2, core.normalize).
+    reject_lone_surrogate("query", query)
     return query
 
 

@@ -15,6 +15,7 @@ from uuid import uuid4
 from weakref import WeakKeyDictionary
 
 from medterm4ds.core.models import CodeInfo, CodeRef
+from medterm4ds.core.normalize import reject_lone_surrogate
 
 logger = logging.getLogger(__name__)
 
@@ -230,7 +231,12 @@ def preferred_atom_lookup(
     """
     if not codes:
         return {}
+    # EV5666-2: a lone surrogate reaches this primitive unvalidated (it takes
+    # a connection, not the service boundary) and failed in the binder below.
+    reject_lone_surrogate("source", source)
     deduped = dedupe_values(codes)
+    for code in deduped:
+        reject_lone_surrogate("code", code)
     with temp_codes(con, deduped, prefix="_mt4ds_lookup_codes") as temp:
         rows = con.execute(
             f"""

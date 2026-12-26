@@ -15,6 +15,7 @@ from medterm4ds.apps._asyncutil import run_db as _run_db_impl
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_str
 from medterm4ds.core.models import CodeInfo, CodeRef
+from medterm4ds.core.normalize import reject_lone_surrogate, validate_source_sab
 from medterm4ds.domains import evidence as evidence_domain
 from medterm4ds.domains import terminology as terminology_domain
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
@@ -1587,6 +1588,9 @@ def build_code_refs(codes: Sequence[str], sources: Sequence[str]) -> list[CodeRe
             raise ValueError(
                 f"code must be a non-empty string in entry {code!r}"
             )
+        # EV5666-2: a lone surrogate is not a code; it failed in DuckDB's
+        # binder and came back to the model as a pybind message.
+        reject_lone_surrogate("code", code)
         refs.append(CodeRef(source=source, code=code))
     return refs
 
@@ -1613,21 +1617,10 @@ def _validate_source_sab(source: Any) -> None:
     # guard (core/normalize.py validate_source_sab) now raises TypeError
     # on non-strings; mirror that here so every source-bearing MCP
     # surface fails loud with a named parameter.
-    if not isinstance(source, str):
-        raise TypeError(
-            f"source must be a string, got {type(source).__name__}"
-        )
-    if not source.strip():
-        raise ValueError(
-            "source must be a non-empty vocabulary name (UMLS SAB, "
-            f"e.g. SNOMEDCT_US), got {source!r}."
-        )
-    if "://" in source or source.lower().startswith("urn:oid:"):
-        raise ValueError(
-            f"source expects a UMLS SAB string (e.g. SNOMEDCT_US), got "
-            f"{source!r} (looks like a URI/OID). FHIR URIs are not accepted "
-            f"here; use the SAB form."
-        )
+    # EV5666-2: the body was a verbatim copy of the canonical guard and did
+    # not grow with it. Delegate, so both surfaces always raise the same
+    # diagnostic (including the lone-surrogate rejection).
+    validate_source_sab(source)
 
 
 def _validate_single_code_inputs(*, code: Any, source: Any) -> None:
@@ -1651,6 +1644,7 @@ def _validate_single_code_inputs(*, code: Any, source: Any) -> None:
     # pattern rationale) — only the FHIR surface rejected it before.
     if not code.strip():
         raise ValueError("code must be a non-empty string")
+    reject_lone_surrogate("code", code)  # EV5666-2
 
 
 def _env_int(name: str) -> int | None:

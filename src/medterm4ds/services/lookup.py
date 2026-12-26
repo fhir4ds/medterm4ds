@@ -11,7 +11,7 @@ from medterm4ds.services.prepared_primitives import (
     group_codes_by_source,
     preferred_atom_lookup,
 )
-from medterm4ds.services.resolution import effective_code_refs
+from medterm4ds.services.resolution import bindable_source, effective_code_refs
 
 
 def get_code_infos(
@@ -69,7 +69,7 @@ def get_code_infos(
                 invalid_count += 1
                 if first_invalid is None:
                     first_invalid = ref
-                kept.append(CodeRef(source=ref.source, code=""))
+                kept.append(CodeRef(source=bindable_source(ref.source), code=""))
             else:
                 kept.append(ref)
         if invalid_count:
