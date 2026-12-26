@@ -10,7 +10,8 @@ Design invariants verified here (FEATURE_TERMINOLOGY_ENRICHMENT.md §7):
 1. release + contract_version on every result
 2. ambiguous is never automatic
 3. source codings preserved (input echoed per occurrence)
-4. version mismatch is a finding, not an error/substitution
+4. a declared version is recorded, never substituted and never compared
+   across id kinds (no finding)
 5. repeat runs idempotent
 6. automatic enrichment carries provenance
 7. the service performs no SQL of its own (AST source audit)
@@ -95,6 +96,31 @@ class TestContractModels:
         restored = EnrichmentResult.from_dict(res.to_dict())
         assert restored == res
         assert restored.contract_version == ENRICHMENT_CONTRACT_VERSION
+
+    def test_invalid_result_round_trips(self, engine: LocalDuckDBEngine) -> None:
+        # CR5-003: a malformed coding yields input=None ("input": null on
+        # the wire). The loader dereferenced it unconditionally, so a
+        # consumer could not round-trip any batch holding one.
+        (res,) = enrich_codes([{"system": "ICD10CM", "code": " "}], engine)
+        assert res.input is None and res.outcome == "invalid_code"
+        wire = res.to_dict()
+        assert wire["input"] is None
+        assert EnrichmentResult.from_dict(wire) == res
+
+    def test_every_finding_code_is_one_the_service_can_emit(self) -> None:
+        # CR5-012: FINDING_TARGETS_TRUNCATED was defined and never
+        # produced (the automatic cap downgrades to `candidate`), so a
+        # consumer waiting on it would wait forever. The contract exports
+        # exactly the codes the service raises.
+        from medterm4ds.core import enrichment_contract as contract
+
+        exported = {
+            name: value for name, value in vars(contract).items()
+            if name.startswith("FINDING_")
+        }
+        assert sorted(exported.values()) == [
+            "code_replaced", "no_mapping_targets", "release_label_mismatch",
+        ]
 
     def test_schema_declares_every_outcome_and_required_fields(self) -> None:
         schema = enrichment_contract_json_schema()
@@ -279,18 +305,24 @@ class TestInvariants:
         assert a.targets == b.targets
         assert a.outcome == b.outcome == "auto_enriched"
 
-    def test_invariant_4_version_mismatch_is_finding_not_substitution(
+    def test_invariant_4_declared_version_is_recorded_not_compared(
         self, engine: LocalDuckDBEngine
     ) -> None:
-        (res,) = enrich_codes(
-            [EnrichmentInput(system="ICD10CM", code="E11.9",
-                             declared_source_version="2024-ICD-10-CM")],
-            engine,
-        )
-        assert "declared_version_differs" in res.findings
-        # the answer is still served against the live release, unchanged
-        assert res.terminology_release == RELEASE
-        assert res.outcome == "auto_enriched"
+        # CR5-004: the declaration is a CODE-SYSTEM version; the release
+        # stamp is a terminology release. The service compared the two,
+        # so every real declaration raised `declared_version_differs` — a
+        # finding that could never be absent. The declaration rides on
+        # the result; the answer is served against the live release.
+        for declared in ("2024-ICD-10-CM", "2025", RELEASE):
+            (res,) = enrich_codes(
+                [EnrichmentInput(system="ICD10CM", code="E11.9",
+                                 declared_source_version=declared)],
+                engine,
+            )
+            assert res.findings == ()
+            assert res.input.declared_source_version == declared
+            assert res.terminology_release == RELEASE
+            assert res.outcome == "auto_enriched"
 
     def test_invariant_5_repeat_run_idempotent(self, engine: LocalDuckDBEngine) -> None:
         inputs = [
@@ -404,8 +436,7 @@ class TestReviewMT35R01:
         for r in (a, b):
             assert r.outcome == single.outcome == "auto_enriched"
             assert r.targets == single.targets and len(r.targets) == 1
-            # per-occurrence version finding, both differ from the release
-            assert "declared_version_differs" in r.findings
+            assert r.findings == single.findings == ()
         assert a.input.declared_source_version == "2024"
         assert b.input.declared_source_version == "2025"
 

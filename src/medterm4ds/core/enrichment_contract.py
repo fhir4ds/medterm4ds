@@ -10,13 +10,19 @@ Contract shape (v1):
 
 - Input tuple: ``system`` (UMLS SAB or FHIR canonical URI), ``code``,
   optional ``declared_source_version`` and ``service_date`` (both are
-  recorded and compared, never served — the engine is single-snapshot),
-  optional ``context``.
+  recorded on the result, never served and never substituted — the engine
+  is single-snapshot), optional ``context``.
 - Output per tuple: an explicit ``outcome`` class, the lookup atom info,
   the canonical display, the mapping ``targets`` (each with relationship,
   FHIR R4 equivalence and full provenance), the ``terminology_release``
-  that produced the answer, and machine-readable ``findings`` (e.g. a
-  declared version that differs from the served release).
+  under which the answer was produced, and machine-readable ``findings``.
+
+A declared code-system version (``"2024-ICD-10-CM"``) names a version of
+ONE vocabulary; ``terminology_release`` names a medterm4ds terminology
+release. The two are different kinds of id and the served snapshot
+carries no per-vocabulary version to compare a declaration with, so a
+declaration is NOT compared and raises no finding: it rides on
+``result.input`` for the consumer, who knows the vocabulary's versions.
 """
 
 from __future__ import annotations
@@ -52,11 +58,12 @@ ENRICHMENT_OUTCOMES = frozenset(
 )
 
 # Machine-readable finding codes carried on EnrichmentResult.findings.
-FINDING_VERSION_MISMATCH = "declared_version_differs"
+# Every code here is produced by services.enrichment; the automatic target
+# cap (EnrichmentPolicy.automatic_max_targets) is not a finding — it
+# downgrades the outcome to ``candidate``.
 FINDING_NO_TARGETS = "no_mapping_targets"
 FINDING_CODE_REPLACED = "code_replaced"
 FINDING_RELEASE_LABEL_MISMATCH = "release_label_mismatch"
-FINDING_TARGETS_TRUNCATED = "mapping_targets_truncated"
 
 #: Verification status of the terminology release stamp (MT35-R03).
 #: ``manifest_verified`` — the engine's manifest release equals the stamp;
@@ -157,7 +164,8 @@ class EnrichmentResult:
     constructed into a validated :class:`EnrichmentInput` (MT35-R02):
     the outcome is then ``invalid_code`` and ``invalid_reason`` carries
     the constructor diagnostic, so one malformed coding never aborts a
-    batch. ``release_verification`` states whether the release stamp was
+    batch. ``to_dict`` / ``from_dict`` round-trip that shape (the wire
+    carries ``"input": null``). ``release_verification`` states whether the release stamp was
     confirmed against the engine's manifest (MT35-R03).
     """
 
@@ -220,8 +228,13 @@ class EnrichmentResult:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EnrichmentResult:
+        input_data = data["input"]
         return cls(
-            input=EnrichmentInput.from_dict(data["input"]),
+            input=(
+                EnrichmentInput.from_dict(input_data)
+                if input_data is not None
+                else None
+            ),
             outcome=data["outcome"],
             lookup=data.get("lookup"),
             canonical_display=data.get("canonical_display"),
