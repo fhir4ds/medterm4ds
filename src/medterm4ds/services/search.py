@@ -3309,20 +3309,29 @@ class SearchService:
         pipeline over-fetch through here with several times the page size."""
         engine = self._ensure_semantic()
         # Fetch just enough, THEN filter by source. A fixed over-fetch
-        # (the previous ``count * 3``) starves the head of the list: hits
-        # from other vocabularies crowd out the target, so ``count=1``
-        # returned FEWER rows than ``count=5`` and dropped the best answer
-        # exactly where it is most used (WP-68 item 4, measured: for
-        # 'alteplase 50 MG Injection' restricted to SNOMED CT the nearest
-        # SNOMED hit ranked 6th). Grow the fetch until the filter has
-        # ``count`` rows, bounded by MAX_SEARCH_COUNT; without a source
-        # filter nothing is dropped, so one fetch of ``count`` suffices.
+        # alone (the previous ``count * 3``) starved the head of the list:
+        # hits from other vocabularies crowd out the target, so
+        # ``count=1`` returned FEWER rows than ``count=5`` and dropped the
+        # best answer exactly where it is most used (WP-68 item 4,
+        # measured: for 'alteplase 50 MG Injection' restricted to SNOMED CT
+        # the nearest SNOMED hit ranked 6th). So START at the over-fetch
+        # (``count * 3``) and grow it until the filter has ``count`` rows.
+        # The start matters as much as the growth: the internal callers
+        # pass an already-inflated count and need that many rows AFTER the
+        # filter, and a first fetch of ``count`` lost two thirds of their
+        # candidates. Growth is bounded by MAX_SEARCH_COUNT or one
+        # tripling of that first fetch, whichever is larger (the engine
+        # caps each category at its index size); a bound at the first
+        # fetch itself would leave a starved page no room to grow.
+        # Without a source filter nothing is dropped, so one fetch of
+        # ``count`` suffices.
         if not sources:
             return self._rank_semantic(
                 engine.search(query, categories=categories, top_k=count),
                 query, sources, count,
             )
-        k = max(count, 3)
+        cap = max(MAX_SEARCH_COUNT, count * 9)
+        k = max(count * 3, 3)
         while True:
             raw = engine.search(query, categories=categories, top_k=k)
             results = self._rank_semantic(raw, query, sources, count)
@@ -3335,11 +3344,11 @@ class SearchService:
             exhausted = getattr(engine, "search_exhausted", None)
             if (
                 len(results) >= count
-                or k >= MAX_SEARCH_COUNT
+                or k >= cap
                 or (exhausted is not None and exhausted(categories, k))
             ):
                 return results
-            k = min(k * 3, MAX_SEARCH_COUNT)
+            k = min(k * 3, cap)
 
     def _rank_semantic(
         self,

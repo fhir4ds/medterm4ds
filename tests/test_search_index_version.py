@@ -394,6 +394,65 @@ class TestSemanticSourceFilterMonotonic:
         assert seen_k == [3, 9, 27], seen_k  # 27 >= 10 rows -> exhausted
 
 
+class TestSemanticSourceFilterOverFetch:
+    """CR5-002: internal callers keep their over-fetch.
+
+    ``_ancestor_fallback`` (``count=max(count * 3, 10)``, SNOMED only) and
+    the legacy canonical pipeline (``count=max(count * 5, 50)``) reach
+    ``_semantic_impl`` with an already-inflated count and need that many
+    rows AFTER the source filter. Starting the fetch at ``count`` and
+    stopping the growth at MAX_SEARCH_COUNT silently cut their recall: a
+    request for 150 rows got 150 raw rows, a third of what it used to.
+    """
+
+    @staticmethod
+    def _target_every_sixth_row(n: int) -> list[dict]:
+        return [
+            (
+                {"code": f"S{i}", "system": "snomedct_us", "display": "target",
+                 "score": 0.9, "match_grade": "probable"}
+                if i % 6 == 5
+                else {"code": f"R{i}", "system": "rxnorm", "display": "other",
+                      "score": 0.99, "match_grade": "certain"}
+            )
+            for i in range(n)
+        ]
+
+    def test_ancestor_fallback_count_gets_its_full_page(self) -> None:
+        # Outer count=50 -> the fallback asks for 150 SNOMED rows. With
+        # the target on every 6th row that takes 900 raw rows; before the
+        # fix the loop stopped at 200 raw rows and returned 33.
+        s, seen_k = TestSemanticSourceFilterMonotonic()._service(
+            self._target_every_sixth_row(1000)
+        )
+        got = s._semantic_impl(
+            "q", ["condition"], sources=["SNOMEDCT_US"], count=150
+        )
+        assert len(got) == 150
+        assert seen_k[0] == 450  # the count * 3 over-fetch, first fetch
+
+    def test_first_fetch_is_three_times_the_count(self) -> None:
+        s, seen_k = TestSemanticSourceFilterMonotonic()._service(
+            self._target_every_sixth_row(1000)
+        )
+        s._semantic_impl("q", ["condition"], sources=["SNOMEDCT_US"], count=50)
+        assert seen_k[0] == 150
+
+    def test_growth_is_bounded_by_one_tripling_of_the_first_fetch(self) -> None:
+        # Nothing from the target vocabulary: the loop must end — after
+        # the first fetch (3 x count) and one tripling of it, never
+        # looping on toward the index size.
+        s, seen_k = TestSemanticSourceFilterMonotonic()._service(
+            [{"code": "R", "system": "rxnorm", "display": "other",
+              "score": 0.9, "match_grade": "certain"}] * 1000
+        )
+        got = s._semantic_impl(
+            "q", ["condition"], sources=["SNOMEDCT_US"], count=150
+        )
+        assert got == []
+        assert seen_k == [450, 1350]
+
+
 class TestSemanticCoverage:
     """CR-02: the LOINC gap is reportable for the semantic index too."""
 
