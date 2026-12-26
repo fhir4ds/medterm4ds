@@ -48,6 +48,17 @@ def test_facade_optimize_names_a_lone_surrogate_code_ev5667_1():
         optimize_codes([("ICD10CM", "E11"), ("ICD10CM", "a\udcffb")], engine=_EngineBeforeAnyQuery())
 
 
+def test_code_ttys_names_a_lone_surrogate_code_ev5667_1():
+    from medterm4ds.services.discovery import get_code_ttys
+
+    class EngineNeverReached:
+        def get_code_ttys(self, codes):  # pragma: no cover - must not run
+            raise AssertionError("the engine was reached")
+
+    with pytest.raises(ValueError, match="code contains a lone UTF-16 surrogate"):
+        get_code_ttys([("SNOMEDCT_US", "a\ud800b")], engine=EngineNeverReached())
+
+
 def test_optimize_keeps_its_recorded_empty_code_diagnostic_ev5667_1():
     # QC-196: the wording is pinned; the canonical validator carries it.
     with pytest.raises(ValueError, match="code must be a non-empty string, got ''"):

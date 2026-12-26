@@ -7,7 +7,7 @@ from collections.abc import Sequence
 
 from medterm4ds.core.display import join_limited
 from medterm4ds.core.models import CodeInfo, CodeRef, NameSearchResult, SourceStats
-from medterm4ds.core.normalize import validate_source_sab
+from medterm4ds.core.normalize import validate_code_nonempty, validate_source_sab
 from medterm4ds.engines.base import DiscoveryEngine
 from medterm4ds.services.inventory import normalize_sources
 
@@ -174,9 +174,10 @@ def get_code_ttys(
     for item in codes:
         ref = item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
         # QC-222: empty string is never a valid code (min_length=1 promoted
-        # rule) — previously echoed back as silent empty success.
-        if not str(ref.code).strip():
-            raise ValueError("code must be a non-empty string")
+        # rule) — previously echoed back as silent empty success. The
+        # canonical validator, so it carries every later rule too (EV5667-1:
+        # an inline copy of its wording let a lone surrogate reach the binder).
+        validate_code_nonempty(str(ref.code))
         # QC-227: URI/OID-form sources are wrong-surface inputs — the CLI
         # rejects them (QC-011); the service layer must too, not silently
         # return [] after uppercasing the URI. EV5657-1: a blank source
