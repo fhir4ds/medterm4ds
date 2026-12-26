@@ -507,56 +507,124 @@ class TestReviewMT35R02:
 
 
 class TestReviewMT35R03:
-    """Release stamp provenance: verified against the engine manifest."""
+    """Release stamp provenance: verified against the engine manifest.
+
+    The seam is ``prepared.read_release_manifest`` (one manifest row).
+    ``test_prepared_schema.py`` covers that the stamp is written.
+    """
+
+    READER = "medterm4ds.engines.duckdb.prepared.read_release_manifest"
+
+    def _patch_manifest(
+        self, monkeypatch: pytest.MonkeyPatch, value: dict, calls: list | None = None
+    ) -> None:
+        def fake_read(con):
+            if calls is not None:
+                calls.append(1)
+            return dict(value)
+
+        monkeypatch.setattr(self.READER, fake_read)
 
     def test_slim_db_stamp_is_unverified(self, engine) -> None:
+        # No mt4ds schema at all: the real reader answers None, and
+        # nothing heavier than one manifest lookup runs.
         (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert res.release_verification == "unverified"
+        assert engine._enrichment_release_manifest == {
+            "terminology_release": None, "umls_release": None,
+        }
+
+    def test_umls_release_alone_is_reported_never_compared(
+        self, engine, monkeypatch
+    ) -> None:
+        # CR5-006: 2026AB is a UMLS release, not a terminology release.
+        # Comparing it with the label answered manifest_mismatch (plus the
+        # release_label_mismatch finding) on every production row.
+        self._patch_manifest(
+            monkeypatch, {"terminology_release": None, "umls_release": "2026AB"}
+        )
+        (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert res.release_verification == "unverified"
+        assert res.findings == ()
 
     def test_manifest_match_and_mismatch(self, engine, monkeypatch) -> None:
-        prepared = "medterm4ds.engines.duckdb.prepared"
-
-        def fake_verify(con, _release=RELEASE):
-            return {"umls_release": _release}
-
-        monkeypatch.setattr(f"{prepared}.verify_mt4ds_schema", fake_verify)
+        self._patch_manifest(
+            monkeypatch,
+            {"terminology_release": RELEASE, "umls_release": "2026AB"},
+        )
         (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert res.release_verification == "manifest_verified"
         assert "release_label_mismatch" not in res.findings
 
         # clear the per-engine manifest memo to observe a new manifest
-        if hasattr(engine, "_enrichment_manifest_release"):
-            del engine._enrichment_manifest_release
-        monkeypatch.setattr(
-            f"{prepared}.verify_mt4ds_schema",
-            lambda con: {"umls_release": "other-release"},
+        del engine._enrichment_release_manifest
+        self._patch_manifest(
+            monkeypatch,
+            {"terminology_release": "2026.11.14.2", "umls_release": "2026AB"},
         )
         (res2,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert res2.release_verification == "manifest_mismatch"
         assert "release_label_mismatch" in res2.findings
 
-    def test_manifest_probe_failure_is_unverified(self, engine, monkeypatch) -> None:
-        prepared = "medterm4ds.engines.duckdb.prepared"
+    def test_probe_failure_is_unverified_and_not_memoized(
+        self, engine, monkeypatch, caplog
+    ) -> None:
+        # CR5-005: a transient duckdb.Error is logged, answers unverified
+        # for THAT call, and is retried on the next one — it used to be
+        # memoized for the engine's life.
+        import logging as _logging
 
-        def boom(con):
-            raise RuntimeError("probe failure")
+        calls: list = []
 
-        monkeypatch.setattr(f"{prepared}.verify_mt4ds_schema", boom)
+        def flaky(con):
+            calls.append(1)
+            if len(calls) == 1:
+                raise duckdb.ConnectionException("probe failure")
+            return {"terminology_release": RELEASE, "umls_release": None}
+
+        monkeypatch.setattr(self.READER, flaky)
+        with caplog.at_level(_logging.WARNING):
+            (first,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+            (second,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert first.release_verification == "unverified"
+        assert first.outcome == "auto_enriched"  # identity probe never blocks
+        assert second.release_verification == "manifest_verified"
+        assert len(calls) == 2
+        assert "manifest identity probe failed" in caplog.text
+
+    def test_probe_programming_error_propagates(self, engine, monkeypatch) -> None:
+        # CR5-005: only duckdb.Error is an operational probe failure; a
+        # bug in the reader must not be swallowed as "unverified".
+        def bug(con):
+            raise TypeError("programming bug")
+
+        monkeypatch.setattr(self.READER, bug)
+        with pytest.raises(TypeError, match="programming bug"):
+            enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert not hasattr(engine, "_enrichment_release_manifest")
+
+    def test_probe_does_not_run_the_schema_verification(
+        self, engine, monkeypatch
+    ) -> None:
+        # CR5-005: verify_mt4ds_schema COUNT(*)s every source table; the
+        # first enrich_codes call must not pay for it.
+        def heavy(con):
+            raise AssertionError("schema verification ran for a release stamp")
+
+        monkeypatch.setattr(
+            "medterm4ds.engines.duckdb.prepared.verify_mt4ds_schema", heavy
+        )
         (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert res.release_verification == "unverified"
-        assert res.outcome == "auto_enriched"  # identity probe never blocks
 
     def test_manifest_probe_memoized_per_engine(self, engine, monkeypatch) -> None:
         # RR-1: the manifest identity is probed once per engine, not per
         # enrich_codes call (label stays live, manifest does not).
-        prepared = "medterm4ds.engines.duckdb.prepared"
-        calls = []
-
-        def counting_verify(con):
-            calls.append(1)
-            return {"umls_release": RELEASE}
-
-        monkeypatch.setattr(f"{prepared}.verify_mt4ds_schema", counting_verify)
+        calls: list = []
+        self._patch_manifest(
+            monkeypatch, {"terminology_release": RELEASE, "umls_release": None},
+            calls,
+        )
         for _ in range(3):
             enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert len(calls) == 1
@@ -583,11 +651,7 @@ class TestReviewMT35R03:
         self, engine, monkeypatch
     ) -> None:
         # RR-3: invalid_code results carry the snapshot mismatch finding too.
-        prepared = "medterm4ds.engines.duckdb.prepared"
-        monkeypatch.setattr(
-            f"{prepared}.verify_mt4ds_schema",
-            lambda con: {"umls_release": "other-release"},
-        )
+        self._patch_manifest(monkeypatch, {"terminology_release": "other-release"})
         (res,) = enrich_codes(
             [{"system": "ICD10CM", "code": " "}], engine
         )

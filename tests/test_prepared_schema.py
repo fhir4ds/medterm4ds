@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import duckdb
+import pytest
 
 from medterm4ds.engines.duckdb.prepared import (
     PATIENT_FRIENDLY_POLICY_VERSION,
@@ -128,6 +129,74 @@ class TestPrepareMt4dsSchema:
         ).fetchone()
         assert val == "survives"
 
+        con.close()
+
+    def test_manifest_stamps_the_terminology_release_of_the_build(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        # CR5-006: the enrichment release stamp is compared with the
+        # manifest's terminology_release — the only manifest value of the
+        # same kind as the label (umls_release is a UMLS release). A build
+        # stamps the release in effect; a later no-op run under another
+        # label keeps the stamp of the build; a rebuild re-stamps it.
+        from medterm4ds.engines.duckdb.prepared import read_release_manifest
+        from medterm4ds.services.schema_reporting import terminology_snapshot
+
+        con = _con()
+        _create_raw_tables(con)
+        monkeypatch.setenv("MEDTERM4DS_TERMINOLOGY_RELEASE", "2026.11.14.2")
+        prepare_mt4ds_schema(con)
+        assert read_release_manifest(con) == {
+            "terminology_release": "2026.11.14.2", "umls_release": None,
+        }
+        monkeypatch.setenv("MEDTERM4DS_TERMINOLOGY_RELEASE", "2026.12.9.1")
+        prepare_mt4ds_schema(con, replace=False)
+        assert read_release_manifest(con)["terminology_release"] == "2026.11.14.2"
+        prepare_mt4ds_schema(con, replace=True)
+        assert read_release_manifest(con)["terminology_release"] == "2026.12.9.1"
+
+        class _Engine:
+            pass
+
+        _Engine.con = con
+        snap = terminology_snapshot(_Engine())
+        assert snap == {
+            "release_label": "2026.12.9.1",
+            "manifest_release": "2026.12.9.1",
+            "umls_release": None,
+            "verification": "manifest_verified",
+        }
+        report = verify_mt4ds_schema(con)
+        assert report["terminology_release"] == "2026.12.9.1"
+        con.close()
+
+    def test_database_without_the_stamp_reads_unverified(self):
+        # A manifest without the key (the slim lookup.duckdb, or a database
+        # prepared before the stamp existed) must read unverified — never
+        # a mismatch — and must not be compared on umls_release.
+        from medterm4ds.engines.duckdb.prepared import read_release_manifest
+        from medterm4ds.services.schema_reporting import terminology_snapshot
+
+        con = duckdb.connect(database=":memory:")
+        con.execute("CREATE SCHEMA mt4ds")
+        con.execute(
+            "CREATE TABLE mt4ds.prepare_manifest (key VARCHAR PRIMARY KEY, value VARCHAR)"
+        )
+        con.execute(
+            "INSERT INTO mt4ds.prepare_manifest VALUES ('umls_release', '2026AB')"
+        )
+        assert read_release_manifest(con) == {
+            "terminology_release": None, "umls_release": "2026AB",
+        }
+
+        class _Engine:
+            pass
+
+        _Engine.con = con
+        snap = terminology_snapshot(_Engine())
+        assert snap["verification"] == "unverified"
+        assert snap["manifest_release"] is None
+        assert snap["umls_release"] == "2026AB"
         con.close()
 
     def test_replace_true_drops_and_recreates(self):

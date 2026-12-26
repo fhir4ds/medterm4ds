@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from typing import Any
 
+import duckdb
+
 _UNKNOWN_DB_ROLE_VALUES = {"", "unknown", "none", "null"}
+
+logger = logging.getLogger(__name__)
 
 
 def _known_value(value: Any) -> str | None:
@@ -78,63 +83,61 @@ def terminology_snapshot(engine: Any) -> dict[str, Any]:
     """Identity of the terminology snapshot ``engine`` is actually serving.
 
     MT35-R03: the enrichment contract's release stamp must not be a
-    detached environment label. This best-effort probe reads the engine's
-    prepared-schema manifest (``umls_release``) through the existing
-    ``verify_mt4ds_schema`` interface and compares it with the configured
-    release label. Databases without a manifest (e.g. the slim
-    ``lookup.duckdb``) answer ``unverified`` — explicit, not silent.
+    detached environment label. The probe reads the engine's prepared
+    schema manifest (one row, through
+    ``prepared.read_release_manifest``) and compares the configured
+    release label with the manifest's ``terminology_release`` — the
+    terminology release the prepared tables were built under, the only
+    manifest value of the same kind as the label. The manifest's
+    ``umls_release`` (a UMLS release such as ``2026AB``) is reported as
+    ``umls_release`` and never compared with the label.
 
-    The result is memoized on the engine object: a read-only connection's
-    manifest cannot change under it, and enrichment batches repeat the
-    probe per call (RR-1).
+    A database without the stamp — the slim ``lookup.duckdb``, or one
+    prepared before the stamp existed — answers ``unverified``:
+    explicit, not silent, and not a mismatch.
 
-    Returns ``{release_label, manifest_release, verification}`` where
-    verification is ``manifest_verified`` / ``manifest_mismatch`` /
-    ``unverified``.
+    A ``duckdb.Error`` from the probe is logged at WARNING and NOT
+    memoized: the result is ``unverified`` for that call and the next
+    call probes again. A programming error propagates.
+
+    A successful read is memoized on the engine object (a read-only
+    connection's manifest cannot change under it); the release label is
+    recomputed on every call (RR-1).
+
+    Returns ``{release_label, manifest_release, umls_release,
+    verification}`` where ``manifest_release`` is the manifest's
+    terminology release and verification is ``manifest_verified`` /
+    ``manifest_mismatch`` / ``unverified``.
     """
-    import logging
-
     from medterm4ds.core.terminology import release as terminology_release
 
-    logger = logging.getLogger(__name__)
     label = terminology_release()
-    cached = getattr(engine, "_enrichment_manifest_release", None)
-    if cached is None or not isinstance(cached, tuple):
+    manifest = getattr(engine, "_enrichment_release_manifest", None)
+    if manifest is None:
         con = getattr(engine, "con", None)
-        manifest_release: str | None = None
         if con is None:
             # Engines without a local connection (e.g. the remote HTTP
             # engine) have no manifest to verify — clean unverified, no
             # warning spam per call (RR-2).
-            cached = (None,)
+            manifest = {}
         else:
-            try:
-                from medterm4ds.engines.duckdb.prepared import (
-                    verify_mt4ds_schema,
-                )
+            from medterm4ds.engines.duckdb.prepared import (
+                read_release_manifest,
+            )
 
-                report = verify_mt4ds_schema(con)
-                raw = (
-                    report.get("umls_release")
-                    if isinstance(report, Mapping)
-                    else None
-                )
-                if raw is not None and str(raw).strip():
-                    manifest_release = str(raw).strip()
-            except Exception as exc:  # noqa: BLE001 - best-effort probe
+            try:
+                manifest = read_release_manifest(con)
+            except duckdb.Error as exc:
                 logger.warning(
                     "terminology_snapshot: manifest identity probe failed "
-                    "(%s); release stamp stays %r", exc, label,
+                    "(%s); release stamp stays %r and is not memoized", exc, label,
                 )
-            # Memoize the MANIFEST identity only (stable under a
-            # read-only connection); the env label is recomputed every
-            # call (RR-1).
-            cached = (manifest_release,)
-        try:
-            engine._enrichment_manifest_release = cached  # noqa: B010
-        except (AttributeError, TypeError):  # pragma: no cover - exotic engines
-            pass
-    manifest_release = cached[0]
+        if manifest is not None:
+            try:
+                engine._enrichment_release_manifest = manifest  # noqa: B010
+            except (AttributeError, TypeError):  # pragma: no cover - exotic engines
+                pass
+    manifest_release = manifest.get("terminology_release") if manifest else None
     if manifest_release is None:
         verification = "unverified"
     elif manifest_release == label:
@@ -144,5 +147,6 @@ def terminology_snapshot(engine: Any) -> dict[str, Any]:
     return {
         "release_label": label,
         "manifest_release": manifest_release,
+        "umls_release": manifest.get("umls_release") if manifest else None,
         "verification": verification,
     }
