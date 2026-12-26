@@ -1127,7 +1127,9 @@ def _code_refs_from_args(
             f"{type(code).__name__} ({code!r}){hint}"
         )
 
-    if isinstance(source_or_codes, str):
+    if isinstance(source_or_codes, str) or source_or_codes is None:
+        # EV5666-3 (LOW): ``lookup(None)`` reached the iteration below and
+        # failed with "'NoneType' object is not iterable".
         raise TypeError("Pass both source and code, or pass CodeRef/list inputs.")
 
     if _is_single_code_input(source_or_codes):
