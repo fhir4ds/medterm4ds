@@ -153,6 +153,15 @@ class TestServiceRefusesEmptySources:
         with pytest.raises(TypeError, match="sources must be a list"):
             getattr(svc, method)("diabetes", **({"mode": "lexical"} if method == "search" else {}), sources="RXNORM")
 
+    @pytest.mark.parametrize("method", ["search", "lexical", "semantic", "hybrid", "canonical"])
+    @pytest.mark.parametrize("kind", ["set", "generator"])
+    def test_a_set_or_generator_is_refused(self, svc: SearchService, method: str, kind: str) -> None:
+        # A filter is a list or tuple; anything else is a named TypeError
+        # before a mode runs (a set or generator has no second pass).
+        value = {"RXNORM"} if kind == "set" else (s for s in ("RXNORM",))
+        with pytest.raises(TypeError, match="sources must be a list of vocabulary names"):
+            getattr(svc, method)("diabetes", **({"mode": "lexical"} if method == "search" else {}), sources=value)
+
     def test_an_empty_name_beside_a_real_one_is_filtered(self, svc: SearchService) -> None:
         got = svc.lexical("diabetes type", sources=["ICD10CM", ""], count=3)
         assert [r.code for r in got] == ["I0", "I1", "I2"]
