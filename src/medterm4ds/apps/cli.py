@@ -2113,6 +2113,7 @@ def run_extract(args: argparse.Namespace) -> int:
     # silently no-ops).
     if not args.text.strip():
         raise SystemExit("Error: text must not be empty or whitespace-only.")
+    _refuse_non_json_annotated_output(args)
     # QC-169: --ner-labels/--result-types are single comma-separated strings
     # on the parser; the service accepts str | list — pass a list.
     ner_labels = args.ner_labels.split(",") if args.ner_labels else None
@@ -2178,6 +2179,26 @@ def run_extract(args: argparse.Namespace) -> int:
         output_format=args.format_output,
     )
     return 0
+
+
+def _refuse_non_json_annotated_output(args: argparse.Namespace) -> None:
+    """EV5685-4 (QC-07): ``--format annotated`` writes JSON only.
+
+    ``--format-output csv/jsonl`` was silently ignored and a ``.csv`` or
+    ``.jsonl`` ``--output`` path received a JSON document, where the path
+    infers the format for the other formats (QC-354). Refused before the
+    NER pass (the QC-377 family), never after the work.
+    """
+    if args.format != "annotated":
+        return
+    requested = args.format_output
+    if requested is None and args.output:
+        requested = Path(args.output).suffix.lstrip(".").lower()
+    if requested in ("csv", "jsonl"):
+        raise SystemExit(
+            f"Error: --format annotated writes JSON only; drop "
+            f"--format-output {requested} and use a .json --output."
+        )
 
 
 def _data_cli_errors(func):
