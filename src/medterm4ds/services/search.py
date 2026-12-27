@@ -2347,11 +2347,18 @@ class SearchService:
         # result_types=["condition","symptom"] → {"VAL-COND-", "VAL-SYMP-"}
         result_type_prefixes = _result_types_to_prefixes(result_types)
 
-        # Over-fetch to account for source and result_type filtering
+        # Over-fetch to account for source and result_type filtering, and
+        # under a filter grow the pool until the page is filled
+        # (EV5683-1): the anchor's system and the canonical_id prefix are
+        # metadata, so the filter runs after the FAISS search, and a fixed
+        # pool of max(count * 5, 50) answered short whenever the wanted
+        # anchors sat behind enough others ('glucose' in LOINC, count=5: 1
+        # row where count=20 finds 3). Growth stops when the page is
+        # filled, when the pool reaches the score threshold or the index's
+        # end, or at the index size; the search's cost is flat in k.
         needs_filter = bool(sources or result_type_prefixes)
-        k = min(self._concepts_faiss.ntotal, max(count * 5 if needs_filter else count, 50))
-        scores, ids = self._concepts_faiss.search(query_emb, k)
-
+        cap = self._concepts_faiss.ntotal
+        k = min(cap, max(count * 5 if needs_filter else count, 50))
         # EV03-SKEPTIC-1: source-name normalization via the ONE shared
         # pairwise alias map (core.normalize.SOURCE_SAB_ALIASES).
         # RXNORM ↔ ATC because drug-class queries commonly filter to
@@ -2360,58 +2367,66 @@ class SearchService:
         # ATC class anchor and falls back to a specific drug. Same pairs
         # as LNC ↔ LOINC and SNOMEDCT_US ↔ SNOMED.
         source_set = expand_source_aliases(sources) if sources else None
-        results: list[CanonicalSearchResult] = []
-        seen_ids: set[str] = set()
-        for score, idx in zip(scores[0], ids[0], strict=False):
-            if idx < 0:
-                break
-            if score < min_score:
-                break  # results are sorted by score; stop at threshold
-            m = self._concepts_meta[idx]
-            cid = m["canonical_id"]
-            vset = self._canonical_by_id.get(cid, {})
-            # Terminology-layout metadata carries only {canonical_id, name};
-            # card fields come from value_sets.json (single source of truth).
-            anchor_system = (
-                m.get("anchor_system")
-                or vset.get("anchor_system")
-                or vset.get("system")
-            )
-            anchor_code = (
-                m.get("anchor_code")
-                or vset.get("anchor_code")
-                or vset.get("code")
-            )
-            meta_name = m.get("patient_friendly_name") or m.get("name")
-            if source_set and anchor_system not in source_set:
-                continue
-            if result_type_prefixes and not any(cid.startswith(p) for p in result_type_prefixes):
-                continue
-            if cid in seen_ids:
-                continue
-            seen_ids.add(cid)
+        while True:
+            scores, ids = self._concepts_faiss.search(query_emb, k)
+            results: list[CanonicalSearchResult] = []
+            seen_ids: set[str] = set()
+            complete = False  # the pool reached the threshold or the end
+            for score, idx in zip(scores[0], ids[0], strict=False):
+                if idx < 0:
+                    complete = True
+                    break
+                if score < min_score:
+                    complete = True  # results are sorted by score
+                    break
+                m = self._concepts_meta[idx]
+                cid = m["canonical_id"]
+                vset = self._canonical_by_id.get(cid, {})
+                # Terminology-layout metadata carries only {canonical_id, name};
+                # card fields come from value_sets.json (single source of truth).
+                anchor_system = (
+                    m.get("anchor_system")
+                    or vset.get("anchor_system")
+                    or vset.get("system")
+                )
+                anchor_code = (
+                    m.get("anchor_code")
+                    or vset.get("anchor_code")
+                    or vset.get("code")
+                )
+                meta_name = m.get("patient_friendly_name") or m.get("name")
+                if source_set and anchor_system not in source_set:
+                    continue
+                if result_type_prefixes and not any(cid.startswith(p) for p in result_type_prefixes):
+                    continue
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
 
-            # Anchor's primary name — what we want to display. For alias hits
-            # (m["is_alias"]=True), m["patient_friendly_name"] is the alias text
-            # (e.g., "Adbry"); we surface the actual anchor name instead
-            # (e.g., "Tralokinumab") so downstream consumers don't see brand and
-            # ingredient as two separate concepts. The alias text goes only in
-            # matched_via_display.
-            primary_name = vset.get("patient_friendly_name") or meta_name
-            results.append(CanonicalSearchResult(
-                canonical_id=cid,
-                domain=vset.get("domain", m.get("domain", [])),
-                anchor_system=anchor_system,
-                anchor_code=anchor_code,
-                patient_friendly_name=primary_name,
-                score=float(score),
-                match_grade=_grade_concept_hit(score, query, meta_name),
-                matched_via_code=f"concept:{anchor_code}",
-                matched_via_display=meta_name,
-                total_member_count=self._total_member_count(vset, m),
-                members=vset.get("members", []),
-                combination_members=vset.get("combination_members", []),
-            ))
+                # Anchor's primary name — what we want to display. For alias hits
+                # (m["is_alias"]=True), m["patient_friendly_name"] is the alias text
+                # (e.g., "Adbry"); we surface the actual anchor name instead
+                # (e.g., "Tralokinumab") so downstream consumers don't see brand and
+                # ingredient as two separate concepts. The alias text goes only in
+                # matched_via_display.
+                primary_name = vset.get("patient_friendly_name") or meta_name
+                results.append(CanonicalSearchResult(
+                    canonical_id=cid,
+                    domain=vset.get("domain", m.get("domain", [])),
+                    anchor_system=anchor_system,
+                    anchor_code=anchor_code,
+                    patient_friendly_name=primary_name,
+                    score=float(score),
+                    match_grade=_grade_concept_hit(score, query, meta_name),
+                    matched_via_code=f"concept:{anchor_code}",
+                    matched_via_display=meta_name,
+                    total_member_count=self._total_member_count(vset, m),
+                    members=vset.get("members", []),
+                    combination_members=vset.get("combination_members", []),
+                ))
+            if not needs_filter or len(results) >= count or complete or k >= cap:
+                break
+            k = min(k * 3, cap)
         # EV02-QA-01 (run 2): do NOT break at count inside the loop — the
         # FAISS-layout-first twin would win the boundary slot BEFORE the
         # tie rule runs (top-1 became index-layout-dependent at count=1).
