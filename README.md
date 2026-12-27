@@ -1123,6 +1123,9 @@ callers can use fields such as `relationship`, `depth`, `match_type`,
 `match_depth`, source/target atom metadata, and `matched_via` directly.
 Tools that may produce wider output also accept `output_format="table"` or
 `output_format="tree"` for compact ASCII output.
+The `optimize` tool takes its rule format in `rule_format` (`compact`, the
+default, or `flat`); `output_format="compact"` / `"flat"` is accepted as an
+alias of it, and two different rule formats in one call are refused.
 Domain tools such as `diagnosis_codes`, `lab_codes`, `procedure_codes`,
 `search_drug`, and `vaccine_codes` are wrappers over the same search, lookup,
 map, and hierarchy services.
