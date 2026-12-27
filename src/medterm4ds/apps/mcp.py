@@ -1221,7 +1221,7 @@ def create_mcp_server(
         - ner_labels: Override default GLiNER labels (lab test, vital sign, panel, therapeutic agent, therapeutic class, immunization, medical intervention, disorder, symptom).
         - result_types: Filter resolved concepts by result type (condition, medication, drug_class, lab, vital, procedure, vaccine, symptom).
         - mode: Search mode for code resolution (lexical, semantic, hybrid, canonical). Default: canonical (env-configurable via MEDTERM4DS_EXTRACTION_MODE).
-        - min_grade: Minimum match grade (certain, exact, probable, possible, broader). Default: service-resolved — 'probable' in canonical mode, 'certain' in legacy modes (MEDTERM4DS_EXTRACTION_MIN_GRADE overrides both, read at call time).
+        - min_grade: Minimum match grade (certain, exact, probable, possible, broader). Default: service-resolved — 'probable' in canonical mode and in lexical mode (BM25 grades no row above probable), 'certain' in the semantic and hybrid modes (MEDTERM4DS_EXTRACTION_MIN_GRADE overrides both, read at call time).
         - annotation_fields: Fields rendered in each annotated inline marker (format='annotated' only): text, name, type, source_code (SOURCE:code), canonical_id, status. Default: text,type; unresolved fields render as UNKNOWN.
         - include_negated: Include negated mentions (default: excluded).
         - include_uncertain: Include uncertain mentions (default: excluded).

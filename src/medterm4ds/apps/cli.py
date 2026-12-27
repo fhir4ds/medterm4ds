@@ -342,7 +342,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-grade", default=None,
         choices=["certain", "exact", "probable", "possible", "broader"],
         help="Minimum ConText certainty grade to keep. Default: defer to the "
-             "service (probable in canonical mode, certain in legacy modes; "
+             "service (probable in the canonical and lexical modes, certain "
+             "in the semantic and hybrid modes; "
              "$MEDTERM4DS_EXTRACTION_MIN_GRADE overrides both).",
     )
     # QA-005: annotation_fields existed only on the Python API — wire

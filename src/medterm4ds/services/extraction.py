@@ -3189,7 +3189,9 @@ class ExtractionService:
         Canonical (EV05-EXPLORER-1): ``probable`` — anchors grade
         exact/probable at best — or the operator's
         ``MEDTERM4DS_EXTRACTION_MIN_GRADE``, read at call time (QC-165).
-        The legacy modes keep the service's configured floor.
+        Lexical (EV5685-1): the same two, because BM25 grades no row above
+        ``probable``. The semantic and hybrid modes keep the service's
+        configured floor.
 
         EV5685-2 (QC-07): the pooled batch path read ``min_grade or
         "probable"`` here and never the operator's floor, so a list input
@@ -3197,6 +3199,12 @@ class ExtractionService:
         definition for both paths.
         """
         if search_mode == "canonical":
+            return _env_min_grade_override() or "probable"
+        if search_mode == "lexical":
+            # EV5685-1 (QC-07): BM25 grades no row above 'probable' (an
+            # exact surface needs a normalized score above 0.95), so the
+            # legacy 'certain' floor emptied the mode: 24 of 26 mentions on
+            # a clinical sample dropped, on every surface, with no signal.
             return _env_min_grade_override() or "probable"
         return self._min_grade
 
