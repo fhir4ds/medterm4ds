@@ -162,3 +162,22 @@ def test_lookup_on_a_closed_facade_is_named_ev5668_3(tmp_path):
         terms.lookup_df(S, DM)
     with pytest.raises(RuntimeError, match="closed"):
         terms.resolve(S, DM)
+
+
+# ---------------------------------------------------------------------------
+# CR6-004 — the closed-facade check does not depend on ``__wrapped__``
+# ---------------------------------------------------------------------------
+
+def test_close_stays_idempotent_without_wrapped_cr6004(tmp_path, monkeypatch):
+    """The check exempted close by ``__wrapped__`` identity; a decorator that
+    does not set it made close() itself raise "closed"."""
+    wrapped = mt.Terminology.close.__wrapped__
+    monkeypatch.delattr(mt.Terminology.close, "__wrapped__")
+    try:
+        terms = mt.connect(_db(tmp_path, with_obsolete=False))
+        terms.close()
+        terms.close()  # harmless
+        with pytest.raises(RuntimeError, match="closed"):
+            terms.lookup(S, DM)
+    finally:
+        mt.Terminology.close.__wrapped__ = wrapped

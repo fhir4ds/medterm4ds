@@ -76,8 +76,11 @@ def _one_call_at_a_time(func):
     def call(self, *args, **kwargs):
         # EV5668-3 (LOW): after close() the call reached DuckDB and raised
         # its own ConnectionException. Name the state instead (QC-468 family).
-        # close() itself stays callable, so closing twice is harmless.
-        if getattr(self, "_closed", False) and func is not getattr(Terminology.close, "__wrapped__", None):
+        # CR6-004: close() is exempt by its own name (functools.wraps keeps
+        # it through a second decorator), not by the ``__wrapped__`` object,
+        # and answers a second call at once itself; a decorator that does
+        # not set ``__wrapped__`` cannot make close() raise "closed".
+        if getattr(self, "_closed", False) and func.__name__ != "close":
             raise RuntimeError(
                 "This Terminology is closed; open a new one with mt.connect()."
             )
@@ -143,6 +146,10 @@ class Terminology:
     @_one_call_at_a_time
     def close(self) -> None:
         """Close the underlying connection when this client owns one."""
+        if self._closed:
+            # CR6-004: closing twice is harmless; the wrapper reads the same
+            # flag, so this runs before its refusal.
+            return
         if self._connection is not None:
             self._connection.close()
             self._connection = None
