@@ -7,7 +7,11 @@ from collections.abc import Sequence
 
 from medterm4ds.core.display import join_limited
 from medterm4ds.core.models import CodeInfo, CodeRef, NameSearchResult, SourceStats
-from medterm4ds.core.normalize import validate_code_nonempty, validate_source_sab
+from medterm4ds.core.normalize import (
+    reject_lone_surrogate,
+    validate_code_nonempty,
+    validate_source_sab,
+)
 from medterm4ds.engines.base import DiscoveryEngine
 from medterm4ds.services.inventory import normalize_sources
 
@@ -198,6 +202,11 @@ def search_names(
 ) -> list[NameSearchResult]:
     """Search active terminology names."""
     query = _require_str("query", query)
+    # EV5690-1 (MEDIUM): the text is bound into SQL. A lone surrogate passes
+    # every ``str`` check and failed in DuckDB's binder with a pybind
+    # message (EV5666-1's shape); the check ``services.search`` established
+    # for a query (EV5648-2) runs here before the engine is reached.
+    reject_lone_surrogate("query", query)
     limit = _require_int("limit", limit)
     stripped = query.strip()
     if not stripped:
@@ -253,7 +262,9 @@ def _normalize_ttys(values: Sequence[str] | str | None) -> tuple[str, ...] | Non
         )
     normalized: list[str] = []
     for value in raw_values:
-        tty = _require_str("tty_filters entry", value).strip().upper()
+        tty = _require_str("tty_filters entry", value)
+        reject_lone_surrogate("tty_filters entry", tty)
+        tty = tty.strip().upper()
         if tty and tty not in normalized:
             normalized.append(tty)
     if not normalized:
