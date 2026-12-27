@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from medterm4ds.core.models import (
     CodeInfo,
@@ -20,6 +20,7 @@ from medterm4ds.core.models import (
 HierarchyDirection = Literal["parents", "children", "ancestors", "descendants"]
 
 
+@runtime_checkable
 class LookupEngine(Protocol):
     """Batch-first exact code lookup engine."""
 
