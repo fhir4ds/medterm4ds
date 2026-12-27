@@ -948,6 +948,17 @@ def reject_unknown_query_params(
         )
 
 
+def closure_name_missing(name: Any) -> bool:
+    """True when a ``$closure`` ``name`` is absent or blank.
+
+    One rule for the direct route and the batch dispatcher (EV5693-3): an
+    explicitly blank value is "not given" (QC-395's rule), so ``name='  '``
+    is refused like an empty one instead of opening a closure nobody can
+    name again.
+    """
+    return not isinstance(name, str) or not name.strip()
+
+
 def reject_unsupported_closure_params(request: Any, body: dict[str, Any]) -> None:
     """Raise ``ValueError`` for a ``$closure`` parameter this server does not declare.
 
@@ -3120,7 +3131,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                     )
                 name_val = (params.get("name") if params else None) or \
                     _parse_parameters(body_resource).get("name")
-                if not name_val:
+                if closure_name_missing(name_val):
                     return _batch_error_entry(
                         400, "name parameter is required for $closure."
                     )
@@ -5328,7 +5339,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         # as a batch entry and 400'd direct. Mirror the batch side: body
         # wins, query string is the fallback.
         name = params.get("name") or request.query_params.get("name")
-        if not name:
+        if closure_name_missing(name):
             return _fhir_error_response(request, 400, "name parameter is required for $closure.")
         # W4 fix (TS-19): the EA family's last op. Unknown params on
         # $closure are not merely cosmetic — L1 (TS-14) showed a typo'd

@@ -93,3 +93,32 @@ def test_empty_batch_response_omits_entry_in_xml_ev5693_2(client):
                              "Accept": "application/fhir+xml"})
     assert r.status_code == 200, r.text
     assert "<entry" not in r.text
+
+
+# ---------------------------------------------------------------------------
+# EV5693-3 (LOW) — a whitespace-only $closure name is a name
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["", " ", "%20%20", "%09"])
+def test_closure_refuses_a_blank_name_on_the_direct_route_ev5693_3(client, name):
+    r = client.post(f"/fhir/CodeSystem/$closure?name={name}",
+                    content=json.dumps(CONCEPT).encode(),
+                    headers={"Content-Type": "application/fhir+json"})
+    assert r.status_code == 400, r.text
+    assert r.json()["issue"][0]["diagnostics"] == "name parameter is required for $closure."
+
+
+def test_closure_refuses_a_blank_name_in_a_batch_entry_ev5693_3(client):
+    r = _post_batch(client, [_entry("POST", "CodeSystem/$closure?name=%20%20", CONCEPT)])
+    assert r.status_code == 200, r.text
+    entry = r.json()["entry"][0]
+    assert entry["response"]["status"] == "400"
+    assert entry["response"]["outcome"]["issue"][0]["diagnostics"] == \
+        "name parameter is required for $closure."
+
+
+def test_closure_keeps_a_name_with_inner_spaces_ev5693_3(client):
+    r = client.post("/fhir/CodeSystem/$closure?name=my%20closure",
+                    content=json.dumps(CONCEPT).encode(),
+                    headers={"Content-Type": "application/fhir+json"})
+    assert r.status_code == 200, r.text
