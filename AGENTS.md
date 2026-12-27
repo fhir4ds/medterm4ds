@@ -80,6 +80,11 @@ Two environments, one owner each (agreed with the fhir4ds lane, 2026-11-28):
   athena until 2026-12-01. Athena is fetched at container start from the
   private model repo `fhir4ds/athena`; the publish script refuses a repo that
   is not private.
+- A full gate needs ~30 GB of free disk (2026-12-27): the live `ts109`–`ts111`
+  conformance tests each download the 4–5 GB 2026.10.31.1 release into their
+  own pytest tmp root, and pytest keeps the last three runs under
+  `/tmp/pytest-of-jmontavon`. Check `df -h /` first and stop the run if the
+  volume nears full; the box is shared.
 - DuckDB accepts `COPY ... TO ?` with a bound path, writes nothing and
   raises nothing. Build the target path with `core.sql.sql_literal` and
   check that the file exists afterwards.
