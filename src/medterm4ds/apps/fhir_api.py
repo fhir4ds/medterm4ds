@@ -4177,6 +4177,11 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             reject_unknown_query_params(
                 request, _VS_VALIDATE_KNOWN_PARAMS, "$validate-code",
             )
+            # EV5694-3: the date shape check every handler that declares
+            # `date` runs (EV06-SKEPTIC-2); the batch seam already ran it.
+            query_date = request.query_params.get("date")
+            if query_date is not None:
+                validate_fhir_date(query_date, "date")
         except ValueError as exc:
             return _fhir_error_response(request, 400, str(exc))
         # c-fixbatch2 (H3): inferSystem is a ValueSet/$validate-code-only
@@ -4225,6 +4230,13 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 f"Unsupported $validate-code parameter(s): "
                 f"{', '.join(sorted(unknown_body))}.",
             )
+        # EV5694-3: as on GET.
+        body_date = _raw_parameter_value(body, "date")
+        if body_date is not None and body_date != "":
+            try:
+                validate_fhir_date(str(body_date), "date")
+            except ValueError as exc:
+                return _fhir_error_response(request, 400, str(exc))
         params = _parse_parameters(body)
         url = params.get("url")
         code = params.get("code")

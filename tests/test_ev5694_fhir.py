@@ -94,3 +94,27 @@ def test_cs_lookup_still_refuses_version_in_a_batch_ev5694_2(client):
     status, outcome, _ = _batch_resource(client, "GET", LOOKUP + "&version=1", None)
     assert status == 400
     assert "version is not supported" in outcome["issue"][0]["diagnostics"]
+
+
+# ---------------------------------------------------------------------------
+# EV5694-3 (LOW) — the direct ValueSet $validate-code route accepted a
+# malformed date where every other handler declaring `date` refuses it
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad", ["x", "2026-1-1", "01-01-2026"])
+def test_vs_validate_refuses_a_malformed_date_ev5694_3(client, bad):
+    direct = _direct(client, "GET", f"ValueSet/$validate-code?system={SNOMED}&code=73211009&date={bad}", None)
+    assert direct.status_code == 400, direct.text
+    assert direct.json()["issue"][0]["diagnostics"].startswith(f"Invalid date value '{bad}'")
+    body = _parameters({"name": "system", "valueUri": SNOMED}, {"name": "code", "valueCode": "73211009"},
+                       {"name": "date", "valueString": bad})
+    direct = _direct(client, "POST", "ValueSet/$validate-code", body)
+    assert direct.status_code == 400, direct.text
+    status, outcome, _ = _batch_resource(client, "POST", "ValueSet/$validate-code", body)
+    assert status == 400
+    assert outcome["issue"][0]["diagnostics"] == direct.json()["issue"][0]["diagnostics"]
+
+
+def test_vs_validate_keeps_a_well_formed_date_ev5694_3(client):
+    direct = _direct(client, "GET", f"ValueSet/$validate-code?system={SNOMED}&code=73211009&date=2026-01", None)
+    assert direct.status_code == 200, direct.text
