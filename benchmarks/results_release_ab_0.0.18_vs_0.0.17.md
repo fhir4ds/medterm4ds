@@ -63,3 +63,43 @@ Search rows answered per query (rows differ only where v0.0.17 returned an empty
 | search hybrid sources=RXNORM count=1 | hemoglobin a1c | 1 | 0 |
 | search hybrid sources=RXNORM count=5 | hemoglobin a1c | 5 | 0 |
 | search hybrid sources=RXNORM count=20 | hemoglobin a1c | 20 | 0 |
+
+## BENCH-001 after fix (2026-12-28)
+
+Same harness, same control (`cef983b`), same method (candidate at `2f09bf0`,
+which carries the fix: both walks run level by level over a visited set and
+stop when a level adds nothing), `--only hierarchy,optimize,fhir`, 5
+interleaved rounds, 15 timed calls per probe per round (hierarchy 8,
+optimize 2). Load average 4.8 at the start. 0 failed arm runs. Raw samples
+kept in the session scratch; numbers are comparable only within a session,
+so the control was rerun here rather than reused from above.
+
+| probe | candidate median (ms) | candidate IQR | control median (ms) | control IQR | ratio | ratio before the fix (above) |
+|---|---:|---|---:|---|---:|---:|
+| hierarchy ancestors SNOMED 44054006 depth 40 | 186.5 | 182.7–191.8 | 424.9 | 416.1–433.6 | 0.44 | 3.71 |
+| hierarchy ancestors ICD10CM E11.9 depth 40 | 75.0 | 73.0–76.3 | 87.6 | 86.1–88.7 | 0.86 | 1.08 |
+| hierarchy descendants SNOMED 73211009 depth 3 limit 200 | 130.8 | 128.5–134.6 | 151.0 | 146.9–154.9 | 0.87 | 1.10 |
+| $subsumes depth 8 | 289.1 | 285.6–292.6 | 375.8 | 369.2–381.4 | 0.77 | 1.28 |
+| $subsumes parent-child | 69.0 | 67.9–71.0 | 91.1 | 89.5–92.7 | 0.76 | 1.11 |
+| $expand isa SNOMED | 74.8 | 71.9–76.6 | 95.7 | 93.0–97.2 | 0.78 | 1.13 |
+| $closure add 2 concepts | 0.001 | 0.0–0.001 | 0.001 | 0.0–0.001 | 1.00 | 1.00 |
+| optimize SNOMED 3 codes | 24 125 | 23 886–24 271 | 39 432 | 38 901–39 441 | 0.61 | 0.62 |
+| $lookup SNOMED / batch 10 $lookup | 13.2 / 125.8 | | 13.3 / 125.6 | | 0.99 / 1.00 | 1.01 / 1.00 |
+| $translate SNOMED->ICD-10-CM | 646.8 | 640.8–658.1 | 644.6 | 640.0–652.6 | 1.00 | 1.00 |
+| $search metformin (in the `fhir` group) | 28.4 | 27.2–30.0 | 31.1 | 29.4–32.2 | 0.91 | — |
+
+Depth ladder on `terms.hierarchy('SNOMEDCT_US','44054006', direction='ancestors')`,
+one process per arm, 5 calls per cell after one warm-up call, same session;
+rows identical between the arms at every depth:
+
+| max_depth | fixed median ms | v0.0.17 median ms | ratio | before the fix |
+|---|---:|---:|---:|---:|
+| 3 | 188 | 225 | 0.84 | 1.26 |
+| 5 (API default) | 237 | 309 | 0.77 | 1.23 |
+| 8 | 185 | 326 | 0.57 | 1.07 |
+| 20 | 188 | 444 | 0.42 | 1.96 |
+| 40 | 196 | 434 | 0.45 | 3.67 |
+
+ICD-10-CM E11.9 ancestors at depth 40: 81 ms (first call, control 100 ms),
+4 rows, equal. The cost no longer depends on `max_depth` (188–237 ms from
+depth 3 to 40, the spread is the warm-up order of the cells).

@@ -181,10 +181,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   until the rebuild.
 - **Hierarchy.** An edge counts when both codes are active (UMLS hangs
   part of the ICD-10 hierarchy on a suppressed atom of an active code, so
-  true pairs answered `not-subsumed`); the recursive walk keeps one row
-  per concept and depth (one code's ancestors at depth 40 reached 23 GB
-  and now answer in under a second); `get_ancestors_bfs` rows carry the
-  BFS layer as `depth`. CDC CPT↔CVX mappings carry the engine's
+  true pairs answered `not-subsumed`); the walk keeps one row per concept
+  and depth and stops at the true depth of the hierarchy, cycles
+  included (one code's ancestors at depth 40 reached 23 GB and now answer
+  in under a second, whatever `max_depth` asks); `get_ancestors_bfs` rows
+  carry the BFS layer as `depth`. CDC CPT↔CVX mappings carry the engine's
   preferred terms; `get_code_ttys` lists the lookup's atom first;
   `resolve_df([])` carries the 19 record columns.
 - **Patient-friendly names over `connect_remote` keep the caller's
