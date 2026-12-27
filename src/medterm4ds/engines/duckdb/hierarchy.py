@@ -126,28 +126,35 @@ def get_source_code_relations(
                 SELECT s.ordinal, s.source_code, s.source_name, s.source_cui,
                        s.source_aui, t.CODE AS target_code, t.STR AS target_name,
                        t.CUI AS target_cui, t.AUI AS target_aui, r.REL AS rel,
-                       r.RELA AS rela, 1 AS depth,
-                       s.source_aui || '>' || t.AUI AS path
+                       r.RELA AS rela, 1 AS depth
                 FROM seed s
                 JOIN mrrel r ON {source_join}
                 JOIN mrconso t ON t.AUI = {source_target}
                 WHERE t.SAB = ?
                   {_target_suppress}
 
-                UNION ALL
+                -- EV5672-2 (MEDIUM): UNION (distinct) over path-free rows instead of
+                -- UNION ALL with a path-string cycle check. The path column made every
+                -- distinct route to one concept a separate row, so a concept with
+                -- multiply-inherited relatives was walked once per path (an ordinary
+                -- SNOMED CT code at depth 40 reached 23.6 GB RSS without an answer;
+                -- QC-281 and QC-432 are this shape in $closure and MCP). A row is
+                -- (ordinal, seed atom, target atom, depth, ...): a concept reached
+                -- again at the same depth is dropped, at another depth it is one more
+                -- bounded row, so a cycle still ends at the depth cap. ``ranked`` keeps
+                -- the least depth per target; the rows a caller sees do not change.
+                UNION
 
                 SELECT w.ordinal, w.source_code, w.source_name, w.source_cui,
                        w.source_aui, t.CODE AS target_code, t.STR AS target_name,
                        t.CUI AS target_cui, t.AUI AS target_aui, r.REL AS rel,
-                       r.RELA AS rela, w.depth + 1 AS depth,
-                       w.path || '>' || t.AUI AS path
+                       r.RELA AS rela, w.depth + 1 AS depth
                 FROM walk w
                 JOIN mrrel r ON {recursive_join}
                 JOIN mrconso t ON t.AUI = {recursive_target}
                 WHERE w.depth < ?
                   AND t.SAB = ?
                   {_target_suppress}
-                  AND strpos('>' || w.path || '>', '>' || t.AUI || '>') = 0
             ),
             ranked AS (
                 SELECT *,
@@ -296,8 +303,7 @@ def get_source_code_relations_prepared(
                        {target_cui} AS target_cui,
                        {target_aui} AS target_aui,
                        e.relationship AS rel,
-                       1 AS depth,
-                       s.source_aui || '>' || {target_aui} AS path
+                       1 AS depth
                 FROM seed s
                 JOIN mt4ds.walk_edges e
                   ON e.source = ?
@@ -305,7 +311,11 @@ def get_source_code_relations_prepared(
                  AND {first_join}
                  AND {_active_target.format(aui=target_aui)}
 
-                UNION ALL
+                -- UNION (distinct) over path-free rows: the raw path's
+                -- note above (EV5672-2). Measured on SNOMED CT Concept at
+                -- depth 5: 0.4 s where the path-string form took 11.7 s
+                -- and 7.1 GB, same rows.
+                UNION
 
                 SELECT w.ordinal, w.source_code, w.source_name,
                        w.source_cui, w.source_aui,
@@ -313,8 +323,7 @@ def get_source_code_relations_prepared(
                        {target_cui} AS target_cui,
                        {target_aui} AS target_aui,
                        e.relationship AS rel,
-                       w.depth + 1 AS depth,
-                       w.path || '>' || {target_aui} AS path
+                       w.depth + 1 AS depth
                 FROM walk w
                 JOIN mt4ds.walk_edges e
                   ON e.source = ?
@@ -322,7 +331,6 @@ def get_source_code_relations_prepared(
                  AND {recursive_join}
                  AND {_active_target.format(aui=target_aui)}
                 WHERE w.depth < ?
-                  AND strpos('>' || w.path || '>', '>' || {target_aui} || '>') = 0
             ),
             ranked AS (
                 SELECT *,
