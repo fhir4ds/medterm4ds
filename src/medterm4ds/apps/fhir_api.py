@@ -4495,6 +4495,17 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
 
     @app.post("/fhir/ConceptMap/$translate")
     async def translate_post(request: Request, body: dict[str, Any]):
+        # EV5669-2 (LOW): the query string is a declared input on POST too
+        # (QC-251: it is the default the body overrides), so an unknown
+        # query parameter is refused here as translate_get refuses it. The
+        # EV05-SKEPTIC-1 / CR-001 guard covered lookup, validate, subsumes,
+        # search and extract; this operation was the one left out.
+        try:
+            reject_unknown_query_params(
+                request, _TRANSLATE_KNOWN_PARAMS, "$translate",
+            )
+        except ValueError as exc:
+            return _fhir_error_response(request, 400, str(exc))
         # Per FHIR R4 $translate In Parameters: "One (and only one) of the in
         # parameters (code, coding, codeableConcept) must be provided, to
         # identify the code that is to be translated." The scalar-only
