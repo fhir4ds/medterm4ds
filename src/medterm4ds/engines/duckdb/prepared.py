@@ -263,7 +263,7 @@ def read_release_manifest(con) -> dict[str, str | None]:
 # ---------------------------------------------------------------------------
 
 # Sources that use REL='PAR' AND RELA IS NULL for hierarchy
-_PAR_SOURCES = frozenset({"ICD10CM", "ICD10PCS", "HCPCS", "LNC"})
+_PAR_SOURCES = frozenset({"ICD10CM", "ICD10PCS", "ICD10", "ICD9CM", "HCPCS", "LNC"})
 
 # Sources that use the RELA isa/inverse_isa family (+ ATC has_member /
 # member_of, LOINC-not) for hierarchy. RXNORM added by QC-349 (EC-15 HIGH):
