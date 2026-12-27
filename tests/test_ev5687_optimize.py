@@ -250,3 +250,39 @@ class TestEv5687SourceAbsentFromWalkEdges:
             assert [(r.include.code, [c.code for c in r.exclude]) for r in result.rules] == [("A19", [])]
         finally:
             con.close()
+
+
+class TestEv5689McpRuleFormatConflict:
+    def test_two_different_rule_formats_in_one_call_are_refused(self, tmp_path):
+        """EV5689-1 (LOW): the QC-430 alias (output_format='flat') silently
+        overrode an explicit rule_format='compact'."""
+        from medterm4ds.apps.mcp import McpRuntime, McpSettings
+
+        db_path = tmp_path / "umls.duckdb"
+        con = duckdb.connect(str(db_path))
+        try:
+            _build(con)
+        finally:
+            con.close()
+        runtime = McpRuntime(
+            McpSettings(db_path=db_path, memory_profile="low", prepare_cache=False)
+        )
+        runtime.open()
+        try:
+            with pytest.raises(ValueError, match="conflicts with rule_format"):
+                runtime.optimize(
+                    codes=["A1", "A2"], source=S, output_format="flat", rule_format="compact"
+                )
+            # the alias alone, the explicit form alone and a agreeing pair
+            # are the same answer
+            alias = runtime.optimize(codes=["A1", "A2"], source=S, output_format="flat")
+            explicit = runtime.optimize(codes=["A1", "A2"], source=S, rule_format="flat")
+            both = runtime.optimize(
+                codes=["A1", "A2"], source=S, output_format="flat", rule_format="flat"
+            )
+            assert alias == explicit == both
+            assert runtime.optimize(codes=["A1", "A2"], source=S) == (
+                runtime.optimize(codes=["A1", "A2"], source=S, rule_format="compact")
+            )
+        finally:
+            runtime.close()

@@ -642,7 +642,7 @@ class McpRuntime:
         source: str,
         relationship: str | None = None,
         output_format: str = "dict",
-        rule_format: str = "compact",
+        rule_format: str | None = None,
         include_codes: bool = False,
     ) -> dict[str, Any] | str:
         # QC-086 (MEDIUM): source=None crashed inside CodeRef.__post_init__
@@ -680,13 +680,18 @@ class McpRuntime:
         # format is `rule_format`). Accept the documented Python vocabulary
         # as an alias so carrying Python usage onto MCP does the intended
         # thing instead of failing with a render-format error.
+        # EV5689-1 (LOW): the alias used to override an explicitly different
+        # `rule_format` silently. None means "not given"; two different rule
+        # formats in one call are refused.
         if output_format in {"compact", "flat"}:
+            if rule_format is not None and rule_format != output_format:
+                raise ValueError(
+                    f"output_format={output_format!r} is a rule format here and "
+                    f"conflicts with rule_format={rule_format!r}; pass one"
+                )
             rule_format = output_format
             output_format = "dict"
-        # QC-198 (MEDIUM): validate rule_format at the MCP boundary so the
-        # error names the parameter the client actually sent. Pre-fix a typo
-        # surfaced the service message "output_format must be compact or
-        # flat" — a parameter that does not exist on this surface.
+        rule_format = rule_format or "compact"
         if rule_format not in {"compact", "flat"}:
             raise ValueError("rule_format must be compact or flat")
         # EV5655 (recorded, not filed): the render format was refused only
@@ -1431,7 +1436,7 @@ def create_mcp_server(
         source: str,
         relationship: str | None = None,
         output_format: str = "dict",
-        rule_format: str = "compact",
+        rule_format: str | None = None,
         include_codes: bool = False,
     ) -> dict[str, Any] | str:
         """Optimize a valueset into compact hierarchy include/exclude rules.
@@ -1444,7 +1449,8 @@ def create_mcp_server(
         Note: output_format here is the RENDER format (dict/table/tree); the
         rule format is rule_format (compact/flat). Passing
         output_format='compact'/'flat' (the Python/CLI rule-format
-        vocabulary) is accepted as a rule_format alias."""
+        vocabulary) is accepted as a rule_format alias; two different rule
+        formats in one call are refused."""
         return await _run_db(server_runtime.optimize, codes=codes, source=source, relationship=relationship, output_format=output_format, rule_format=rule_format, include_codes=include_codes)
 
     @mcp.tool()
