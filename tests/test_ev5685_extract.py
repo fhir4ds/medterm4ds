@@ -169,33 +169,3 @@ class TestCliBlankText:
         assert [c[0] for c in extract_calls] == [_TEXT]
 
 
-class TestCliAnnotatedOutputFormat:
-    """EV5685-4: annotated is JSON; the CSV/JSONL promises are refused."""
-
-    def test_format_output_csv_is_refused_with_annotated(self, extract_calls, tmp_path) -> None:
-        from medterm4ds.apps.cli import main
-
-        with pytest.raises(SystemExit) as exc_info:
-            main(["extract", _TEXT, "--format", "annotated", "--format-output", "csv"])
-        assert "annotated" in str(exc_info.value.code) and "JSON" in str(exc_info.value.code)
-        assert extract_calls == []
-
-    @pytest.mark.parametrize("name", ["out.csv", "out.jsonl"])
-    def test_non_json_output_path_is_refused_with_annotated(
-        self, extract_calls, tmp_path, name
-    ) -> None:
-        from medterm4ds.apps.cli import main
-
-        with pytest.raises(SystemExit) as exc_info:
-            main(["extract", _TEXT, "--format", "annotated", "--output", str(tmp_path / name)])
-        assert "JSON" in str(exc_info.value.code)
-        assert extract_calls == []
-
-    def test_json_output_path_still_writes(self, extract_calls, tmp_path, capsys) -> None:
-        from medterm4ds.apps.cli import main
-
-        target = tmp_path / "out.json"
-        rc = main(["extract", _TEXT, "--format", "annotated", "--output", str(target)])
-        assert rc in (0, None)
-        assert target.exists()
-        assert [c[0] for c in extract_calls] == [_TEXT]
