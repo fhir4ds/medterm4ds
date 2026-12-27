@@ -1803,6 +1803,12 @@ def _validate_ner_labels(ner_labels: list[str] | str | None) -> list[str] | None
     an empty list reached GLiNER as its own ``IndexError``, and a blank
     label ('', ' ') was accepted and left the mention's vocabulary
     unconstrained at resolve time.
+
+    EV5684-1 (QC-07): a label is returned stripped. GLiNER detects under a
+    padded label (' lab test ') and the span then carries it verbatim, so
+    the label -> search-category table missed it and the mention resolved
+    over every vocabulary ('CBC' as a SNOMED CT procedure, not the LOINC
+    panel): the blank label's hazard, one space away.
     """
     if ner_labels is None:
         return None
@@ -1813,7 +1819,7 @@ def _validate_ner_labels(ner_labels: list[str] | str | None) -> list[str] | None
             "ner_labels must be a list of label strings, a single label "
             f"string, or None; got {type(ner_labels).__name__}."
         )
-    labels = list(ner_labels)
+    labels = [label.strip() if isinstance(label, str) else label for label in ner_labels]
     if not labels:
         raise ValueError(
             "ner_labels must not be empty: pass None to detect with the "
