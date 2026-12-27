@@ -11,9 +11,44 @@ this to pass `con` + helpers explicitly.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from uuid import uuid4
 
 from medterm4ds.core.models import CodeRef, CodeRelation
+
+
+def _walk_by_level(
+    engine,
+    *,
+    reached: str,
+    columns: str,
+    level: Callable[[int], str],
+    params: Callable[[int], Sequence],
+    final: str,
+    final_params: Sequence,
+    max_depth: int,
+) -> list[tuple]:
+    """Breadth-first walk, one statement per level, over a visited set (BENCH-001).
+
+    ``reached`` is a temp table of the rows reached so far: one per
+    (ordinal, target atom), at the depth it was first reached. ``level(depth)``
+    is an ``INSERT INTO reached SELECT ...`` that expands the rows of the
+    level before (the seed at level 1) and skips the targets already in
+    ``reached``; ``params(depth)`` binds its parameters. The walk stops at the
+    first level that reaches nothing, so on a cyclic hierarchy it runs the
+    true depth, not ``max_depth``. ``final`` reads the rows from ``reached``.
+    """
+    con = engine.con
+    con.execute(f"CREATE TEMP TABLE {reached} ({columns})")
+    try:
+        for depth in range(1, max_depth + 1):
+            con.execute(level(depth), params(depth))
+            new = con.execute(f"SELECT count(*) FROM {reached} WHERE depth = ?", [depth]).fetchone()
+            if new[0] == 0:
+                break
+        return con.execute(final, final_params).fetchall()
+    finally:
+        con.execute(f"DROP TABLE IF EXISTS {reached}")
 
 
 def get_source_code_relations(
@@ -64,16 +99,10 @@ def get_source_code_relations(
         _source_hierarchy_join_sql,
     )
 
-    source_join, source_target = _source_hierarchy_join_sql(
-        source,
-        "s.source_aui",
-        upward=upward,
-    )
-    recursive_join, recursive_target = _source_hierarchy_join_sql(
-        source,
-        "w.target_aui",
-        upward=upward,
-    )
+    # One join definition for every level: the frontier row exposes the atom
+    # to expand as ``f.cur_aui`` (a seed atom at level 1, a reached target
+    # after it).
+    source_join, source_target = _source_hierarchy_join_sql(source, "f.cur_aui", upward=upward)
 
     # include_retired=True: skip the pruning on the seed and on every walked
     # target (retired/editorial-suppressed concepts join the walk).
@@ -84,105 +113,113 @@ def get_source_code_relations(
     # 963 active codes had no parent in the default walk although lookup
     # served them and the parent code was active. A code is active when any
     # of its atoms is; a code whose every atom is suppressed stays retired.
-    _seed_suppress = "" if include_retired else "AND c.CODE IN (SELECT code FROM active)"
-    _target_suppress = "" if include_retired else "AND t.CODE IN (SELECT code FROM active)"
+    active = f"_mt4ds_walk_active_{uuid4().hex}"
+    _seed_suppress = "" if include_retired else f"AND c.CODE IN (SELECT code FROM {active})"
+    _target_suppress = "" if include_retired else f"AND t.CODE IN (SELECT code FROM {active})"
 
+    # QC-349/350 (EC-15 HIGH): seed EVERY active atom of the input code, not
+    # just its best one — the same multi-atom fix the prepared path got for
+    # QC-067/QC-070. RxNorm codes carry a TMSY atom alongside the SCD/SCDG
+    # atom and LOINC class codes carry LPN alongside LPDN; the hierarchy
+    # edges attach to the non-display atom, so a best-atom-only seed silently
+    # returned 0 children/parents (engine-mode divergence vs the prepared
+    # path). Canonical display fields still come from the best atom.
     with engine._temp_code_ordinals(code_ordinals) as temp:
-        rows = engine.con.execute(
-            f"""
-            WITH RECURSIVE
-            active AS (
-                SELECT DISTINCT CODE AS code FROM mrconso
-                WHERE SAB = ? AND SUPPRESS = 'N'
-            ),
-            base AS (
-                SELECT i.ordinal, i.code AS source_code, c.STR AS source_name,
-                       c.CUI AS source_cui, c.AUI AS source_aui,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY i.ordinal
-                           ORDER BY
-                               CASE c.TTY
-                                   WHEN 'PT' THEN 0
-                                   WHEN 'MH' THEN 1
-                                   WHEN 'LN' THEN 2
-                                   ELSE 3
-                               END,
-                               c.AUI
-                       ) AS rn
-                FROM {temp} i
-                JOIN mrconso c ON c.CODE = i.code
-                WHERE c.SAB = ?
-                  {_seed_suppress}
-            ),
-            -- QC-349/350 (EC-15 HIGH): seed EVERY active atom of the input
-            -- code, not just the rn=1 one — the same multi-atom fix the
-            -- prepared path got for QC-067/QC-070. RxNorm codes carry a
-            -- TMSY atom alongside the SCD/SCDG atom and LOINC class codes
-            -- carry LPN alongside LPDN; the hierarchy edges attach to the
-            -- non-display atom, so an rn=1-only seed silently returned 0
-            -- children/parents (engine-mode divergence vs the prepared
-            -- path). Canonical display fields still come from the rn=1
-            -- atom; the ``ranked`` CTE dedups by (ordinal, target_code)
-            -- so multi-atom seeds don't duplicate target rows.
-            seed AS (
-                SELECT b.ordinal, b.source_code,
-                       d.source_name, d.source_cui,
-                       b.source_aui
-                FROM base b
-                JOIN base d
-                  ON d.ordinal = b.ordinal
-                 AND d.rn = 1
-            ),
-            walk AS (
-                SELECT s.ordinal, s.source_code, s.source_name, s.source_cui,
-                       s.source_aui, t.CODE AS target_code, t.STR AS target_name,
-                       t.CUI AS target_cui, t.AUI AS target_aui, r.REL AS rel,
-                       r.RELA AS rela, 1 AS depth
-                FROM seed s
+        con = engine.con
+        if not include_retired:
+            con.execute(
+                f"CREATE TEMP TABLE {active} AS "
+                "SELECT DISTINCT CODE AS code FROM mrconso WHERE SAB = ? AND SUPPRESS = 'N'",
+                [source],
+            )
+        base = f"""
+            SELECT i.ordinal, i.code AS source_code, c.STR AS source_name,
+                   c.CUI AS source_cui, c.AUI AS source_aui,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY i.ordinal
+                       ORDER BY
+                           CASE c.TTY
+                               WHEN 'PT' THEN 0
+                               WHEN 'MH' THEN 1
+                               WHEN 'LN' THEN 2
+                               ELSE 3
+                           END,
+                           c.AUI
+                   ) AS rn
+            FROM {temp} i
+            JOIN mrconso c ON c.CODE = i.code
+            WHERE c.SAB = ?
+              {_seed_suppress}
+        """
+        seed = """
+            SELECT b.ordinal, b.source_code, d.source_name, d.source_cui,
+                   b.source_aui, b.source_aui AS cur_aui
+            FROM base b
+            JOIN base d
+              ON d.ordinal = b.ordinal
+             AND d.rn = 1
+        """
+        reached = f"_mt4ds_walk_reached_{uuid4().hex}"
+
+        def level(depth: int) -> str:
+            frontier = f"(WITH base AS ({base}) {seed})"
+            if depth > 1:
+                frontier = (
+                    f"(SELECT ordinal, source_code, source_name, source_cui, source_aui,"
+                    f" target_aui AS cur_aui FROM {reached} WHERE depth = {depth - 1})"
+                )
+            return f"""
+                INSERT INTO {reached}
+                SELECT DISTINCT ON (f.ordinal, {source_target})
+                       f.ordinal, f.source_code, f.source_name, f.source_cui,
+                       f.source_aui, t.CODE AS target_code, t.STR AS target_name,
+                       t.CUI AS target_cui, {source_target} AS target_aui,
+                       r.REL AS rel, r.RELA AS rela, {depth} AS depth
+                FROM {frontier} f
                 JOIN mrrel r ON {source_join}
                 JOIN mrconso t ON t.AUI = {source_target}
                 WHERE t.SAB = ?
                   {_target_suppress}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {reached} v
+                      WHERE v.ordinal = f.ordinal
+                        AND v.target_aui = {source_target})
+                -- UMLS mirrors every edge (PAR/CHD): keep the child's row.
+                ORDER BY f.ordinal, {source_target}, r.REL DESC, r.RELA DESC
+            """
 
-                -- EV5672-2 (MEDIUM): UNION (distinct) over path-free rows instead of
-                -- UNION ALL with a path-string cycle check. The path column made every
-                -- distinct route to one concept a separate row, so a concept with
-                -- multiply-inherited relatives was walked once per path (an ordinary
-                -- SNOMED CT code at depth 40 reached 23.6 GB RSS without an answer;
-                -- QC-281 and QC-432 are this shape in $closure and MCP). A row is
-                -- (ordinal, seed atom, target atom, depth, ...): a concept reached
-                -- again at the same depth is dropped, at another depth it is one more
-                -- bounded row, so a cycle still ends at the depth cap. ``ranked`` keeps
-                -- the least depth per target; the rows a caller sees do not change.
-                UNION
-
-                SELECT w.ordinal, w.source_code, w.source_name, w.source_cui,
-                       w.source_aui, t.CODE AS target_code, t.STR AS target_name,
-                       t.CUI AS target_cui, t.AUI AS target_aui, r.REL AS rel,
-                       r.RELA AS rela, w.depth + 1 AS depth
-                FROM walk w
-                JOIN mrrel r ON {recursive_join}
-                JOIN mrconso t ON t.AUI = {recursive_target}
-                WHERE w.depth < ?
-                  AND t.SAB = ?
-                  {_target_suppress}
-            ),
-            ranked AS (
-                SELECT *,
-                       ROW_NUMBER() OVER (
+        final = f"""
+            SELECT ordinal, source_code, source_name, source_cui, source_aui,
+                   target_code, target_name, target_cui, target_aui, rel, rela, depth
+            FROM (
+                SELECT *, ROW_NUMBER() OVER (
                            PARTITION BY ordinal, target_code
                            ORDER BY depth, target_aui
                        ) AS rn
-                FROM walk
-            )
-            SELECT ordinal, source_code, source_name, source_cui, source_aui,
-                   target_code, target_name, target_cui, target_aui, rel, rela, depth
-            FROM ranked
+                FROM {reached}
+            ) ranked
             WHERE rn = 1
             ORDER BY ordinal, depth, target_code, target_aui
-            """,
-            [source, source, source, max_depth, source],
-        ).fetchall()
+        """
+
+        try:
+            rows = _walk_by_level(
+                engine,
+                reached=reached,
+                columns=(
+                    "ordinal INTEGER, source_code VARCHAR, source_name VARCHAR, source_cui VARCHAR,"
+                    " source_aui VARCHAR, target_code VARCHAR, target_name VARCHAR, target_cui VARCHAR,"
+                    " target_aui VARCHAR, rel VARCHAR, rela VARCHAR, depth INTEGER"
+                ),
+                level=level,
+                params=lambda depth: [source, source] if depth == 1 else [source],
+                final=final,
+                final_params=[],
+                max_depth=max_depth,
+            )
+        finally:
+            if not include_retired:
+                con.execute(f"DROP TABLE IF EXISTS {active}")
 
     relations = [
         (
@@ -234,140 +271,130 @@ def get_source_code_relations_prepared(
     """Prepared-table path: traverse mt4ds.walk_edges instead of raw mrrel.
 
     `limit` caps the final result rows (after deduplication). It does NOT
-    terminate the recursive walk early — DuckDB recursive CTEs don't support
-    that — but it does avoid transferring the full result set to Python and
-    building CodeRelation objects for rows the caller will discard. For
-    pathological hierarchies (e.g. SNOMED diabetes), the walk itself is the
-    bottleneck; see `_expand_url_pattern` for the depth-cap contract.
+    terminate the walk early — rows are ordered over the whole walk — but it
+    does avoid transferring the full result set to Python and building
+    CodeRelation objects for rows the caller will discard. The walk stops at
+    the hierarchy's true depth (``_walk_by_level``); see `_expand_url_pattern`
+    for the depth-cap contract.
 
     ``include_retired=True`` skips the QC-238 is_active pruning on the seed
     and on walk targets (retired/editorial-suppressed concepts join the walk).
     """
     if upward:
-        first_join = "e.from_aui = s.source_aui"
-        recursive_join = "e.from_aui = w.target_aui"
+        edge_join = "e.from_aui = f.cur_aui"
         target_code = "e.to_code"
         target_aui = "e.to_aui"
         target_cui = "e.to_cui"
     else:
-        first_join = "e.to_aui = s.source_aui"
-        recursive_join = "e.to_aui = w.target_aui"
+        edge_join = "e.to_aui = f.cur_aui"
         target_code = "e.from_code"
         target_aui = "e.from_aui"
         target_cui = "e.from_cui"
 
+    # QC-067/QC-070 (CRITICAL): the seed step previously joined to
+    # ``mt4ds.best_atoms`` with ``rank = 1``, then matched ``walk_edges``
+    # by AUI. When a SNOMED code has multiple atoms and a CHD/isa edge
+    # in mrrel attaches to a non-rank-1 atom of the parent, that edge is
+    # silently dropped from the walk — losing 34,471 PT-child
+    # relationships across 5,848 SNOMED parent codes. Fix: seed against
+    # ``mt4ds.best_atoms`` WITHOUT the ``rank = 1`` filter (best_atoms
+    # is built from mt4ds.atoms and contains ALL atoms), so any AUI of
+    # the input code can match ``walk_edges``. Canonical display fields
+    # (source_name/source_cui) are those of the rank-1 atom. The final
+    # ranking dedups by
+    # ``(ordinal, target_code)`` so multi-atom seeds don't produce
+    # duplicate target rows.
+    #
+    # QC-238 (HIGH): filter retired (suppressed) concepts from the walk —
+    # the raw-mrrel path already enforces the active rule on every walked
+    # target, but this prepared path had no ``is_active`` check, leaking
+    # 8,069 retired SNOMED concepts (16.2%) into the depth-3 descendants of
+    # 404684003. The target check prunes edges whose TARGET is retired, so
+    # paths through retired concepts are cut exactly like the raw path.
+    # ``include_retired=True`` disables both checks (seed + targets).
+    #
+    # EV5673-1 (MEDIUM): active-ness is judged on the CODE (any active
+    # atom of it), as the raw path does, not on the atom an edge happens
+    # to attach to; see get_source_code_relations.
+    # BENCH-001: each of these was a correlated EXISTS or a second join on
+    # ``mt4ds.best_atoms`` per statement, and DuckDB builds a hash table over
+    # the source's atoms for each (about 15 ms per level on SNOMED). The seed
+    # reads both facts off its one join with windows: a code is active when
+    # any of its atoms is, its display fields are those of its rank-1 atom.
+    _seed_where = "" if include_retired else "WHERE code_active"
+    _active_target = (
+        "true"
+        if include_retired
+        else (
+            "{code} IN (SELECT ba.code FROM mt4ds.best_atoms ba "
+            "WHERE ba.source = e.source AND ba.is_active = true)"
+        )
+    )
+    active_target = _active_target.format(code=target_code)
+    limit_clause = f"LIMIT {int(limit)}" if limit is not None else ""
     with engine._temp_code_ordinals(code_ordinals) as temp:
-        limit_clause = f"LIMIT {int(limit)}" if limit is not None else ""
-        # QC-067/QC-070 (CRITICAL): the seed step previously joined to
-        # ``mt4ds.best_atoms`` with ``rank = 1``, then matched ``walk_edges``
-        # by AUI. When a SNOMED code has multiple atoms and a CHD/isa edge
-        # in mrrel attaches to a non-rank-1 atom of the parent, that edge
-        # is silently dropped from the walk — losing 34,471 PT-child
-        # relationships across 5,848 SNOMED parent codes. Fix: seed against
-        # ``mt4ds.best_atoms`` WITHOUT the ``rank = 1`` filter (best_atoms
-        # is built from mt4ds.atoms and contains ALL atoms), so any AUI of
-        # the input code can match ``walk_edges``. Canonical display fields
-        # (source_name/source_cui) are taken from the rank-1 atom via a
-        # correlated LEFT JOIN. The downstream ``ranked`` CTE dedups by
-        # ``(ordinal, target_code)`` so multi-atom seeds don't produce
-        # duplicate target rows.
-        #
-        # QC-238 (HIGH): filter retired (suppressed) atoms from the walk —
-        # the raw-mrrel path below already enforces ``t.SUPPRESS = 'N'`` on
-        # every walked target, but this prepared path had no ``is_active``
-        # check, leaking 8,069 retired SNOMED concepts (16.2%) into the
-        # depth-3 descendants of 404684003. The EXISTS check prunes edges
-        # whose TARGET atom is suppressed, so paths through retired concepts
-        # are cut exactly like the raw path.
-        # ``include_retired=True`` disables both checks (seed + targets).
-        #
-        # EV5673-1 (MEDIUM): active-ness is judged on the CODE (any active
-        # atom of it), as the raw path does, not on the atom an edge happens
-        # to attach to; see get_source_code_relations.
-        _seed_active = (
-            ""
-            if include_retired
-            else (
-                "AND EXISTS (SELECT 1 FROM mt4ds.best_atoms bc "
-                "WHERE bc.source = b.source AND bc.code = b.code "
-                "AND bc.is_active = true)"
-            )
-        )
-        _active_target = (
-            "true"
-            if include_retired
-            else (
-                "EXISTS (SELECT 1 FROM mt4ds.best_atoms ba "
-                "WHERE ba.source = e.source AND ba.code = {code} "
-                "AND ba.is_active = true)"
-            )
-        )
-        rows = engine.con.execute(
-            f"""
-            WITH RECURSIVE
-            seed AS (
-                SELECT i.ordinal, i.code AS source_code,
-                       d.name AS source_name, d.cui AS source_cui,
-                       b.aui AS source_aui
+        seed = f"""
+            SELECT ordinal, source_code, source_name, source_cui, source_aui,
+                   source_aui AS cur_aui
+            FROM (
+                SELECT i.ordinal, i.code AS source_code, b.aui AS source_aui,
+                       MAX(CASE WHEN b.rank = 1 THEN b.name END)
+                           OVER (PARTITION BY i.ordinal) AS source_name,
+                       MAX(CASE WHEN b.rank = 1 THEN b.cui END)
+                           OVER (PARTITION BY i.ordinal) AS source_cui,
+                       BOOL_OR(b.is_active)
+                           OVER (PARTITION BY i.ordinal) AS code_active
                 FROM {temp} i
                 JOIN mt4ds.best_atoms b
                   ON b.source = ?
                  AND b.code = i.code
-                 {_seed_active}
-                LEFT JOIN mt4ds.best_atoms d
-                  ON d.source = b.source
-                 AND d.code = b.code
-                 AND d.rank = 1
-            ),
-            walk AS (
-                SELECT s.ordinal, s.source_code, s.source_name,
-                       s.source_cui, s.source_aui,
-                       {target_code} AS target_code,
-                       {target_cui} AS target_cui,
-                       {target_aui} AS target_aui,
-                       e.relationship AS rel,
-                       1 AS depth
-                FROM seed s
+            ) atoms
+            {_seed_where}
+        """
+        # BENCH-001: level by level with a visited set, as the raw path does
+        # (``_walk_by_level``). EV5672-2: a concept is kept once per
+        # (ordinal, atom) at the depth it was first reached, so a concept with
+        # multiply-inherited relatives is walked once, not once per route.
+        reached = f"_mt4ds_walk_reached_{uuid4().hex}"
+
+        def level(depth: int) -> str:
+            frontier = f"({seed})"
+            if depth > 1:
+                frontier = (
+                    f"(SELECT ordinal, source_code, source_name, source_cui, source_aui,"
+                    f" target_aui AS cur_aui FROM {reached} WHERE depth = {depth - 1})"
+                )
+            return f"""
+                INSERT INTO {reached}
+                SELECT DISTINCT ON (f.ordinal, {target_aui})
+                       f.ordinal, f.source_code, f.source_name, f.source_cui,
+                       f.source_aui, {target_code}, {target_cui}, {target_aui},
+                       e.relationship, {depth}
+                FROM {frontier} f
                 JOIN mt4ds.walk_edges e
                   ON e.source = ?
                  AND e.direction = 'parent'
-                 AND {first_join}
-                 AND {_active_target.format(code=target_code)}
+                 AND {edge_join}
+                 AND {active_target}
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM {reached} v
+                    WHERE v.ordinal = f.ordinal
+                      AND v.target_aui = {target_aui})
+                ORDER BY f.ordinal, {target_aui}, e.relationship
+            """
 
-                -- UNION (distinct) over path-free rows: the raw path's
-                -- note above (EV5672-2). Measured on SNOMED CT Concept at
-                -- depth 5: 0.4 s where the path-string form took 11.7 s
-                -- and 7.1 GB, same rows.
-                UNION
-
-                SELECT w.ordinal, w.source_code, w.source_name,
-                       w.source_cui, w.source_aui,
-                       {target_code} AS target_code,
-                       {target_cui} AS target_cui,
-                       {target_aui} AS target_aui,
-                       e.relationship AS rel,
-                       w.depth + 1 AS depth
-                FROM walk w
-                JOIN mt4ds.walk_edges e
-                  ON e.source = ?
-                 AND e.direction = 'parent'
-                 AND {recursive_join}
-                 AND {_active_target.format(code=target_code)}
-                WHERE w.depth < ?
-            ),
-            ranked AS (
-                SELECT *,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY ordinal, target_code
-                           ORDER BY depth, target_aui
-                       ) AS rn
-                FROM walk
-            )
+        final = f"""
             SELECT r.ordinal, r.source_code, r.source_name, r.source_cui,
                    r.source_aui, r.target_code,
                    COALESCE(t.name, r.target_code) AS target_name,
                    r.target_cui, r.target_aui, r.rel, r.depth
-            FROM ranked r
+            FROM (
+                SELECT *, ROW_NUMBER() OVER (
+                           PARTITION BY ordinal, target_code
+                           ORDER BY depth, target_aui
+                       ) AS rn
+                FROM {reached}
+            ) r
             LEFT JOIN mt4ds.best_atoms t
               ON t.source = ?
              AND t.code = r.target_code
@@ -375,9 +402,22 @@ def get_source_code_relations_prepared(
             WHERE r.rn = 1
             ORDER BY r.ordinal, r.depth, r.target_code, r.target_aui
             {limit_clause}
-            """,
-            [source, source, source, max_depth, source],
-        ).fetchall()
+        """
+
+        rows = _walk_by_level(
+            engine,
+            reached=reached,
+            columns=(
+                "ordinal INTEGER, source_code VARCHAR, source_name VARCHAR, source_cui VARCHAR,"
+                " source_aui VARCHAR, target_code VARCHAR, target_cui VARCHAR, target_aui VARCHAR,"
+                " rel VARCHAR, depth INTEGER"
+            ),
+            level=level,
+            params=lambda depth: [source, source] if depth == 1 else [source],
+            final=final,
+            final_params=[source],
+            max_depth=max_depth,
+        )
 
     return [
         (
