@@ -130,7 +130,10 @@ def test_service_rejects_a_non_string_relationship_ev5654_2(terms, relationship)
 
 def test_string_and_default_relationships_are_unchanged_ev5654_2(terms):
     assert terms.optimize("ICD10CM", "A19.0", relationship=None).relationship == "isa"
-    assert terms.optimize("ICD10CM", "A19.0", relationship="").relationship == "isa"
+    # EV5687-2: an explicitly empty relationship is refused (QC-378/387/
+    # 389/395); this line pinned the earlier "empty adopts the default".
+    with pytest.raises(ValueError, match="relationship must be a non-empty"):
+        terms.optimize("ICD10CM", "A19.0", relationship="")
     assert terms.optimize("ICD10CM", "A19.0", relationship="is-a").relationship == "is-a"
 
 

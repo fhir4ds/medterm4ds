@@ -70,6 +70,8 @@ class _EngineState:
         # memoizing collapses that to one round-trip per unique name.
         # Invalidate via _invalidate_table_exists_cache() after any DDL.
         self._table_exists_cache: dict[str, bool] = {}
+        # Active codes per source (EV5687-1); cleared with the cache above.
+        self._active_codes_cache: dict[str, frozenset[str]] = {}
         self._active_source_code_cache: dict[str, set[str]] = {}
         # Per-source walk_edges coverage memo (QC-402). Keyed by source name.
         self._walk_edges_source_cache: dict[str, bool] = {}
@@ -447,6 +449,7 @@ class _EngineState:
         """Clear the _table_exists cache. Call after any DDL that may have
         created or dropped tables (prepare_cache, CREATE TEMP TABLE, etc.)."""
         self._table_exists_cache.clear()
+        self._active_codes_cache.clear()
 
 
 

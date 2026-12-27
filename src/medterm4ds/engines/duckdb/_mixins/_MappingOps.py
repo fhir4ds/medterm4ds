@@ -286,24 +286,6 @@ class _MappingOps:
                     source_code_sql = "to_code"
                     target_code_sql = "from_code"
                     filter_code_sql = "to_code"
-                # EV5687-1 (MEDIUM): ``walk_edges`` carries every edge,
-                # retired concepts included (the hierarchy walk prunes them
-                # when it reads the table, EV5673-1). An unpruned read made
-                # the optimizer count retired concepts as covered leaves, as
-                # excluded codes and as rule candidates, so its rules
-                # disagreed with the is-a expansion of the same code. Judge
-                # active-ness by CODE, as the hierarchy walk does, whenever
-                # ``best_atoms`` is there to judge it (its gate, QC-402).
-                active_sql = ""
-                if self._table_exists("best_atoms"):
-                    active_sql = (
-                        "AND EXISTS (SELECT 1 FROM mt4ds.best_atoms ba "
-                        f"WHERE ba.source = walk_edges.source AND ba.code = {source_code_sql} "
-                        "AND ba.is_active = true) "
-                        "AND EXISTS (SELECT 1 FROM mt4ds.best_atoms bb "
-                        f"WHERE bb.source = walk_edges.source AND bb.code = {target_code_sql} "
-                        "AND bb.is_active = true)"
-                    )
                 rows = self.con.execute(
                     f"""
                     SELECT DISTINCT {source_code_sql} AS source_code,
@@ -312,12 +294,28 @@ class _MappingOps:
                     WHERE source = ?
                       AND direction = 'parent'
                       AND {filter_code_sql} IN ({code_placeholders})
-                      {active_sql}
                     """,
                     [source, *chunk],
                 ).fetchall()
+                # EV5687-1 (MEDIUM): ``walk_edges`` carries every edge,
+                # retired concepts included (the hierarchy walk prunes them
+                # when it reads the table, EV5673-1). An unpruned read made
+                # the optimizer count retired concepts as covered leaves, as
+                # excluded codes and as rule candidates, so its rules
+                # disagreed with the is-a expansion of the same code. Judge
+                # active-ness by CODE, as the hierarchy walk does, whenever
+                # ``best_atoms`` is there to judge it (its gate, QC-402).
+                # The active codes are read once per source and held beside
+                # the table-existence cache: a per-chunk join against
+                # ``best_atoms`` (a correlated EXISTS, a CTE, a temp table)
+                # tripled the walk's time on one thread.
+                active = self._active_codes(source)
                 for source_code, target_code in rows:
-                    output.setdefault(str(source_code), set()).add(str(target_code))
+                    code_a = str(source_code)
+                    code_b = str(target_code)
+                    if active is not None and (code_a not in active or code_b not in active):
+                        continue
+                    output[code_a].add(code_b)
             return output
 
         if _is_isa_relationship(relationship):
@@ -362,6 +360,29 @@ class _MappingOps:
                 output.setdefault(str(source_code), set()).add(str(target_code))
         return output
 
+
+
+    def _active_codes(self, source: str) -> frozenset[str] | None:
+        """Codes of ``source`` that have an active atom, or None unjudged.
+
+        ``mt4ds.best_atoms.is_active`` is the hierarchy walk's rule (an edge
+        or a code is active when ANY of the code's atoms is active). None
+        when the table is absent: a database that cannot judge activity
+        keeps every edge (the hierarchy walk's own gate, QC-402). The set
+        lives as long as the table-existence cache and is cleared with it.
+        """
+        if not self._table_exists("best_atoms"):
+            return None
+        cached = self._active_codes_cache.get(source)
+        if cached is None:
+            rows = self.con.execute(
+                "SELECT DISTINCT code FROM mt4ds.best_atoms "
+                "WHERE source = ? AND is_active = true",
+                [source],
+            ).fetchall()
+            cached = frozenset(str(row[0]) for row in rows)
+            self._active_codes_cache[source] = cached
+        return cached
 
 
     def _get_source_code_mappings(self, source, code_ordinals, *, target_sources, max_results_per_code):
