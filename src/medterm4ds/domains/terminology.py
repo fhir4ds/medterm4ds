@@ -468,9 +468,9 @@ def cross_reference(
     if to_sources is not None and (
         isinstance(to_sources, (str, bytes)) or not isinstance(to_sources, Sequence)
     ):
-        # EV5657-3 for a bare string; EV5690-6: a number, a bool or None
-        # other than the default reached ``tuple(to_sources)`` and came
-        # back as "'int' object is not iterable".
+        # EV5657-3 for a bare string; EV5690-6: None is the default (the
+        # smart targets); a number, a bool or any other non-Sequence is
+        # refused by name.
         raise TypeError(
             "to_sources must be a sequence of vocabulary names "
             f"(e.g. ['RXNORM']), got {type(to_sources).__name__}"
