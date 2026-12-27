@@ -6545,6 +6545,21 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 "other value[x] types are rejected.",
             )
         params = _parse_parameters(body)
+        # EV5684-4 (QC-07): ``valueInteger`` passes the wrong-typed check
+        # above because the enum parameters catch a coerced integer with
+        # their patterns. ``text`` has no pattern ("5" is valid text), so a
+        # text sent as an integer ran the NER pass and answered 200.
+        for param in _parameter_entries(body):
+            if (
+                isinstance(param, dict)
+                and param.get("name") == "text"
+                and param.get("valueInteger") is not None
+            ):
+                return _fhir_error_response(
+                    request, 400,
+                    "Parameter 'text' must carry a string value "
+                    "(valueString); other value[x] types are rejected.",
+                )
         text = params.get("text")
         if not text:
             return _fhir_error_response(request, 400, "text is required.")
