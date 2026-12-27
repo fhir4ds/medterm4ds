@@ -1834,6 +1834,18 @@ def _validate_ner_labels(ner_labels: list[str] | str | None) -> list[str] | None
     return labels
 
 
+def _validate_text(text: object, position: int | None = None) -> None:
+    """Name a bad ``text`` before the pipeline sees it (EV5684-2, QC-07).
+
+    One text must be a ``str``: ``None``, an int and a dict used to fail
+    inside spaCy (``[E1041] ...``) and bytes inside msgspec, where the list
+    form names its element.
+    """
+    if not isinstance(text, str):
+        name = "text" if position is None else f"text[{position}]"
+        raise TypeError(f"{name} must be a string; got {type(text).__name__}.")
+
+
 def _drop_unsearchable(spans: list[FilteredSpan]) -> list[FilteredSpan]:
     """Drop spans no search mode can resolve (EV1519-1).
 
@@ -2724,6 +2736,7 @@ class ExtractionService:
             and ~0.7GB transient RSS per flip).
         """
         ner_labels = _validate_ner_labels(ner_labels)
+        _validate_text(text)
         with self._lock:
             return self._find_terms_locked(
                 text,
@@ -3434,6 +3447,7 @@ class ExtractionService:
                         f"extract() list inputs must contain only strings "
                         f"(index {i} is {type(t).__name__})"
                     )
+                _validate_text(t, i)
             # One lock acquisition for the whole batch: batch inputs stay
             # on one lane instead of interleaving with other threads per
             # text. Both heavy stages are pooled cross-text: NLP (one GLiNER
@@ -3480,6 +3494,7 @@ class ExtractionService:
                     result_types=result_types, min_grade=min_grade,
                 )
 
+        _validate_text(text)
         if format == "annotated":
             return self._extract_annotated(
                 text,
