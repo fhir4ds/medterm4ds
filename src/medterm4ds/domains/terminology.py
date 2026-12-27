@@ -406,6 +406,11 @@ def discover(
             "results": rows,
         }
 
+    # EV5692-1 (LOW): the no-code branch refuses a source this database
+    # does not carry (through sample_source_codes, QC-221); the code branch
+    # answered a success-shaped missing-code record for the same source.
+    # One refusal for both, as cross_reference has.
+    require_source(engine, source)
     ref = CodeRef(source, code)
     root = get_code_infos([ref], engine=engine)[0]
     if root is None:
