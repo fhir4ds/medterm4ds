@@ -3103,7 +3103,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                             body_resource,
                         )
                 # EV06-QA-03: route through _expand_with_params_echo so the
-                # batch path emits the same expansion.params echo as every
+                # batch path emits the same expansion.parameter echo as every
                 # direct $expand route (single-vs-batch parity, R4 §4.9.2).
                 payload = await _run_lane(
                     request, executor, _expand_with_params_echo, engine,
@@ -5489,7 +5489,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 "FHIR dateTime (validated for shape). DIVERGENCE FROM R4: "
                 "versioned expansion is unsupported — the current data is "
                 "always served; the validated date is echoed in "
-                "expansion.params (EC fix) rather than silently ignored."
+                "expansion.parameter (EC fix, EV5695-1) rather than silently ignored."
             ),
         ),
         activeOnly: bool = Query(
@@ -5757,23 +5757,30 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             active_only=active_only,
         )
         # c-fixbatch2 (EC): echo the APPLIED parameter subset per R4
-        # §4.9.2 expansion.params (0..1, SHOULD) so the response
-        # self-describes which inputs took effect — the observability
-        # gap that hid EA. Only the bound params are listed; unbound
-        # ones were rejected at the route layer (EA fix).
+        # valueset.html "Expansion Parameters" (SHOULD: every parameter
+        # that affects the expansion) so the response self-describes which
+        # inputs took effect. EV5695-1: the element is
+        # ValueSet.expansion.parameter, a list of {name, value[x]} with the
+        # value typed as the In parameter is; the earlier
+        # `expansion.params` query string named an element no FHIR release
+        # defines. Only the bound parameters are listed; unbound ones were
+        # rejected at the route layer (EA fix).
         if isinstance(payload, dict) and "expansion" in payload:
-            applied = [f"activeOnly={str(active_only).lower()}"]
+            applied: list[dict[str, Any]] = [
+                {"name": "activeOnly", "valueBoolean": bool(active_only)},
+            ]
             if url is not None:
-                applied.append(f"url={url}")
+                applied.append({"name": "url", "valueUri": url})
             if filter_text is not None:
-                applied.append(f"filter={filter_text}")
+                applied.append({"name": "filter", "valueString": filter_text})
             if offset:
-                applied.append(f"offset={offset}")
+                applied.append({"name": "offset", "valueInteger": int(offset)})
             if date_param is not None:
                 # EB: shape-validated upstream; versioned expansion is
                 # unsupported, so the date is echoed as informational.
-                applied.append(f"date={date_param}")
-            payload["expansion"]["params"] = "&".join(applied)
+                applied.append({"name": "date", "valueDateTime": date_param})
+            applied.append({"name": "count", "valueInteger": int(count)})
+            payload["expansion"]["parameter"] = applied
         return payload
 
     def _do_expand(
