@@ -286,6 +286,24 @@ class _MappingOps:
                     source_code_sql = "to_code"
                     target_code_sql = "from_code"
                     filter_code_sql = "to_code"
+                # EV5687-1 (MEDIUM): ``walk_edges`` carries every edge,
+                # retired concepts included (the hierarchy walk prunes them
+                # when it reads the table, EV5673-1). An unpruned read made
+                # the optimizer count retired concepts as covered leaves, as
+                # excluded codes and as rule candidates, so its rules
+                # disagreed with the is-a expansion of the same code. Judge
+                # active-ness by CODE, as the hierarchy walk does, whenever
+                # ``best_atoms`` is there to judge it (its gate, QC-402).
+                active_sql = ""
+                if self._table_exists("best_atoms"):
+                    active_sql = (
+                        "AND EXISTS (SELECT 1 FROM mt4ds.best_atoms ba "
+                        f"WHERE ba.source = walk_edges.source AND ba.code = {source_code_sql} "
+                        "AND ba.is_active = true) "
+                        "AND EXISTS (SELECT 1 FROM mt4ds.best_atoms bb "
+                        f"WHERE bb.source = walk_edges.source AND bb.code = {target_code_sql} "
+                        "AND bb.is_active = true)"
+                    )
                 rows = self.con.execute(
                     f"""
                     SELECT DISTINCT {source_code_sql} AS source_code,
@@ -294,6 +312,7 @@ class _MappingOps:
                     WHERE source = ?
                       AND direction = 'parent'
                       AND {filter_code_sql} IN ({code_placeholders})
+                      {active_sql}
                     """,
                     [source, *chunk],
                 ).fetchall()
