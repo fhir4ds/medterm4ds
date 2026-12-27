@@ -2107,12 +2107,6 @@ def run_extract(args: argparse.Namespace) -> int:
     """Extract medical concepts from free text."""
     from medterm4ds.services.extraction import extract as extract_service
 
-    # EV5685-3 (QC-07): FHIR refuses a whitespace-only text before the NER
-    # pass (EV05-QA-05); the CLI ran it and printed an empty result with rc 0
-    # (the QC-378 empty-input family: an explicitly empty value never
-    # silently no-ops).
-    if not args.text.strip():
-        raise SystemExit("Error: text must not be empty or whitespace-only.")
     _refuse_non_json_annotated_output(args)
     # QC-169: --ner-labels/--result-types are single comma-separated strings
     # on the parser; the service accepts str | list — pass a list.

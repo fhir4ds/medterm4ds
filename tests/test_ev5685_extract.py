@@ -10,11 +10,14 @@
    never the operator's ``MEDTERM4DS_EXTRACTION_MIN_GRADE``: a list input
    answered differently from the single text under an operator floor
    (QC-165: the documented override silently ignored on one path).
-3. CLI ``extract "   "`` answered ``{"results": []}`` with rc 0 where FHIR
-   answers 400 (EV05-QA-05; the QC-378 empty-input family).
-4. CLI ``--format annotated`` with ``--format-output csv`` or a ``.csv``
+3. CLI ``--format annotated`` with ``--format-output csv`` or a ``.csv``
    ``--output`` wrote JSON where the flags promised CSV (EV1521's rule: an
    explicitly supplied value never silently no-ops).
+
+Observed and NOT changed: CLI ``extract "   "`` answers an empty result
+with rc 0 where FHIR answers 400 (EV05-QA-05). The EV07-SKEPTIC ruling
+(``test_ev07_cli.py::TestEv07SkepticIntended``) pins the CLI answer as
+intended (EV5685-3, INTENDED).
 """
 
 from __future__ import annotations
@@ -148,25 +151,6 @@ def extract_calls(monkeypatch):
 
     monkeypatch.setattr("medterm4ds.services.extraction.extract", _fake)
     return calls
-
-
-class TestCliBlankText:
-    """EV5685-3: whitespace-only text is refused before the pass."""
-
-    @pytest.mark.parametrize("text", ["   ", "\t\n", ""])
-    def test_blank_text_is_refused(self, extract_calls, text) -> None:
-        from medterm4ds.apps.cli import main
-
-        with pytest.raises(SystemExit) as exc_info:
-            main(["extract", text])
-        assert "text must not be empty or whitespace-only" in str(exc_info.value.code)
-        assert extract_calls == []
-
-    def test_a_text_with_content_still_runs(self, extract_calls, capsys) -> None:
-        from medterm4ds.apps.cli import main
-
-        main(["extract", _TEXT, "--format", "terms"])
-        assert [c[0] for c in extract_calls] == [_TEXT]
 
 
 class TestCliAnnotatedOutputFormat:
