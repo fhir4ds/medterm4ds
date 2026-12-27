@@ -2836,11 +2836,7 @@ class ExtractionService:
         # 'certain' returns exact-only) and the operator env override
         # MEDTERM4DS_EXTRACTION_MIN_GRADE wins (QC-165), read at call
         # time. Legacy modes keep the service-configured self._min_grade.
-        if search_mode == "canonical":
-            default_threshold = _env_min_grade_override() or "probable"
-        else:
-            default_threshold = self._min_grade
-        grade_threshold = min_grade or default_threshold
+        grade_threshold = min_grade or self._default_grade_floor(search_mode)
         # QC-153: validate result_types EAGERLY (raises ValueError for bogus
         # values, which the FHIR layer maps to a 400 per the service-
         # delegation pattern) and reduce to canonical_id prefixes for the
@@ -3187,6 +3183,23 @@ class ExtractionService:
         # silently if the QC-183 status-inclusive key ever changed.
         return _dedup_concepts(concepts)
 
+    def _default_grade_floor(self, search_mode: str) -> str:
+        """The floor a call uses when it names none, by search mode.
+
+        Canonical (EV05-EXPLORER-1): ``probable`` — anchors grade
+        exact/probable at best — or the operator's
+        ``MEDTERM4DS_EXTRACTION_MIN_GRADE``, read at call time (QC-165).
+        The legacy modes keep the service's configured floor.
+
+        EV5685-2 (QC-07): the pooled batch path read ``min_grade or
+        "probable"`` here and never the operator's floor, so a list input
+        answered differently from the single text under one. One
+        definition for both paths.
+        """
+        if search_mode == "canonical":
+            return _env_min_grade_override() or "probable"
+        return self._min_grade
+
     def _resolve_spans_batch_locked(
         self,
         spans_lists: list[list[FilteredSpan]],
@@ -3220,7 +3233,7 @@ class ExtractionService:
             get_search_service,
         )
         search = get_search_service()
-        grade_threshold = min_grade or "probable"
+        grade_threshold = min_grade or self._default_grade_floor(search_mode)
         result_type_prefixes = _result_types_to_prefixes(result_types)
         _validate_min_grade(grade_threshold)
 
