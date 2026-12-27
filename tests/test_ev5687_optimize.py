@@ -139,3 +139,26 @@ class TestEv5687EmptyRelationship:
     def test_the_service_passes_the_empty_value_through(self, engine):
         with pytest.raises(ValueError, match="relationship"):
             optimize_codes([CodeRef(S, "A1")], engine=engine, relationship="")
+
+
+class TestEv5687ServiceCodesBoundary:
+    def test_a_bare_string_is_a_named_type_error(self):
+        con = duckdb.connect(":memory:")
+        try:
+            engine = _build(con)
+            for codes in ("A1", b"A1", None):
+                with pytest.raises(TypeError, match="codes must be a sequence"):
+                    optimize_codes(codes, engine=engine)
+        finally:
+            con.close()
+
+    def test_a_non_pair_item_is_a_named_type_error(self):
+        con = duckdb.connect(":memory:")
+        try:
+            engine = _build(con)
+            with pytest.raises(TypeError, match="codes must hold CodeRef objects or"):
+                optimize_codes([("A1",)], engine=engine)
+            with pytest.raises(TypeError, match="codes must hold CodeRef objects or"):
+                optimize_codes([74863000], engine=engine)
+        finally:
+            con.close()

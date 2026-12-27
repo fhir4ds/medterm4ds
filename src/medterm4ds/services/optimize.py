@@ -19,6 +19,22 @@ def optimize_codes(
     include_codes: bool = False,
 ) -> OptimizeResult:
     """Compact codes into hierarchy include/exclude rules."""
+    # EV5687-3 (LOW): a bare string is a Sequence (EV08-SKEPTIC-1), and an
+    # item that is not a pair unpacked into "not enough values to unpack".
+    # The facade and MCP name the type; the service does too.
+    if isinstance(codes, (str, bytes)) or codes is None:
+        raise TypeError(
+            "codes must be a sequence of CodeRef objects or (source, code) "
+            f"tuples, got {type(codes).__name__}"
+        )
+    for item in codes:
+        if isinstance(item, CodeRef):
+            continue
+        if not (isinstance(item, tuple) and len(item) == 2):
+            raise TypeError(
+                "codes must hold CodeRef objects or (source, code) tuples, got "
+                f"{type(item).__name__} ({item!r})"
+            )
     normalized = [
         item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
         for item in codes
