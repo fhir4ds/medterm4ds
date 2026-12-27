@@ -162,3 +162,27 @@ class TestEv5675_5NonRegularFile:
         summary = ast.literal_eval(child.stdout.strip().splitlines()[-1])
         assert "cpt" in summary["missing"] and "cpt" not in summary["loaded"]
         assert "not a regular file" in child.stderr
+
+
+class TestEv5675A1Bm25IndexLoader:
+    def test_a_fifo_named_as_an_index_does_not_block_startup(self, tmp_path):
+        """EV5675-A1: ``_load_bm25_indexes`` opened anything that existed;
+        a FIFO at an index path has no writer, so the lifespan never
+        finished. A non-regular file is missing with a WARNING, as the
+        patient-friendly loader answers. The loader runs in a child process
+        so a hang is a failure, not a hung suite."""
+        os.mkfifo(tmp_path / "condition_bm25.json")
+        (tmp_path / "lab_bm25.json").write_text(json.dumps({"postings": {}, "num_records": 0}))
+        script = (
+            "import logging, sys; logging.basicConfig(level=logging.WARNING, stream=sys.stderr);"
+            "from medterm4ds.apps.fhir_api import _load_bm25_indexes as L;"
+            f"print(L({str(tmp_path)!r}))"
+        )
+        child = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=60
+        )
+        assert child.returncode == 0, child.stderr[-400:]
+        summary = ast.literal_eval(child.stdout.strip().splitlines()[-1])
+        assert summary["loaded"] == ["lab"]
+        assert "condition" in summary["missing"]
+        assert "not a regular file" in child.stderr

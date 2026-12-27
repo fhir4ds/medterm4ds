@@ -1136,7 +1136,18 @@ def _load_bm25_indexes(search_dir: str | None) -> dict[str, Any]:
     flat_format: list[str] = []
     for category in expected:
         json_path = search_path / f"{category}_bm25.json"
-        if not json_path.exists():
+        if json_path.exists() and not json_path.is_file():
+            # EV5675-A1: opening a FIFO or a socket waits for a writer or
+            # a peer; the lifespan would never finish (_PatientFriendlyCache
+            # .load refuses the same shape, EV5675-5).
+            logger.warning(
+                "BM25 index %s is not a regular file — $search lexical/hybrid "
+                "runs without the %s index.",
+                json_path, category,
+            )
+            missing.append(category)
+            continue
+        if not json_path.is_file():
             missing.append(category)
             continue
         try:
