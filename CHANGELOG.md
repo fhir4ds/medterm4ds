@@ -96,9 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   calls still queued are answered, none is cancelled, and `/health`
   reports `starting` after exit.
 - **REST request models are strict.** `HierarchyRequest.max_depth`,
-  `limit` and `include_retired`, `MappingRequest.*`,
-  `ConceptMapRequest.batch_size`, `SampleCodesRequest.per_source` and
-  `SearchNamesRequest.limit` refuse `"true"`, `1.0` and `"5"` with 422.
+  `limit` and `include_retired`, `MappingRequest.max_depth` and
+  `max_results_per_code`, `ConceptMapRequest.batch_size`,
+  `SampleCodesRequest.per_source` and `SearchNamesRequest.limit` refuse `"true"`, `1.0` and `"5"` with 422.
 - **Search: source filter and page.** A source-filtered page is filled
   before it is cut on lexical, hybrid and canonical search (hits of other
   vocabularies no longer push the best match of the requested one out of
