@@ -3374,12 +3374,11 @@ class SearchService:
         _validate_query(query)
         _validate_count(count)
         sources = _validate_sources(sources)
-        categories = self._restrict_categories(
-            self._resolve_categories(sources), result_types
+        return self._semantic_impl(
+            query,
+            self._restrict_categories(self._resolve_categories(sources), result_types),
+            sources=sources, count=count,
         )
-        if not categories:
-            return []
-        return self._semantic_impl(query, categories, sources=sources, count=count)
 
     def _categories(
         self, sources: list[str] | None, result_types: str | list[str] | None
@@ -3398,8 +3397,17 @@ class SearchService:
         count: int = 20,
     ) -> list[SearchResult]:
         """``semantic`` for an already-resolved category list and an
-        unbounded ``count``: the ancestor fallback and the old canonical
-        pipeline over-fetch through here with several times the page size."""
+        unbounded ``count``: the ancestor fallback, hybrid and the old
+        canonical pipeline over-fetch through here with several times the
+        page size.
+
+        An empty category list answers [] WITHOUT calling the engine
+        (EV5683-2): ``SemanticSearchEngine.search`` treats an empty list as
+        "search all", so ``sources`` x ``result_types`` = nothing searched
+        every category and the source filter then kept rows of any category.
+        """
+        if not categories:
+            return []
         engine = self._ensure_semantic()
         # Fetch just enough, THEN filter by source. A fixed over-fetch
         # alone (the previous ``count * 3``) starved the head of the list:
