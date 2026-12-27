@@ -180,14 +180,18 @@ class SearchNamesRequest(BaseModel):
 class HierarchyRequest(BaseModel):
     codes: list[CodeInput] = Field(default_factory=list, max_length=MAX_CODES_PER_REQUEST)
     direction: Literal["parents", "children", "ancestors", "descendants"]
-    max_depth: int = Field(default=5, ge=1)
+    # EV5672-6 (LOW): strict, like MappingRequest (EV5669-5) and
+    # terms.hierarchy. In lax mode pydantic read true as 1, 1.0 as 1 and
+    # "5" as 5, and include_retired "no" as True, so REST answered where the
+    # local facade raises TypeError.
+    max_depth: int = Field(default=5, ge=1, strict=True)
     # QC-494: ge=0 — the service contract treats limit=0 as "no rows"
     # (validated non-negative in services.hierarchy.get_code_relations);
     # ge=1 made the remote surface 422 on a value the local engine accepts.
-    limit: int | None = Field(default=None, ge=0)
+    limit: int | None = Field(default=None, ge=0, strict=True)
     # include_retired: include retired/editorial-suppressed concepts as walk
     # targets (default active-only, per the QC-238 pruning).
-    include_retired: bool = False
+    include_retired: bool = Field(default=False, strict=True)
 
 
 class MappingRequest(BaseModel):

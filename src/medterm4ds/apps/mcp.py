@@ -33,6 +33,8 @@ from medterm4ds.services.hierarchy import (
     get_descendants_bfs,
     normalize_hierarchy_direction,
     seeds_with_ancestors_beyond,
+    validate_walk_limit,
+    validate_walk_max_depth,
 )
 from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, sources_from_env
 from medterm4ds.services.lookup import get_code_infos
@@ -780,6 +782,10 @@ class McpRuntime:
         past the cap is fetched so a walk that ends exactly at the cap is
         not flagged (the CR-055 rule).
         """
+        # EV5672-5 (LOW): one row past the cap is requested before the walk
+        # runs, so the cap is checked here: ``limit=-1`` asked for LIMIT 0
+        # and answered ``[], truncated`` where the other directions refuse it.
+        validate_walk_limit(limit)
         relations = get_code_relations(
             refs,
             engine=self._engine(),
@@ -818,23 +824,11 @@ class McpRuntime:
         404684003 at the default max_depth=5 was still running after a 240s
         watchdog kill), head-of-line blocking the single-worker executor.
         """
-        # Mirror get_code_relations' limit validation (QC-053).
-        if not isinstance(limit, int) or isinstance(limit, bool):
-            raise TypeError(f"limit must be an integer, got {type(limit).__name__}")
-        if limit < 0:
-            raise ValueError("limit must be non-negative")
-        # EV08-QA-06 (LOW, run-2): max_depth=0/-1 silently returned
-        # {'results': []} while the ancestors direction of the same tool
-        # family validates "max_depth must be at least 1" (via
-        # get_code_relations, services/hierarchy.py:46) — intra-family
-        # asymmetry. get_descendants_bfs has no depth validation of its
-        # own (it silently returns [] at depth < 1), so guard here.
-        if not isinstance(max_depth, int) or isinstance(max_depth, bool):
-            raise TypeError(
-                f"max_depth must be an integer, got {type(max_depth).__name__}"
-            )
-        if max_depth < 1:
-            raise ValueError("max_depth must be at least 1")
+        # The walk helpers have no validation of their own (the BFS
+        # answers [] at depth < 1; EV08-QA-06), so the service's two
+        # definitions are applied here (QC-053; EV5672-5).
+        validate_walk_limit(limit)
+        validate_walk_max_depth(max_depth)
         results: list[dict[str, Any]] = []
         truncated = False
         for ref in refs:
