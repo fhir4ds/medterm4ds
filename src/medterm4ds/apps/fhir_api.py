@@ -1188,6 +1188,17 @@ class _PatientFriendlyCache:
                 source_lower, source_lower.upper()
             ).lower()
             json_path = baseline / f"patient_friendly_{source_lower}.json"
+            if json_path.exists() and not json_path.is_file():
+                # EV5675-5: opening a FIFO or a socket waits for a writer
+                # or a peer; the lifespan would never finish.
+                logger.warning(
+                    "Patient-friendly JSON %s is not a regular file — "
+                    "patient-friendly custom properties will be skipped for "
+                    "%s.",
+                    json_path, source_lower,
+                )
+                missing_by_source[served] = None
+                continue
             if json_path.exists():
                 try:
                     with json_path.open() as f:
@@ -1223,7 +1234,21 @@ class _PatientFriendlyCache:
                     )
                     missing_by_source[served] = None
                     continue
-                self._data[served] = data
+                # EV5675-3: two names can serve one source (icd10 and
+                # icd10cm). The files hold codes of one vocabulary, so
+                # both are kept; the later name used to replace the earlier
+                # one with no log.
+                held = self._data.get(served)
+                if held is None:
+                    self._data[served] = data
+                else:
+                    for artifact_code in data:
+                        if artifact_code in held:
+                            logger.warning(
+                                "%s replaces %r of an earlier file for %s.",
+                                json_path.name, artifact_code, served,
+                            )
+                    held.update(data)
                 loaded_by_source[served] = None
             else:
                 missing_by_source[served] = None
@@ -1248,6 +1273,9 @@ def _patient_friendly_artifact_names() -> tuple[str, ...]:
 
 
 _PF_STRING_FIELDS = ("name", "match_type", "canonical_code", "canonical_system", "tty")
+# The fields emitted as a code (the property part's value for ``tty`` is
+# the engine's); ``name`` is a display and ``canonical_system`` a label.
+_PF_CODE_FIELDS = ("match_type", "canonical_code", "tty")
 
 
 def _malformed_patient_friendly_entry(entry: object) -> str | None:
@@ -1265,6 +1293,13 @@ def _malformed_patient_friendly_entry(entry: object) -> str | None:
         value = entry.get(field)
         if value is not None and not isinstance(value, str):
             return f"{field} must be a string, got {type(value).__name__}"
+    for field in _PF_CODE_FIELDS:
+        value = entry.get(field)
+        # EV5675-2: a code has no leading or trailing whitespace (R4
+        # datatypes.html, ``code``); a padded value is not one a client
+        # can compare.
+        if isinstance(value, str) and value.strip() and value != value.strip():
+            return f"{field} has leading or trailing whitespace, got {value!r}"
     return None
 
 
@@ -3768,11 +3803,22 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             # EV5642-3: an empty string is a missing value, like the null
             # ``_malformed_patient_friendly_entry`` admits — it is not a
             # property with an empty value.
-            if pf.get("name"):
+            # EV5675-2: whitespace is as blank as the empty string.
+            if (pf.get("name") or "").strip():
                 custom_props["patient-friendly"] = pf["name"]
-            if pf.get("match_type"):
+            if (pf.get("match_type") or "").strip():
                 custom_props["match-type"] = pf["match_type"]
-            if pf.get("canonical_code"):
+            raw_sab = pf.get("canonical_system")
+            # EV5675-4: a canonical code names a concept of its canonical
+            # system; without the system the client cannot resolve it.
+            if (pf.get("canonical_code") or "").strip() and not raw_sab:
+                logger.warning(
+                    "Patient-friendly entry for source=%r code=%r has "
+                    "canonical_code without canonical_system (%r); neither "
+                    "is emitted. Re-generate the artifact.",
+                    source, code, pf["canonical_code"],
+                )
+            if (pf.get("canonical_code") or "").strip() and raw_sab:
                 custom_props["canonical-code"] = pf.get("canonical_code")
                 # Translate the raw UMLS SAB label (e.g. "icd10") stored in the
                 # patient-friendly JSON to the FHIR R4 canonical system URI
@@ -3785,7 +3831,6 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 # raw-label emission is silent-wrong-answer if a future source
                 # addition outpaces the _SAB_LABEL_TO_SOURCE map. CS-01
                 # HISTORIAN QA-044.
-                raw_sab = pf.get("canonical_system")
                 fhir_uri = sab_label_to_fhir_uri(raw_sab) if raw_sab else None
                 if fhir_uri:
                     custom_props["canonical-system"] = fhir_uri
@@ -3797,7 +3842,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                         raw_sab, raw_sab.lower(),
                     )
                     custom_props["canonical-system"] = raw_sab
-            if pf.get("tty"):
+            if (pf.get("tty") or "").strip():
                 custom_props["tty"] = pf.get("tty")
 
         return build_parameters_lookup(
