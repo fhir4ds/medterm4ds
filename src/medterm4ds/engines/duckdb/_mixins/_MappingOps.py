@@ -274,7 +274,16 @@ class _MappingOps:
     ) -> dict[str, set[str]]:
         if not codes:
             return {}
-        if _is_isa_relationship(relationship) and self._table_exists("walk_edges"):
+        # EV5687-5 (MEDIUM): the per-source gate of the hierarchy walk
+        # (QC-402, EV5672-1). A table-existence check alone sent every
+        # source to ``walk_edges``, and a source the table holds no row of
+        # (ICD10, ICD9CM on a database prepared before EV5672-1) came back
+        # with no edge: optimize answered one rule per code, reduction 0,
+        # where the hierarchy walk falls back to raw mrrel and answers the
+        # parents.
+        if _is_isa_relationship(relationship) and (
+            self._table_exists("walk_edges") and self._walk_edges_cover_source(source)
+        ):
             output = {str(code): set() for code in codes}
             for chunk in _chunks([str(code) for code in codes], self.query_chunk_size):
                 code_placeholders = ",".join(["?"] * len(chunk))

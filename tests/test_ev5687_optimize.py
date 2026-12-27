@@ -210,3 +210,43 @@ class TestEv5687McpTableCells:
             "covered_codes": "A1;A2",
             "excluded_codes": "R3",
         }
+
+
+class TestEv5687SourceAbsentFromWalkEdges:
+    def test_a_source_the_walk_table_does_not_hold_falls_back_to_mrrel(self):
+        """EV5687-5 (MEDIUM): ``walk_edges`` exists and holds another source
+        (the production shape for ICD10 and ICD9CM before ``data
+        prepare-derived`` runs, EV5672-1). Pre-fix every code came back as
+        its own rule; the hierarchy walk's QC-402 gate falls back to raw
+        mrrel."""
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("CREATE SCHEMA mt4ds")
+            con.execute(
+                "CREATE TABLE mt4ds.walk_edges (source VARCHAR, from_code VARCHAR, from_aui VARCHAR, "
+                "from_cui VARCHAR, from_tty VARCHAR, to_code VARCHAR, to_aui VARCHAR, to_cui VARCHAR, "
+                "to_tty VARCHAR, relationship VARCHAR, direction VARCHAR, edge_source VARCHAR)"
+            )
+            con.execute(
+                "INSERT INTO mt4ds.walk_edges VALUES "
+                "('SNOMEDCT_US', '44054006', 'a1', 'c1', 'PT', '73211009', 'a0', 'c0', 'PT', 'isa', 'parent', 'x')"
+            )
+            con.execute(
+                "CREATE TABLE mrconso (CODE VARCHAR, TTY VARCHAR, STR VARCHAR, AUI VARCHAR, "
+                "SUPPRESS VARCHAR, SAB VARCHAR, CUI VARCHAR)"
+            )
+            con.executemany(
+                "INSERT INTO mrconso VALUES (?, 'PT', 'n', ?, 'N', ?, 'c')",
+                [("A19", "AA19", S), ("A19.0", "AA190", S), ("A19.9", "AA199", S)],
+            )
+            con.execute("CREATE TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
+            con.executemany(
+                "INSERT INTO mrrel VALUES (?, 'AA19', NULL, 'PAR')", [("AA190",), ("AA199",)]
+            )
+            engine = LocalDuckDBEngine(con)
+            assert engine._table_exists("walk_edges")
+            assert not engine._walk_edges_cover_source(S)
+            result = engine.optimize_codes([CodeRef(S, "A19.0"), CodeRef(S, "A19.9")])
+            assert [(r.include.code, [c.code for c in r.exclude]) for r in result.rules] == [("A19", [])]
+        finally:
+            con.close()
