@@ -282,9 +282,13 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             yield
         finally:
             app.state.ready = False
-            # wait=True so any in-flight DuckDB call finishes before
-            # con.close() runs (mirror of McpRuntime.close ordering).
-            db_executor.shutdown(wait=True, cancel_futures=True)
+            # From here a lane call answers 503 instead of running (see
+            # _run_lane). wait=True without cancel: the call in flight is
+            # served to the end and the calls still queued are answered on
+            # the worker, not cancelled into a 500 (EV5663-6, EV5696-1).
+            # The worker is drained before con.close() runs (the
+            # McpRuntime.close ordering).
+            db_executor.shutdown(wait=True)
             con.close()
 
     app = FastAPI(
@@ -359,9 +363,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             get_patient_friendly_names,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -376,9 +379,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             get_code_infos,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -392,9 +394,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             resolve_codes,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -408,9 +409,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        stats = await run_db(
-            executor, get_source_stats, engine=engine, sources=payload.sources
+        stats = await _run_lane(request, get_source_stats, engine=engine, sources=payload.sources
         )
         return {"results": [stat.to_dict() for stat in stats]}
 
@@ -426,9 +425,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        codes = await run_db(
-            executor,
+        codes = await _run_lane(
+            request,
             sample_source_codes,
             engine=engine,
             sources=payload.sources,
@@ -442,9 +440,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        infos = await run_db(
-            executor,
+        infos = await _run_lane(
+            request,
             get_code_ttys,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -457,9 +454,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             search_names,
             payload.query,
             engine=engine,
@@ -475,9 +471,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             get_code_relations,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -494,9 +489,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             get_code_mappings,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -515,9 +509,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        result = await run_db(
-            executor,
+        result = await _run_lane(
+            request,
             optimize_codes,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -537,9 +530,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        rows = await run_db(
-            executor,
+        rows = await _run_lane(
+            request,
             get_concept_map,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -566,6 +558,27 @@ def _resolution_row(resolution: CodeResolution) -> dict[str, Any]:
         "input_tty": resolution.input_tty,
         "resolved_tty": resolution.resolved_tty,
     }
+
+
+async def _run_lane(request: Request, func, *args, **kwargs):
+    """Run ``func`` on the app's one database worker (EV5696-1).
+
+    The lane is closed while the app is not serving: a request that arrives
+    during the lifespan exit, or one that waited on the worker until then,
+    answers 503 instead of the shut executor's ``RuntimeError`` (a 500 with a
+    text/plain body through ``connect_remote``). The FHIR app's lane has
+    answered this way since EV5663-6.
+    """
+    state = request.app.state
+    if not getattr(state, "ready", False):
+        raise HTTPException(status_code=503, detail="Service is shutting down.")
+
+    def guarded():
+        if not getattr(state, "ready", False):
+            raise HTTPException(status_code=503, detail="Service is shutting down.")
+        return func(*args, **kwargs)
+
+    return await run_db(state.db_executor, guarded)
 
 
 def _engine(request: Request) -> LocalDuckDBEngine:
