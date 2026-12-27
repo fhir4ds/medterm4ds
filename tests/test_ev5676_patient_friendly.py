@@ -89,3 +89,34 @@ class TestEv5676_2RemoteMissName:
             transport=lambda path, payload: {"results": [_row(c, name=None, match_type="none", match_depth=0) for c in CODES]},  # noqa: ANN001, ARG005
         )
         assert [r.name for r in remote.get_patient_friendly_names(CODES)] == [""]
+
+
+class _StaticEngine:
+    def get_patient_friendly_names(self, codes, max_depth=5, resolve_mode="active_only"):  # noqa: ANN001, ARG002
+        return [
+            FriendlyNameResult(code=c, name="FLU", friendly_source="CVX", match_type="cvx_group")
+            for c in codes
+        ]
+
+
+class TestEv5676_4TargetSource:
+    @pytest.mark.parametrize("name", ["RXNORM", "SNOMEDCT_US", "ICD-10-CM", "rxnorm"])
+    def test_a_code_system_name_is_refused_before_any_row(self, name):
+        with pytest.raises(ValueError, match="names a code system"):
+            list(iter_concept_map([CodeRef("CVX", "140")], _StaticEngine(), target_source=name))
+
+    @pytest.mark.parametrize("name", ["PATIENT_FRIENDLY", "FRIENDLY", "My_Namespace"])
+    def test_the_default_and_a_private_namespace_name_are_served(self, name):
+        rows = list(iter_concept_map([CodeRef("CVX", "140")], _StaticEngine(), target_source=name))
+        assert rows[0].target.source == name.upper()
+
+
+class TestEv5676_5ConceptMapRequest:
+    def test_batch_size_is_strict_like_max_depth(self):
+        from medterm4ds.apps.api import ConceptMapRequest
+
+        body = {"codes": [{"source": "CVX", "code": "140"}]}
+        for value in ("5", True, 5.0):
+            with pytest.raises(ValidationError):
+                ConceptMapRequest.model_validate({**body, "batch_size": value})
+        assert ConceptMapRequest.model_validate({**body, "batch_size": 5}).batch_size == 5

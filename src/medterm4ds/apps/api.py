@@ -217,7 +217,9 @@ class ConceptMapRequest(BaseModel):
         le=MAX_PATIENT_FRIENDLY_DEPTH,
         strict=True,
     )
-    batch_size: int = Field(default=5000, ge=1)
+    # EV5676-5 (LOW): strict like ``max_depth`` above it (EV5672-6); "5"
+    # was read as 5.
+    batch_size: int = Field(default=5000, ge=1, strict=True)
     target_source: str = "PATIENT_FRIENDLY"
 
 
