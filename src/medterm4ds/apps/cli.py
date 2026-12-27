@@ -1966,8 +1966,15 @@ def run_text_search(args: argparse.Namespace) -> int:
     # EV5650-1 (QC-16): the service matches result types case- and
     # space-insensitively ('LAB' and ' Lab ' are 'lab', as FHIR and Python
     # accept); normalise here so the adapter drops nothing the service
-    # would have kept.
-    requested = [t.strip().lower() for t in (getattr(args, "result_types", None) or [])]
+    # would have kept. EV5682-1: values split on commas like ``--sources``
+    # does ('--result-types lab,medication' used to be one unknown name
+    # (that matched nothing, with a warning).
+    requested = [
+        part.strip().lower()
+        for value in (getattr(args, "result_types", None) or [])
+        for part in value.split(",")
+        if part.strip()
+    ]
     result_types: list[str] | None = None
     if requested:
         if args.mode != "canonical":

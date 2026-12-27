@@ -234,3 +234,28 @@ class TestCliSourcesSeparator:
         assert rc in (0, None)
         assert seen["sources"] == ["RXNORM", "SNOMEDCT_US"]
         assert seen["count"] == 3
+
+
+class TestCliResultTypesSeparator:
+    """EV5682-1: ``search --result-types`` splits on commas like
+    ``--sources``; 'lab,medication' used to be one unknown name."""
+
+    @pytest.mark.parametrize("mode", ["lexical", "canonical"])
+    def test_values_are_split_on_commas(self, monkeypatch, capsys, mode) -> None:
+        from medterm4ds.apps import cli
+        from medterm4ds.services import search as search_mod
+
+        seen: dict = {}
+
+        def _fake(query, **kwargs):
+            seen.update(kwargs)
+            return []
+
+        monkeypatch.setattr(search_mod, "search", _fake)
+        rc = cli.main([
+            "search", "insulin", "--mode", mode, "--limit", "3",
+            "--result-types", "lab,", "", "medication",
+        ])
+        assert rc in (0, None)
+        assert seen["result_types"] == ["lab", "medication"]
+        assert "not search categories" not in capsys.readouterr().err
