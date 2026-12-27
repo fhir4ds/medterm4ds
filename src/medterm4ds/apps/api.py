@@ -193,8 +193,12 @@ class HierarchyRequest(BaseModel):
 class MappingRequest(BaseModel):
     codes: list[CodeInput] = Field(default_factory=list, max_length=MAX_CODES_PER_REQUEST)
     target_sources: SourceList = Field(default_factory=list, min_length=1)
-    max_results_per_code: int = Field(default=50, ge=1)
-    max_depth: int = Field(default=0, ge=0)
+    # EV5669-5 (LOW): strict, like ConceptMapRequest.max_depth below and the
+    # service's own type check (``max_results_per_code must be int, got
+    # bool``). In lax mode pydantic read true as 1, 1.0 as 1 and "5" as 5,
+    # so REST answered where terms.map and MCP raised.
+    max_results_per_code: int = Field(default=50, ge=1, strict=True)
+    max_depth: int = Field(default=0, ge=0, strict=True)
     include_target_ancestors: bool = False
     include_target_descendants: bool = False
     resolve_mode: str = "active_only"
