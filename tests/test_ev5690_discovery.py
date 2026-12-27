@@ -198,3 +198,40 @@ def test_rest_discovery_knobs_are_strict_ev5690_4(tmp_path):
         ):
             refused = client.post(path, json={**body, **knob})
             assert refused.status_code == 422, (path, knob, refused.text)
+
+
+# ---------------------------------------------------------------------------
+# EV5690-5 (LOW) — get_code_ttys names an item that is not a (source, code) pair
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "item, message",
+    [
+        ("E11.9", "got str"),
+        ([("RXNORM",)], "got tuple of length 1"),
+        ([("RXNORM", "1", 3)], "got tuple of length 3"),
+        ([None], "got NoneType"),
+        ([42], "got int"),
+        ([["RXNORM", "1", "x"]], "got list of length 3"),
+    ],
+)
+def test_code_ttys_names_a_malformed_item_ev5690_5(item, message):
+    from medterm4ds.services.discovery import get_code_ttys
+
+    # The name comes from the one constructor every service reads pairs through.
+    with pytest.raises(TypeError, match=rf"expects a \(source, code\) pair; {message}"):
+        get_code_ttys(item, engine=_EngineNeverReached())
+
+
+def test_code_ttys_keeps_the_pair_forms_ev5690_5():
+    from medterm4ds.services.discovery import get_code_ttys
+
+    seen = []
+
+    class Recorder:
+        def get_code_ttys(self, codes):
+            seen.extend(codes)
+            return []
+
+    get_code_ttys([CodeRef("RXNORM", "1"), ("RXNORM", "2"), ["RXNORM", "3"]], engine=Recorder())
+    assert [ref.code for ref in seen] == ["1", "2", "3"]
