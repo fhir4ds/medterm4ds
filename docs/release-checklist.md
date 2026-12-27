@@ -1,7 +1,7 @@
 # medterm4ds Release Checklist
 
 Use this checklist before publishing `medterm4ds` releases. Current as of
-v0.0.13 (2026-11-15). The legacy `/mnt/d/medterm` parity comparison and its
+v0.0.18 (2026-12-27). The legacy `/mnt/d/medterm` parity comparison and its
 scripts were removed in the Tier C refactor (2026-06-26); the fhir4px
 regression suite (`tests/regression/`, gated by the `realdb` marker) is the
 real-data quality gate.
@@ -30,14 +30,17 @@ make fhir-conformance  # FHIR R4 conformance suite (~8 min)
 cd web/website && npm run typecheck && npm run build
 ```
 
-Known environmental failures that do NOT block a release (verify they are the
-same tests, then note them in the release summary):
+Known failures that do NOT block a release (verify it is the same test, then
+note it in the release summary):
 
-- `tests/test_fhir_conformance.py` — 4 pydantic
-  `rest.0.url Extra inputs are not permitted` failures (`fhir.resources`
-  version drift; pin the version to fix).
-- `tests/test_extraction.py::TestFindTerms` — 3 GLiNER model-drift failures
-  (HF weights re-download; pin via `MEDTERM4DS_NER_MODEL` to fix).
+- `tests/test_fhir_api.py::test_pinned_but_absent_503` — pre-existing red;
+  deselect it. The 0.0.18 gate at `48c39e9` ran everything else green (11166 passed,
+  165 skipped), including the two sets once listed here (the 4
+  `rest.0.url` pydantic failures and the 3 `TestFindTerms` GLiNER failures).
+
+A full gate needs about 30 GB of free disk: the live release-download
+conformance tests write 4–5 GB each under the pytest tmp root. Check
+`df -h /` first.
 
 Release-engineer validation run (standard suite, both FHIR conformance trees
 excluded):
@@ -61,6 +64,14 @@ mismatch (HTTP 501 with remediation text) — loud by design.
 medterm4ds data prepare-derived --db data/umls_current.duckdb
 medterm4ds data verify --db data/umls_current.duckdb   # no version mismatch
 ```
+
+Also required for 0.0.18 on a database prepared with an earlier release,
+although the schema version did not move (0.10): the rebuild adds the
+`walk_edges` tables for ICD-10 (WHO) and ICD-9-CM, stamps
+`terminology_release` in the manifest (without it the enrichment
+`terminology_snapshot` answers `unverified`), and keeps `optimize` on those
+two vocabularies from walking the raw table (minutes per call). Say so in
+the release notes.
 
 Acceptance checks: `mt4ds.walk_edges` source coverage grows (RXNORM ~238 K
 isa edges, MSH ~15 K, LNC `class_of` +~284 K), CPT 87143 displays the PT,
