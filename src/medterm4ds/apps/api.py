@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -11,7 +10,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from medterm4ds import __version__
-from medterm4ds.apps._asyncutil import run_db
+from medterm4ds.apps._asyncutil import drain, run_lane
 from medterm4ds.apps._request_limits import MAX_REQUEST_BODY_BYTES, RequestBodyGuard
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_port, env_str
@@ -291,7 +290,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             # McpRuntime.close ordering). Off the event loop (EV5696-2): on
             # the loop it stood still - /health, timers, every other
             # request - for as long as the call in flight ran.
-            await asyncio.to_thread(db_executor.shutdown, wait=True)
+            await drain(db_executor)
             con.close()
 
     app = FastAPI(
@@ -563,25 +562,21 @@ def _resolution_row(resolution: CodeResolution) -> dict[str, Any]:
     }
 
 
+def _lane_refused() -> None:
+    raise HTTPException(status_code=503, detail="Service is shutting down.")
+
+
 async def _run_lane(request: Request, func, *args, **kwargs):
     """Run ``func`` on the app's one database worker (EV5696-1).
 
     The lane is closed while the app is not serving: a request that arrives
     during the lifespan exit, or one that waited on the worker until then,
     answers 503 instead of the shut executor's ``RuntimeError`` (a 500 with a
-    text/plain body through ``connect_remote``). The FHIR app's lane has
-    answered this way since EV5663-6.
+    text/plain body through ``connect_remote``). The rule is
+    ``_asyncutil.run_lane``, shared with the FHIR app.
     """
     state = request.app.state
-    if not getattr(state, "ready", False):
-        raise HTTPException(status_code=503, detail="Service is shutting down.")
-
-    def guarded():
-        if not getattr(state, "ready", False):
-            raise HTTPException(status_code=503, detail="Service is shutting down.")
-        return func(*args, **kwargs)
-
-    return await run_db(state.db_executor, guarded)
+    return await run_lane(state, state.db_executor, _lane_refused, func, *args, **kwargs)
 
 
 def _engine(request: Request) -> LocalDuckDBEngine:

@@ -7,7 +7,6 @@ over standard FHIR R4 HTTP endpoints. Binds to 127.0.0.1 by default
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -31,7 +30,7 @@ if TYPE_CHECKING:
     from medterm4ds.core.models import CodeInfo
 
 from medterm4ds import __version__
-from medterm4ds.apps._asyncutil import run_db as _run_db
+from medterm4ds.apps._asyncutil import drain, run_lane
 from medterm4ds.apps._request_limits import (
     MAX_BATCH_ENTRIES,
     MAX_REQUEST_BODY_BYTES,
@@ -1968,8 +1967,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             # The wait runs off the event loop (EV5663-7): on the loop it
             # stood still — /health, timers, the other lane — for as long as
             # the call in flight ran.
-            await asyncio.to_thread(db_executor.shutdown, wait=True)
-            await asyncio.to_thread(ner_executor.shutdown, wait=True)
+            await drain(db_executor)
+            await drain(ner_executor)
             app.state.athena_views.close()
             con.close()
             # EV5641-1: the closure manager is a process singleton; without
@@ -2130,23 +2129,29 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             return _fhir_error(503, "Service is shutting down.")
         return _fhir_error(503, "Service is starting up.")
 
+    def _lane_shutting_down(request: Request) -> Response:
+        return _fhir_error(503, "Service is shutting down.")
+
     async def _run_lane(
         request: Request, executor: ThreadPoolExecutor, func, *args, **kwargs
     ):
-        """Run ``func`` on one of the app's single-worker lanes."""
-        closed = _lane_closed_response(request)
-        if closed is not None:
-            return closed
+        """Run ``func`` on one of the app's single-worker lanes.
+
+        The rule (refuse before the queue and again on the lane) is
+        ``_asyncutil.run_lane``, shared with the REST app (EV5696-A1). A
+        call that waited in the queue reads "shutting down" on the lane:
+        by then the lifespan has exited.
+        """
         state = request.app.state
-
-        def guarded():
-            # A call that waited in the lane queue while the lifespan
-            # exited: it is answered here, on the lane, and does not run.
-            if not getattr(state, "ready", False):
-                return _fhir_error(503, "Service is shutting down.")
-            return func(*args, **kwargs)
-
-        return await _run_db(executor, guarded)
+        return await run_lane(
+            state,
+            executor,
+            lambda: _lane_closed_response(request),
+            func,
+            *args,
+            on_lane=lambda: _lane_shutting_down(request),
+            **kwargs,
+        )
 
     def _fhir_error(status: int, message: str, issue_code: str = "processing") -> Response:
         # Sanitize: strip control chars + cap length. Defends against reflected
