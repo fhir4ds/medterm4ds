@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1220,13 +1221,36 @@ def _normalize_sources_or_exit(raw: str | None) -> tuple[str, ...] | None:
     # family: reject with a diagnostic; ``None`` still means "default/all".
     if raw is None:
         return None
-    normalized = normalize_sources(raw)
+    try:
+        normalized = normalize_sources(raw)
+    except ValueError as exc:
+        # EV5669-3: a URI/OID-form name is refused by normalize_sources;
+        # as a clean line, not the traceback every bulk command showed.
+        raise SystemExit(f"Error: {exc}") from exc
     if not normalized:
         raise SystemExit(
             "--sources must contain at least one non-empty vocabulary name "
             "(e.g. SNOMEDCT_US), got no usable entries."
         )
     return normalized
+
+
+def _check_mapping_targets(
+    engine: LocalDuckDBEngine, target_sources: tuple[str, ...],
+) -> None:
+    """Refuse a target the mapping would refuse, as one ``Error:`` line.
+
+    EV5669-3 (MEDIUM): ``run_mapping`` already turns the service's and the
+    engine's ValueError into a clean message (QC-022/QC-027); the two bulk
+    commands pulled the first row instead and showed the traceback, after
+    ``bulk map`` had created its output file. The engine's own rule
+    (``require_target_sources_present``) runs here, before any artifact
+    exists (QC-377).
+    """
+    try:
+        engine.require_target_sources_present(target_sources)
+    except ValueError as exc:
+        raise SystemExit(f"Error: {exc}") from exc
 
 
 def run_patient_friendly_conceptmap(args: argparse.Namespace) -> int:
@@ -1395,6 +1419,8 @@ def run_mapping_conceptmap(args: argparse.Namespace) -> int:
             )
             progress.print(f"prepared cache in {time.perf_counter() - start:.2f}s")
 
+        _check_mapping_targets(engine, target_sources)
+
         codes = iter_source_codes(
             con,
             sources,
@@ -1477,6 +1503,7 @@ def run_bulk_mapping(args: argparse.Namespace) -> int:
         cache_sources=(*sources, *target_sources),
         command="bulk map",
         allow_resume=False,
+        preflight=lambda engine: _check_mapping_targets(engine, target_sources),
         row_factory=lambda codes, engine: iter_mapping_bulk(
             codes,
             engine=engine,
@@ -2583,6 +2610,7 @@ def _run_bulk_record_export(
     allow_resume: bool,
     metadata: dict[str, object] | None = None,
     max_depth_limit: int | None = None,
+    preflight: Callable[[LocalDuckDBEngine], None] | None = None,
 ) -> int:
     try:
         import duckdb
@@ -2658,6 +2686,11 @@ def _run_bulk_record_export(
             start = time.perf_counter()
             engine.prepare_cache(cache_sources, create_indexes=args.cache_indexes)
             progress.print(f"prepared cache in {time.perf_counter() - start:.2f}s")
+
+        # EV5669-3: a caller whose rows refuse some inputs checks them here,
+        # after the engine exists and before any output or checkpoint file.
+        if preflight is not None:
+            preflight(engine)
 
         codes = iter_source_codes(
             con,

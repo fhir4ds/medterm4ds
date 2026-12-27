@@ -18,6 +18,28 @@ class _MappingOps:
     instantiated on its own.
     """
 
+    def require_target_sources_present(self, target_sources: Sequence[str]) -> None:
+        """Raise ValueError unless at least one target source is in this database.
+
+        QC-414 (MEDIUM): an unknown-SAB target (e.g. 'BOGUS') previously
+        returned [] — indistinguishable from 'code has no mapping' — while
+        the input 'sources' side rejects the same value. Reject only when
+        NO requested target exists in any mapping-relevant table: candidate
+        lists (FHIR $translate all-targets, smart cross-reference defaults)
+        legitimately over-include sources a given database may not carry.
+
+        ``get_code_mappings`` applies this rule, and a caller that creates
+        artifacts before mapping (the CLI bulk commands, EV5669-3) applies
+        the same method first, so the rule has one definition.
+        """
+        target_sources = _dedupe(target_sources)
+        known = self._known_mapping_sources()
+        if known is not None and not any(t in known for t in target_sources):
+            raise ValueError(
+                "target source(s) not found in this database: "
+                + ", ".join(repr(t) for t in target_sources)
+            )
+
     def _known_mapping_sources(self) -> set[str] | None:
         """Sources present in any mapping-relevant table (QC-414).
 
@@ -78,19 +100,8 @@ class _MappingOps:
             raise ValueError("max_depth must be non-negative")
 
         ordered = [CodeRef(source=code.source, code=code.code) for code in codes]
+        self.require_target_sources_present(target_sources)
         target_sources = _dedupe(target_sources)
-        # QC-414 (MEDIUM): an unknown-SAB target (e.g. 'BOGUS') previously
-        # returned [] — indistinguishable from 'code has no mapping' — while
-        # the input 'sources' side rejects the same value. Reject only when
-        # NO requested target exists in any mapping-relevant table: candidate
-        # lists (FHIR $translate all-targets, smart cross-reference defaults)
-        # legitimately over-include sources a given database may not carry.
-        known = self._known_mapping_sources()
-        if known is not None and not any(t in known for t in target_sources):
-            raise ValueError(
-                "target source(s) not found in this database: "
-                + ", ".join(repr(t) for t in target_sources)
-            )
         if (
             not include_target_ancestors
             and not include_target_descendants
