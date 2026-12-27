@@ -69,6 +69,11 @@ def terminology_search(
     query_field: str = "query",
 ) -> dict[str, Any]:
     """Search domain terminology sources and return structured rows."""
+    if isinstance(sources, (str, bytes)) or not isinstance(sources, Sequence):
+        raise TypeError(
+            f"sources must be a sequence of vocabulary names "
+            f"(e.g. ('ICD10CM', 'SNOMEDCT_US')), got {type(sources).__name__}"
+        )
     normalized_sources = tuple(dict.fromkeys(normalize_source(source) for source in sources))
     rows = search_names(
         query,
@@ -452,7 +457,12 @@ def cross_reference(
     mode = _require_str("mode", mode)
     # EV5657-3 (EV08-SKEPTIC-1): a str is a Sequence, so a bare
     # to_sources='RXNORM' was read as ['R', 'X', 'N', 'O', 'M'].
-    if isinstance(to_sources, (str, bytes)):
+    if to_sources is not None and (
+        isinstance(to_sources, (str, bytes)) or not isinstance(to_sources, Sequence)
+    ):
+        # EV5657-3 for a bare string; EV5690-6: a number, a bool or None
+        # other than the default reached ``tuple(to_sources)`` and came
+        # back as "'int' object is not iterable".
         raise TypeError(
             "to_sources must be a sequence of vocabulary names "
             f"(e.g. ['RXNORM']), got {type(to_sources).__name__}"

@@ -235,3 +235,42 @@ def test_code_ttys_keeps_the_pair_forms_ev5690_5():
 
     get_code_ttys([CodeRef("RXNORM", "1"), ("RXNORM", "2"), ["RXNORM", "3"]], engine=Recorder())
     assert [ref.code for ref in seen] == ["1", "2", "3"]
+
+
+# ---------------------------------------------------------------------------
+# EV5690-6 (LOW) — a sources argument that is not a sequence is named
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value", [42, True, 1.5])  # None selects the defaults
+def test_cross_reference_names_a_non_sequence_to_sources_ev5690_6(value):
+    from medterm4ds.domains import terminology
+
+    with pytest.raises(TypeError, match="to_sources must be a sequence of vocabulary names"):
+        # the engine must be present for the source: a stats probe is all it is asked
+        class StatsOnly:
+            def get_source_stats(self, sources=None): return []
+            def present_sources(self, sources): return {"ICD10CM"}
+
+        terminology.cross_reference("E11.9", "ICD10CM", engine=StatsOnly(), to_sources=value)
+
+
+def test_cross_reference_keeps_the_default_targets_ev5690_6():
+    from medterm4ds.domains import terminology
+
+    class PresenceProbe:
+        """None is "the defaults", so the argument check must let it through
+        to the engine, which is as far as this probe goes."""
+
+        def present_sources(self, sources):
+            raise RuntimeError("the engine was reached")
+
+    with pytest.raises(RuntimeError, match="the engine was reached"):
+        terminology.cross_reference("E11.9", "ICD10CM", engine=PresenceProbe(), to_sources=None)
+
+
+@pytest.mark.parametrize("value", [42, "ICD10CM", None])
+def test_terminology_search_names_a_non_sequence_sources_ev5690_6(value):
+    from medterm4ds.domains import terminology
+
+    with pytest.raises(TypeError, match="sources must be a sequence of vocabulary names"):
+        terminology.terminology_search("diabetes", engine=_EngineNeverReached(), sources=value)
