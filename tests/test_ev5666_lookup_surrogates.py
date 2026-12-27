@@ -119,3 +119,52 @@ def test_lookup_none_is_a_named_type_error_ev5666_3():
         _code_refs_from_args(None, None)
     with pytest.raises(TypeError, match="must be a source string"):
         _code_refs_from_args(None, DM)
+
+
+# ---------------------------------------------------------------------------
+# EV5666-A1 / CR6-007 — one isolation rule, one WARNING per batch
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["active_only", "historical", "resolve_current"])
+def test_a_bad_batch_element_logs_the_isolation_warning_once_cr6007(db_path, mode, caplog):
+    """The rule lived in ``get_code_infos`` and again in
+    ``resolution._validated_refs``; lookup ran both and logged twice."""
+    import logging
+
+    engine = _slim_engine(db_path)
+    try:
+        with caplog.at_level(logging.WARNING, logger="medterm4ds"):
+            get_code_infos([(S, DM), (S, ""), ("RXNORM", "6809")], engine=engine, resolve_mode=mode)
+    finally:
+        engine.con.close()
+    warnings = [r for r in caplog.records if "batch elements invalid" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "1/3" in warnings[0].getMessage()
+    assert warnings[0].name == "medterm4ds.services.resolution"
+
+
+def test_resolve_codes_logs_the_isolation_warning_once_cr6007(db_path, caplog):
+    import logging
+
+    from medterm4ds.services.resolution import resolve_codes
+
+    engine = _slim_engine(db_path)
+    try:
+        with caplog.at_level(logging.WARNING, logger="medterm4ds"):
+            rows = resolve_codes([(S, DM), (S, ""), ("RXNORM", "6809")], engine=engine)
+    finally:
+        engine.con.close()
+    assert [row.status for row in rows] == ["active", "not_found", "active"]
+    assert len([r for r in caplog.records if "batch elements invalid" in r.getMessage()]) == 1
+
+
+def test_isolate_invalid_refs_is_the_one_rule_cr6007():
+    from medterm4ds.core.models import CodeRef
+    from medterm4ds.services.resolution import isolate_invalid_refs
+
+    kept, count, first = isolate_invalid_refs(
+        [CodeRef(S, DM), CodeRef(S, ""), CodeRef("RXNORM", "6809")], caller="probe"
+    )
+    assert count == 1
+    assert (first.source, first.code) == (S, "")
+    assert [(ref.source, ref.code) for ref in kept] == [(S, DM), (S, ""), ("RXNORM", "6809")]

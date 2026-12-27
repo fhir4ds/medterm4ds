@@ -5,13 +5,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from medterm4ds.core.models import CodeInfo, CodeRef
-from medterm4ds.core.normalize import validate_code_nonempty, validate_source_sab
 from medterm4ds.engines.base import LookupEngine
 from medterm4ds.services.prepared_primitives import (
     group_codes_by_source,
     preferred_atom_lookup,
 )
-from medterm4ds.services.resolution import bindable_source, effective_code_refs
+from medterm4ds.services.resolution import effective_code_refs
 
 
 def get_code_infos(
@@ -43,45 +42,11 @@ def get_code_infos(
     # here and returned success-shaped null data. Guard at the service
     # boundary so every surface inherits identical diagnostics (helpers in
     # core.normalize are the single source of truth for the messages).
-    # QC01-001: in BATCH inputs, isolate the bad element instead of
-    # rejecting the whole call — the FHIR batch surface gives every entry
-    # its own outcome (§3.7), and a 1000-row batch must not die on row 501.
-    # Invalid elements become empty-code refs (not-found rows) with a
-    # WARNING naming the first offender; single-code calls keep the hard
-    # ValueError (programming-error signal).
-    if len(normalized) == 1:
-        validate_source_sab(normalized[0].source)
-        validate_code_nonempty(str(normalized[0].code))
-    else:
-        def _is_invalid(ref: CodeRef) -> bool:
-            try:
-                validate_source_sab(ref.source)
-                validate_code_nonempty(str(ref.code))
-            except ValueError:
-                return True
-            return False
-
-        invalid_count = 0
-        first_invalid: CodeRef | None = None
-        kept: list[CodeRef] = []
-        for ref in normalized:
-            if _is_invalid(ref):
-                invalid_count += 1
-                if first_invalid is None:
-                    first_invalid = ref
-                kept.append(CodeRef(source=bindable_source(ref.source), code=""))
-            else:
-                kept.append(ref)
-        if invalid_count:
-            import logging
-
-            logging.getLogger(__name__).warning(
-                "get_code_infos: %d/%d batch elements invalid and returned "
-                "as not-found rows (first: source=%r code=%r)",
-                invalid_count, len(normalized),
-                first_invalid.source, first_invalid.code,
-            )
-            normalized = kept
+    # QC01-001 / EV5666-A1: the single-vs-batch isolation rule (a hard
+    # ValueError for one ref; a not-found row and one WARNING per batch)
+    # is ``resolution.isolate_invalid_refs``, run by ``effective_code_refs``
+    # for every service that resolves a batch. ``effective`` carries its
+    # answer, so the rows below read that list, not the caller's.
     effective, resolutions = effective_code_refs(
         normalized,
         engine=engine,
@@ -98,7 +63,7 @@ def get_code_infos(
     infos = engine.get_code_infos(effective)
     out: list[CodeInfo | None] = []
     tty_fixups: list[tuple[int, CodeRef]] = []
-    for ref, info, resolution in zip(normalized, infos, resolutions, strict=True):
+    for ref, info, resolution in zip(effective, infos, resolutions, strict=True):
         if resolution is None or resolution.status == "not_found":
             out.append(info)
             continue
