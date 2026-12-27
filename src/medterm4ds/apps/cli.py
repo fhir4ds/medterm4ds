@@ -1211,6 +1211,12 @@ def _validate_cli_max_depth(
         )
 
 
+_NO_USABLE_SOURCES_MESSAGE = (
+    "{flag} must contain at least one non-empty vocabulary name "
+    "(e.g. SNOMEDCT_US), got no usable entries."
+)
+
+
 def _normalize_sources_or_exit(
     raw: str | None, *, flag: str = "--sources",
 ) -> tuple[str, ...] | None:
@@ -1231,10 +1237,7 @@ def _normalize_sources_or_exit(
         # as a clean line, not the traceback every bulk command showed.
         raise SystemExit(f"Error: {exc}") from exc
     if not normalized:
-        raise SystemExit(
-            f"{flag} must contain at least one non-empty vocabulary name "
-            "(e.g. SNOMEDCT_US), got no usable entries."
-        )
+        raise SystemExit(_NO_USABLE_SOURCES_MESSAGE.format(flag=flag))
     return normalized
 
 
@@ -2053,11 +2056,26 @@ def run_text_search(args: argparse.Namespace) -> int:
                 except Exception:
                     pass
                 con = None
+    # EV5681-5: ``--sources`` is a list of names; a comma is the separator
+    # the other commands accept in one value (``--sources RXNORM,SNOMEDCT_US``
+    # on ``lookup``), so it is one here too. Blank parts are dropped; a
+    # value with no usable name is refused like ``_normalize_sources_or_exit``
+    # does for every other command (`,` or `,,,` answered 0 rows, rc 0).
+    sources: list[str] | None = None
+    if args.sources is not None:
+        sources = [
+            part.strip()
+            for name in args.sources
+            for part in name.split(",")
+            if part.strip()
+        ]
+        if not sources:
+            raise SystemExit(_NO_USABLE_SOURCES_MESSAGE.format(flag="--sources"))
     try:
         results = search_service(
             args.query,
             mode=args.mode,
-            sources=args.sources,
+            sources=sources,
             count=args.limit,
             result_types=result_types,
             engine=engine,

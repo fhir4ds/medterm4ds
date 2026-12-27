@@ -201,3 +201,36 @@ class TestSemanticLadderBound:
         s._ensure_semantic = lambda: s._semantic_engine  # type: ignore[method-assign]
         got = s._semantic_impl("q", ["medication"], sources=["SNOMEDCT_US"], count=5)
         assert [r.code for r in got] == [f"S{i}" for i in range(5)]
+
+
+class TestCliSourcesSeparator:
+    """EV5681-5: ``search --sources`` takes comma-separated names like the
+    other commands; a value with no usable name is refused (`,` answered
+    0 rows with rc 0, and ``RXNORM,`` was read as one unknown name)."""
+
+    @pytest.mark.parametrize("value", [[","], [",,"], ["", ","], [" , "]])
+    def test_separator_only_is_refused(self, value, capsys) -> None:
+        from medterm4ds.apps.cli import main
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(["search", "insulin", "--mode", "lexical", "--sources"] + value)
+        assert "--sources must contain at least one non-empty vocabulary name" in str(exc_info.value.code)
+
+    def test_names_are_split_on_commas(self, monkeypatch, capsys) -> None:
+        from medterm4ds.apps import cli
+        from medterm4ds.services import search as search_mod
+
+        seen: dict = {}
+
+        def _fake(query, **kwargs):
+            seen.update(kwargs)
+            return []
+
+        monkeypatch.setattr(search_mod, "search", _fake)
+        rc = cli.main([
+            "search", "insulin", "--mode", "lexical", "--limit", "3",
+            "--sources", "RXNORM,", "SNOMEDCT_US",
+        ])
+        assert rc in (0, None)
+        assert seen["sources"] == ["RXNORM", "SNOMEDCT_US"]
+        assert seen["count"] == 3
