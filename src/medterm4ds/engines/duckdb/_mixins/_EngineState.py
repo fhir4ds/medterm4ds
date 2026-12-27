@@ -75,6 +75,8 @@ class _EngineState:
         self._active_source_code_cache: dict[str, set[str]] = {}
         # Per-source walk_edges coverage memo (QC-402). Keyed by source name.
         self._walk_edges_source_cache: dict[str, bool] = {}
+        # Sources whose optimize raw-mrrel fallback (CR6-001) was warned of.
+        self._optimize_raw_fallback_warned: set[str] = set()
         # Per-source answer of the raw hierarchy probe (see
         # _raw_hierarchy_rows_exist). Keyed by the normalized source name.
         self._raw_hierarchy_cache: dict[str, bool] = {}

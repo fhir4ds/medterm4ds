@@ -328,6 +328,24 @@ class _MappingOps:
             return output
 
         if _is_isa_relationship(relationship):
+            # EV5687-A1 / CR6-001: this is the raw mrrel fallback the QC-402
+            # gate chose. On a database prepared before EV5672-1 it is every
+            # ICD10 / ICD9CM is-a request, and the optimize walk over the raw
+            # table costs minutes where walk_edges costs under a second
+            # (EV5687-A1: 161 s for three ICD10 codes, 592 s for one chapter
+            # node). The answer is right; the cost is not bounded on any
+            # surface, so the operator is told which source and what to run
+            # (once per source; the walk calls here several times a request).
+            if source not in self._optimize_raw_fallback_warned:
+                self._optimize_raw_fallback_warned.add(source)
+                logger.warning(
+                    "optimize: source %r has no rows in mt4ds.walk_edges — the "
+                    "is-a walk reads the raw mrrel table for this call; on ICD10 "
+                    "and ICD9CM that can take minutes per call. Run "
+                    "`medterm4ds data prepare-derived --db <db>` to build the "
+                    "walk table for this source.",
+                    source,
+                )
             source_join, source_target = _source_hierarchy_join_sql(
                 source,
                 "c.AUI",

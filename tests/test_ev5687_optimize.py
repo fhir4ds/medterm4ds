@@ -252,6 +252,60 @@ class TestEv5687SourceAbsentFromWalkEdges:
             con.close()
 
 
+class TestCr6001RawFallbackWarning:
+    def test_the_raw_mrrel_fallback_names_the_source_and_the_rebuild(self, caplog):
+        """CR6-001 / EV5687-A1: the fallback is correct but costs minutes on
+        ICD10 / ICD9CM; the call logs one WARNING naming the source and
+        ``data prepare-derived``."""
+        import logging
+
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("CREATE SCHEMA mt4ds")
+            con.execute(
+                "CREATE TABLE mt4ds.walk_edges (source VARCHAR, from_code VARCHAR, from_aui VARCHAR, "
+                "from_cui VARCHAR, from_tty VARCHAR, to_code VARCHAR, to_aui VARCHAR, to_cui VARCHAR, "
+                "to_tty VARCHAR, relationship VARCHAR, direction VARCHAR, edge_source VARCHAR)"
+            )
+            con.execute("INSERT INTO mt4ds.walk_edges VALUES "
+                        "('SNOMEDCT_US', '44054006', 'a1', 'c1', 'PT', '73211009', 'a0', 'c0', 'PT', 'isa', 'parent', 'x')")
+            con.execute(
+                "CREATE TABLE mrconso (CODE VARCHAR, TTY VARCHAR, STR VARCHAR, AUI VARCHAR, "
+                "SUPPRESS VARCHAR, SAB VARCHAR, CUI VARCHAR)"
+            )
+            con.executemany(
+                "INSERT INTO mrconso VALUES (?, 'PT', 'n', ?, 'N', ?, 'c')",
+                [("A19", "AA19", S), ("A19.0", "AA190", S), ("A19.9", "AA199", S)],
+            )
+            con.execute("CREATE TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
+            con.executemany(
+                "INSERT INTO mrrel VALUES (?, 'AA19', NULL, 'PAR')", [("AA190",), ("AA199",)]
+            )
+            engine = LocalDuckDBEngine(con)
+            with caplog.at_level(logging.WARNING, logger="medterm4ds"):
+                engine.optimize_codes([CodeRef(S, "A19.0"), CodeRef(S, "A19.9")])
+            fallback = [r for r in caplog.records if "walk_edges" in r.getMessage() and "optimize" in r.getMessage()]
+            assert len(fallback) == 1
+            message = fallback[0].getMessage()
+            assert repr(S) in message
+            assert "raw mrrel" in message
+            assert "data prepare-derived" in message
+        finally:
+            con.close()
+
+    def test_a_covered_source_logs_no_fallback_warning(self, caplog):
+        import logging
+
+        con = duckdb.connect(":memory:")
+        try:
+            engine = _build(con)
+            with caplog.at_level(logging.WARNING, logger="medterm4ds"):
+                engine.optimize_codes([CodeRef(S, "A1"), CodeRef(S, "A2")])
+            assert not [r for r in caplog.records if "raw mrrel" in r.getMessage()]
+        finally:
+            con.close()
+
+
 class TestEv5689McpRuleFormatConflict:
     def test_two_different_rule_formats_in_one_call_are_refused(self, tmp_path):
         """EV5689-1 (LOW): the QC-430 alias (output_format='flat') silently
