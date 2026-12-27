@@ -22,8 +22,8 @@ CONCEPT = {"resourceType": "Parameters", "parameter": [
     {"name": "concept", "valueCoding": {"system": SNOMED, "code": "73211009"}}]}
 
 
-@pytest.fixture
-def client(tmp_path):
+def fhir_client(tmp_path):
+    """A TestClient over the minimal FHIR fixture database (QC-10 loop files)."""
     from starlette.testclient import TestClient
 
     from medterm4ds.apps.fhir_api import FhirApiSettings, create_fhir_app
@@ -34,7 +34,12 @@ def client(tmp_path):
         db_path=db_path, memory_profile="low",
         search_index_dir=str(tmp_path / "nonexistent"), prepare_cache=False,
     ))
-    with TestClient(app) as c:
+    return TestClient(app)
+
+
+@pytest.fixture
+def client(tmp_path):
+    with fhir_client(tmp_path) as c:
         yield c
 
 
