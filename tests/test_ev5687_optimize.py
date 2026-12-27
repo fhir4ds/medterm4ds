@@ -1,0 +1,141 @@
+"""QC-08 optimize (EV5687 SKEPTIC): the optimizer's is-a walk and the input
+boundary.
+
+Every test builds its own synthetic DuckDB; none touches the production
+database.
+"""
+
+from __future__ import annotations
+
+import duckdb
+import pytest
+
+from medterm4ds.core.models import CodeRef
+from medterm4ds.engines.duckdb import LocalDuckDBEngine
+from medterm4ds.services.optimize import optimize_codes
+
+S = "ICD10CM"
+
+
+def _build(con: duckdb.DuckDBPyConnection, *, best_atoms: bool = True) -> LocalDuckDBEngine:
+    con.execute("CREATE SCHEMA mt4ds")
+    con.execute(
+        "CREATE TABLE mt4ds.walk_edges (source VARCHAR, from_code VARCHAR, from_aui VARCHAR, "
+        "from_cui VARCHAR, from_tty VARCHAR, to_code VARCHAR, to_aui VARCHAR, to_cui VARCHAR, "
+        "to_tty VARCHAR, relationship VARCHAR, direction VARCHAR, edge_source VARCHAR)"
+    )
+    # P has three children: A1, A2 (active) and R3 (retired); the retired
+    # RP has two retired children R4, R5 and hangs under P.
+    con.executemany(
+        "INSERT INTO mt4ds.walk_edges VALUES (?, ?, 'a', 'c', 'PT', ?, 'a', 'c', 'PT', 'isa', 'parent', 'x')",
+        [
+            (S, "A1", "P"),
+            (S, "A2", "P"),
+            (S, "R3", "P"),
+            (S, "RP", "P"),
+            (S, "R4", "RP"),
+            (S, "R5", "RP"),
+        ],
+    )
+    if best_atoms:
+        _best_atoms(con)
+    return LocalDuckDBEngine(con)
+
+
+def _best_atoms(con: duckdb.DuckDBPyConnection) -> None:
+    con.execute(
+        "CREATE TABLE mt4ds.best_atoms (source VARCHAR, code VARCHAR, aui VARCHAR, cui VARCHAR, "
+        "tty VARCHAR, name VARCHAR, suppress VARCHAR, is_active BOOLEAN, rank INTEGER)"
+    )
+    con.executemany(
+        "INSERT INTO mt4ds.best_atoms VALUES (?, ?, 'a', 'c', 'PT', 'n', ?, ?, 1)",
+        [
+            (S, "P", "N", True),
+            (S, "A1", "N", True),
+            (S, "A2", "N", True),
+            (S, "R3", "O", False),
+            (S, "RP", "O", False),
+            (S, "R4", "O", False),
+            (S, "R5", "O", False),
+        ],
+    )
+
+
+class TestEv5687RetiredConceptsInOptimize:
+    def test_a_retired_child_is_not_an_exclusion(self):
+        con = duckdb.connect(":memory:")
+        try:
+            engine = _build(con)
+            result = engine.optimize_codes([CodeRef(S, "A1"), CodeRef(S, "A2")])
+            # The is-a expansion of P (the hierarchy walk, active only) is
+            # exactly {A1, A2}: nothing to exclude.
+            assert [(r.include.code, [c.code for c in r.exclude]) for r in result.rules] == [("P", [])]
+            assert result.original_count == 2
+        finally:
+            con.close()
+
+    def test_retired_leaves_are_not_rolled_into_a_retired_include(self):
+        con = duckdb.connect(":memory:")
+        try:
+            engine = _build(con)
+            # R4, R5 have no active atom: reported, and kept as their own
+            # rules. The optimizer must not introduce RP, a retired code the
+            # caller never sent, as the include of a rule.
+            result = engine.optimize_codes([CodeRef(S, "R4"), CodeRef(S, "R5")])
+            assert sorted(r.include.code for r in result.rules) == ["R4", "R5"]
+            assert all(not r.exclude for r in result.rules)
+        finally:
+            con.close()
+
+    def test_covered_codes_hold_active_concepts_only(self):
+        con = duckdb.connect(":memory:")
+        try:
+            engine = _build(con)
+            # An input of P's children including the retired RP: pre-fix the
+            # walk widened RP to its retired children R4/R5 as covered leaves.
+            result = engine.optimize_codes(
+                [CodeRef(S, c) for c in ("A1", "A2", "RP")], include_codes=True
+            )
+            covered = {c.code for r in result.rules for c in r.covered_codes}
+            assert covered == {"A1", "A2", "RP"}
+            assert all(r.include.code != "RP" or [c.code for c in r.covered_codes] == ["RP"] for r in result.rules)
+        finally:
+            con.close()
+
+    def test_the_walk_predicate_follows_the_best_atoms_gate(self):
+        """A database that cannot judge activity (no ``best_atoms``) keeps
+        the unpruned read: the hierarchy walk's own gate (QC-402)."""
+        con = duckdb.connect(":memory:")
+        try:
+            engine = _build(con, best_atoms=False)
+            def walk() -> set[str]:
+                return engine._direct_related_code_map(S, ["P"], relationship="isa", upward=False)["P"]
+            assert walk() == {"A1", "A2", "R3", "RP"}
+            _best_atoms(con)
+            engine._invalidate_table_exists_cache()
+            assert walk() == {"A1", "A2"}
+        finally:
+            con.close()
+
+
+class TestEv5687EmptyRelationship:
+    @pytest.fixture
+    def engine(self):
+        con = duckdb.connect(":memory:")
+        try:
+            yield _build(con)
+        finally:
+            con.close()
+
+    def test_an_explicitly_empty_relationship_is_refused(self, engine):
+        """An explicitly supplied empty value never silently adopts the
+        default (QC-378/387/389/395): ``relationship=""`` answered ``isa``."""
+        with pytest.raises(ValueError, match="relationship"):
+            engine.optimize_codes([CodeRef(S, "A1")], relationship="")
+
+    def test_none_keeps_the_default(self, engine):
+        assert engine.optimize_codes([CodeRef(S, "A1")], relationship=None).relationship == "isa"
+
+    def test_the_service_passes_the_empty_value_through(self, engine):
+        with pytest.raises(ValueError, match="relationship"):
+            optimize_codes([CodeRef(S, "A1")], engine=engine, relationship="")

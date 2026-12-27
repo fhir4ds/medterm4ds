@@ -48,6 +48,14 @@ class _OptimizeOps:
                 "relationship must be a string or None, got "
                 f"{type(relationship).__name__} ({relationship!r})"
             )
+        # EV5687-2 (LOW): an explicitly empty value never adopts the default
+        # (QC-378/387/389/395); `relationship=""` answered `isa` on every
+        # surface. None keeps the default.
+        if relationship is not None and not relationship.strip():
+            raise ValueError(
+                "relationship must be a non-empty UMLS relationship or None "
+                f"(the default), got {relationship!r}"
+            )
         # EV5654-3 (MEDIUM): an empty code list returned a success payload
         # with source='' on the facade and REST while MCP raised. An empty
         # valueset is not an invocation, on any surface.
