@@ -75,15 +75,26 @@ def get_source_code_relations(
         upward=upward,
     )
 
-    # include_retired=True: skip the SUPPRESS='N' pruning on the seed and on
-    # every walked target (retired/editorial-suppressed concepts join the walk).
-    _seed_suppress = "" if include_retired else "AND c.SUPPRESS = 'N'"
-    _target_suppress = "" if include_retired else "AND t.SUPPRESS = 'N'"
+    # include_retired=True: skip the pruning on the seed and on every walked
+    # target (retired/editorial-suppressed concepts join the walk).
+    #
+    # EV5673-1 (MEDIUM): "active" is a property of the CODE, not of the atom
+    # the edge happens to attach to. UMLS hangs part of the ICD-10 (WHO)
+    # hierarchy on a suppressed atom (TTY PS/HS) of an otherwise active code;
+    # 963 active codes had no parent in the default walk although lookup
+    # served them and the parent code was active. A code is active when any
+    # of its atoms is; a code whose every atom is suppressed stays retired.
+    _seed_suppress = "" if include_retired else "AND c.CODE IN (SELECT code FROM active)"
+    _target_suppress = "" if include_retired else "AND t.CODE IN (SELECT code FROM active)"
 
     with engine._temp_code_ordinals(code_ordinals) as temp:
         rows = engine.con.execute(
             f"""
             WITH RECURSIVE
+            active AS (
+                SELECT DISTINCT CODE AS code FROM mrconso
+                WHERE SAB = ? AND SUPPRESS = 'N'
+            ),
             base AS (
                 SELECT i.ordinal, i.code AS source_code, c.STR AS source_name,
                        c.CUI AS source_cui, c.AUI AS source_aui,
@@ -170,7 +181,7 @@ def get_source_code_relations(
             WHERE rn = 1
             ORDER BY ordinal, depth, target_code, target_aui
             """,
-            [source, source, max_depth, source],
+            [source, source, source, max_depth, source],
         ).fetchall()
 
     relations = [
@@ -269,13 +280,25 @@ def get_source_code_relations_prepared(
         # whose TARGET atom is suppressed, so paths through retired concepts
         # are cut exactly like the raw path.
         # ``include_retired=True`` disables both checks (seed + targets).
-        _seed_active = "" if include_retired else "AND b.is_active = true"
+        #
+        # EV5673-1 (MEDIUM): active-ness is judged on the CODE (any active
+        # atom of it), as the raw path does, not on the atom an edge happens
+        # to attach to; see get_source_code_relations.
+        _seed_active = (
+            ""
+            if include_retired
+            else (
+                "AND EXISTS (SELECT 1 FROM mt4ds.best_atoms bc "
+                "WHERE bc.source = b.source AND bc.code = b.code "
+                "AND bc.is_active = true)"
+            )
+        )
         _active_target = (
             "true"
             if include_retired
             else (
                 "EXISTS (SELECT 1 FROM mt4ds.best_atoms ba "
-                "WHERE ba.source = e.source AND ba.aui = {aui} "
+                "WHERE ba.source = e.source AND ba.code = {code} "
                 "AND ba.is_active = true)"
             )
         )
@@ -309,7 +332,7 @@ def get_source_code_relations_prepared(
                   ON e.source = ?
                  AND e.direction = 'parent'
                  AND {first_join}
-                 AND {_active_target.format(aui=target_aui)}
+                 AND {_active_target.format(code=target_code)}
 
                 -- UNION (distinct) over path-free rows: the raw path's
                 -- note above (EV5672-2). Measured on SNOMED CT Concept at
@@ -329,7 +352,7 @@ def get_source_code_relations_prepared(
                   ON e.source = ?
                  AND e.direction = 'parent'
                  AND {recursive_join}
-                 AND {_active_target.format(aui=target_aui)}
+                 AND {_active_target.format(code=target_code)}
                 WHERE w.depth < ?
             ),
             ranked AS (
