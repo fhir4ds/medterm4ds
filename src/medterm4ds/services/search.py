@@ -366,6 +366,12 @@ MAX_QUERY_CHARS = 1000
 # from here so the surfaces cannot drift apart again.
 MAX_SEARCH_COUNT = 200
 
+# Raw rows the semantic fetch may grow to under a source filter before it
+# answers short (``SearchService._semantic_impl``). The filter is applied
+# after the FAISS search, so a vocabulary that shares a category index with
+# larger vocabularies needs a deeper pool for its page.
+SOURCE_FILTER_FETCH_CAP = 2000
+
 # Where ``SearchService._ancestor_fallback`` takes its ancestor rows.
 ANCESTOR_FALLBACK_MODES = ("auto", "prepared", "off")
 # ``prepared``: on ``lookup.duckdb`` (no index on ``mrconso``) ``auto`` costs
@@ -1088,6 +1094,12 @@ def _query_tokens(query: str) -> list[str]:
 # ASCII letter runs of >= 3 chars — the shape of every posting key in the
 # pre-built BM25 indexes (build tokenizer was ``[a-zA-Z]{3,}``).
 _LETTER_RUN_RE = re.compile(r"[a-z]{3,}")
+
+
+def _source_of_rid(rid: int, rid_to_system: list) -> str:
+    """The result ``source`` of an index row (the BM25 loader's spelling)."""
+    sys_name = (rid_to_system[rid] if rid < len(rid_to_system) else "").upper()
+    return _SYSTEM_LABELS_REVERSE.get(sys_name, sys_name)
 
 
 def _posting_candidates(token: str, postings: dict) -> list[str]:
@@ -2911,7 +2923,34 @@ class SearchService:
     ) -> list[SearchResult]:
         """``lexical`` for an already-resolved category list and an
         unbounded ``count``: hybrid and the canonical fallback over-fetch
-        through here with several times the page size."""
+        through here with several times the page size.
+
+        Under a source filter the rows of the other vocabularies are
+        taken out of the ranking BEFORE the page is cut (EV5681-1): the
+        category indexes are shared (ICD-10-CM and SNOMED CT in
+        ``condition``), and a fixed ``max(count * 3, 10)`` pool answered a
+        short page whenever the vocabulary sat behind enough rows of the
+        other vocabularies ('diabetes' in ICD-10-CM, count=5: 2 of 20
+        rows). The semantic mode cannot filter inside the index and grows
+        its fetch instead (``_semantic_impl``); here the filter is free.
+        """
+        allowed = expand_source_aliases(sources) if sources else None
+        return self._filter_by_source(
+            self._lexical_fetch(query, categories, count, allowed), sources
+        )[:count]
+
+    def _lexical_fetch(
+        self,
+        query: str,
+        categories: list[str],
+        fetch_count: int,
+        allowed: set[str] | None = None,
+    ) -> list[SearchResult]:
+        """Score ``fetch_count`` rows per category, sorted.
+
+        ``allowed`` restricts the ranking to these sources (the widened
+        source filter).
+        """
         self._ensure_bm25()
         if not categories:
             return []
@@ -2926,16 +2965,9 @@ class SearchService:
         _typed_by_lower: dict[str, str] = {}
         for typed in re.findall(r"[A-Za-z0-9]{2,}", _strip_accents(query)):
             _typed_by_lower.setdefault(typed.lower(), typed)
-        # QC-124: over-fetch per category when a source filter is set so the
-        # filter doesn't drop the top-N slice down to 0 cross-source hits
-        # (e.g., 'insulin' sources=['RXNORM'] count=1: the first RXNORM hit
-        # ranks #6 in the shared medication index behind 5 SNOMED entries).
-        # Mirrors the semantic (count*3) over-fetch with a floor of 10 — the
-        # measured first-cross-source rank for tight single-token queries.
-        fetch_count = max(count * 3, 10) if sources else count
-
         results: list[SearchResult] = []
         for category in categories:
+            rows_before = len(results)
             index = self._bm25_indexes.get(category)
             if index is None or not isinstance(index, dict) or "postings" not in index:
                 continue
@@ -3222,16 +3254,29 @@ class SearchService:
                     -item[1],
                 )
 
+            scored = scores.items()
+            if allowed is not None:
+                # EV5681-1: rows of a vocabulary outside the filter never
+                # enter the ranking, so the page is cut over the rows the
+                # caller will keep.
+                scored = [
+                    (rid, score) for rid, score in scored
+                    if _source_of_rid(rid, rid_to_system) in allowed
+                ]
             for rid, score in _sorted_lazy_surface_tiebreak(
-                scores.items(),
+                scored,
                 _cheap_key,
                 _row_rank,
-                fetch_count,
-            )[:fetch_count]:
+                # One row past the fetch, so the loop below stops at
+                # exactly the fetch (the helper returns at most ``count``
+                # rows plus the boundary ties).
+                fetch_count + 1,
+            ):
+                if len(results) - rows_before >= fetch_count:
+                    break
                 code = rid_to_code[rid] if rid < len(rid_to_code) else str(rid)
                 display = rid_to_friendly[rid] if rid < len(rid_to_friendly) else code
-                sys_name = (rid_to_system[rid] if rid < len(rid_to_system) else "").upper()
-                source = _SYSTEM_LABELS_REVERSE.get(sys_name, sys_name)
+                source = _source_of_rid(rid, rid_to_system)
                 normalized = min(score / idf_denom, 1.0)
                 row_exact = _row_exact(rid, display)
                 # Orphan-pass-only rows (no posting matched the query)
@@ -3264,7 +3309,7 @@ class SearchService:
                 r.code,
             )
         )
-        return self._filter_by_source(results, sources)[:count]
+        return results
 
     def semantic(
         self,
@@ -3322,10 +3367,15 @@ class SearchService:
         # The start matters as much as the growth: the internal callers
         # pass an already-inflated count and need that many rows AFTER the
         # filter, and a first fetch of ``count`` lost two thirds of their
-        # candidates. Growth is bounded by MAX_SEARCH_COUNT or one
-        # tripling of that first fetch, whichever is larger (the engine
-        # caps each category at its index size); a bound at the first
-        # fetch itself would leave a starved page no room to grow.
+        # candidates. Growth is bounded by SOURCE_FILTER_FETCH_CAP or nine
+        # times the first fetch, whichever is larger (the engine caps each
+        # category at its index size); a bound at the first fetch itself
+        # would leave a starved page no room to grow. EV5681-4: the bound
+        # used to be MAX_SEARCH_COUNT (200) raw rows and still answered
+        # short where the vocabulary's first hit ranked near it ('HLD' in
+        # ICD-10-CM, count=5: 4 rows, the first ICD-10-CM hit at rank 92).
+        # The engine's cost is flat over this range (production 2026-12-9-1:
+        # 45 ms at top_k=200, 47 ms at 2000, 68 ms at 6000).
         # Without a source filter nothing is dropped, so one fetch of
         # ``count`` suffices.
         if not sources:
@@ -3333,7 +3383,7 @@ class SearchService:
                 engine.search(query, categories=categories, top_k=count),
                 query, sources, count,
             )
-        cap = max(MAX_SEARCH_COUNT, count * 9)
+        cap = max(SOURCE_FILTER_FETCH_CAP, count * 9)
         k = max(count * 3, 3)
         while True:
             raw = engine.search(query, categories=categories, top_k=k)
@@ -3440,13 +3490,21 @@ class SearchService:
         if not categories:
             return []
         self._ensure_bm25()
-        engine = self._ensure_semantic()
+        self._ensure_semantic()
 
         depth = max(HYBRID_CANDIDATE_DEPTH, count)
         bm25_results = self.lexical(
             query, sources=sources, count=depth, result_types=result_types
         )
-        sem_raw = engine.search(query, categories=categories, top_k=depth)
+        # EV5681-1: the semantic side goes through the same source-aware
+        # ladder as ``semantic()`` itself. A fixed ``top_k=depth`` fetch
+        # answered the filter from whatever the pool held, so a vocabulary
+        # crowded out of it lost its semantic evidence entirely and the
+        # fused page fell back to lexical-only rows, short of ``count``
+        # ('pneumonia' in ICD-10-PCS, count=20: 1 row where 20 exist).
+        sem_results = self._semantic_impl(
+            query, categories, sources=sources, count=depth
+        )
 
         # Per-system evidence keyed by (source, code). setdefault keeps
         # the FIRST (best-ranked) occurrence of a duplicate identity — a
@@ -3459,12 +3517,10 @@ class SearchService:
                 "category": r.category, "exact": r._exact_surface,
             })
         sem_ev: dict[tuple, dict] = {}
-        for rank, r in enumerate(sem_raw, start=1):
-            sys_name = r.get("system", "").upper()
-            source = _SYSTEM_LABELS_REVERSE.get(sys_name, sys_name)
-            sem_ev.setdefault((source, r["code"]), {
-                "rank": rank, "cos": float(r["score"]),
-                "display": r["display"], "category": r.get("category", ""),
+        for rank, r in enumerate(sem_results, start=1):
+            sem_ev.setdefault((r.source, r.code), {
+                "rank": rank, "cos": float(r.score),
+                "display": r.display, "category": r.category,
             })
 
         union = set(lex_ev) | set(sem_ev)

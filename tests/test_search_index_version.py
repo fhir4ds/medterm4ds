@@ -375,13 +375,16 @@ class TestSemanticSourceFilterMonotonic:
         got = s._semantic_impl("q", ["medication"], sources=None, count=2)
         assert seen_k == [2] and len(got) == 2
 
-    def test_growth_is_capped_at_max_search_count(self) -> None:
+    def test_growth_is_capped_at_the_fetch_cap(self) -> None:
         # The engine holds nothing from the target vocabulary: must stop
         # at the cap rather than loop, returning an honest empty list.
+        # EV5681-4: the cap is SOURCE_FILTER_FETCH_CAP (2000 raw rows; it
+        # was MAX_SEARCH_COUNT, which answered short where the vocabulary's
+        # first hit ranked near 200).
         s, seen_k = self._service(self._raw(1000, 0))
         got = s._semantic_impl("q", ["medication"], sources=["SNOMEDCT_US"], count=1)
         assert got == []
-        assert max(seen_k) <= search_mod.MAX_SEARCH_COUNT
+        assert max(seen_k) <= search_mod.SOURCE_FILTER_FETCH_CAP
 
     def test_stops_as_soon_as_the_index_is_exhausted(self) -> None:
         # Regression against inferring exhaustion from the row count: the
