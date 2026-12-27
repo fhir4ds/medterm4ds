@@ -26,6 +26,13 @@ class _PatientFriendlyOps:
     ) -> list[FriendlyNameResult]:
         if not codes:
             return []
+        # EV5675-1: the service validates ``max_depth`` for every shipped
+        # surface; a caller of the engine bypassed that rule.
+        from medterm4ds.services.patient_friendly import (
+            validate_patient_friendly_depth,
+        )
+
+        validate_patient_friendly_depth(max_depth)
 
         # Patient-friendly hierarchy policy:
         # - ICD/CPT/HCPCS-like sources walk their own hierarchy first and

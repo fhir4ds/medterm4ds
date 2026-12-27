@@ -23,16 +23,14 @@ _logger = logging.getLogger(__name__)
 MAX_PATIENT_FRIENDLY_DEPTH = 5
 
 
-def get_patient_friendly_names(
-    codes: Sequence[CodeRef | tuple[str, str]],
-    engine: PatientFriendlyEngine,
-    max_depth: int = 5,
-    resolve_mode: str = "active_only",
-) -> list[FriendlyNameResult]:
-    """Resolve patient-friendly names for one or many codes.
+def validate_patient_friendly_depth(max_depth: int) -> None:
+    """The one rule for ``max_depth``, for every boundary of the walk.
 
-    Tuple inputs use the medterm convention `(source, code)` — same as
-    ``CodeRef.from_pair``.
+    Called by this service (Python, REST, MCP, the CLI and the bulk
+    exporters reach the walk through it) and by the engine method itself
+    (EV5675-1: a caller of ``terms.engine`` bypassed the rule; ``True`` and
+    ``"3"`` were coerced, -1 read as 0 and 30 reached the walk the bound
+    exists for).
     """
     # QC-076/QC-077/QC-082 (MEDIUM): validate max_depth type BEFORE the
     # engine coerces it via int() — string values silently coerced, None
@@ -53,6 +51,20 @@ def get_patient_friendly_names(
             f"{MAX_PATIENT_FRIENDLY_DEPTH} for patient-friendly names, got "
             f"{max_depth}"
         )
+
+
+def get_patient_friendly_names(
+    codes: Sequence[CodeRef | tuple[str, str]],
+    engine: PatientFriendlyEngine,
+    max_depth: int = 5,
+    resolve_mode: str = "active_only",
+) -> list[FriendlyNameResult]:
+    """Resolve patient-friendly names for one or many codes.
+
+    Tuple inputs use the medterm convention ``(source, code)`` — same as
+    ``CodeRef.from_pair``.
+    """
+    validate_patient_friendly_depth(max_depth)
     # QC-075/QC-082 (MEDIUM): max_depth == 0 silently skipped the broader
     # walk (the hierarchy fallback). This is a valid use case, but
     # the silent degradation was the bug — surface a WARNING so the caller
