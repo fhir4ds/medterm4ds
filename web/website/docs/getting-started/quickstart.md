@@ -8,7 +8,8 @@ Install medterm4ds, connect to a UMLS DuckDB, and use the five core capabilities
 
 ```bash
 pip install medterm4ds              # core: lookup, hierarchy, mapping
-pip install medterm4ds[fhir]        # + FHIR server + intelligent search
+pip install medterm4ds[fhir]        # + FHIR server
+pip install medterm4ds[search]      # + intelligent search (BM25 + SapBERT)
 pip install medterm4ds[extraction]  # + text extraction (NER + ConText)
 pip install medterm4ds[all]         # everything
 ```

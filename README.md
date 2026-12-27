@@ -390,6 +390,7 @@ Install extras as needed:
 pip install -e '.[duckdb]'
 pip install -e '.[api]'
 pip install -e '.[mcp]'
+pip install -e '.[search]'
 pip install -e '.[fhir]'
 pip install -e '.[dataframe]'
 pip install -e '.[dev]'
