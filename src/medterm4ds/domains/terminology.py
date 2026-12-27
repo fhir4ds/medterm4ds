@@ -294,10 +294,13 @@ def drugs_for_indication(
     from medterm4ds.services.indications import (
         _INDICATION_TARGET_TTYS,
         format_condition_medication_row,
+        validate_indication_bounds,
         validate_indication_relationships,
     )
 
     relationships = validate_indication_relationships(relationship_types)
+    # EV5691-3: named, before the search runs (the query used to clamp).
+    validate_indication_bounds(limit, max_depth)
     normalized_source = normalize_source(source) if source else None
     input_code = str(code or condition) if normalized_source else None
     diagnosis_limit = min(max(int(limit), 1), 10)

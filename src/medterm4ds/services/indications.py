@@ -20,11 +20,13 @@ from __future__ import annotations
 from medterm4ds.engines.duckdb.indications import (
     _INDICATION_TARGET_TTYS,
     format_condition_medication_row,
+    validate_indication_bounds,
     validate_indication_relationships,
 )
 
 __all__ = [
     "_INDICATION_TARGET_TTYS",
     "format_condition_medication_row",
+    "validate_indication_bounds",
     "validate_indication_relationships",
 ]

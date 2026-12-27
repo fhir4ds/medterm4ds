@@ -15,6 +15,7 @@ Public entry points (called by LocalDuckDBEngine):
 
 from __future__ import annotations
 
+import numbers
 from collections.abc import Sequence
 from typing import Any
 
@@ -29,6 +30,27 @@ _ALLOWED_INDICATION_RELATIONSHIPS = {
     "contraindicated_with_disease",
 }
 _INDICATION_TARGET_TTYS = ("IN", "MIN", "SCDG")
+MAX_INDICATION_DEPTH = 8
+
+
+def validate_indication_bounds(limit: int, max_depth: int) -> None:
+    """Refuse a ``limit`` or ``max_depth`` the indication walk cannot use, by name.
+
+    EV5691-3 (LOW): the query clamped both (``max(1, limit)``, depth to
+    0..8) and the caller's payload echoed the sent value, so ``limit=0``
+    answered one row and ``max_depth=99`` reported 99 after walking 8
+    (EV08-QA-06's shape). ``bool`` is excluded because ``isinstance(True,
+    int)`` is True in Python.
+    """
+    for name, value in (("limit", limit), ("max_depth", max_depth)):
+        if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+            raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    if limit < 1:
+        raise ValueError("limit must be at least 1")
+    if not 0 <= max_depth <= MAX_INDICATION_DEPTH:
+        raise ValueError(
+            f"max_depth must be between 0 and {MAX_INDICATION_DEPTH} (got {max_depth})"
+        )
 
 
 def validate_indication_relationships(relationship_types: Sequence[str] | str | None) -> tuple[str, ...]:
@@ -94,7 +116,7 @@ def query_condition_medication_relationships(
     relationship_placeholders = ", ".join(["?"] * len(relationships))
     params = [
         *values,
-        max(0, min(int(max_depth), 8)),
+        max(0, min(int(max_depth), MAX_INDICATION_DEPTH)),
         *relationships,
         bool(include_product_groups),
         max(1, int(limit)),
