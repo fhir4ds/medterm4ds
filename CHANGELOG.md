@@ -26,8 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`index_version` on every search row.** A lexical, semantic or
   hybrid search result names the index that produced it.
   `SearchResult.to_dict()` gains the key, so it appears in every payload
-  built from it: the MCP search results and the FHIR `$search` annotated
-  format. A consumer that compares the keys of a search row between
+  built from it: the Python facade's rows, the MCP search results and
+  the CLI `search` JSON. The FHIR `$search` Bundle does not carry it. A consumer that compares the keys of a search row between
   0.0.17 and 0.0.18 sees one new key; its value is a string, empty only
   when the mode never reached an index. The lexical index reads
   `bm25@<index identity>`, the semantic index
