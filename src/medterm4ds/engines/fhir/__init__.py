@@ -88,6 +88,10 @@ FHIR_URI_ALIASES: dict[str, str] = {
     # ATC aliases: the WHO-DDD site publishes the URI with a trailing slash
     # and an https variant. Both forms appear in the wild.
     "http://www.whocc.no/atc/": "ATC",
+    # EV5698-A1: the URI THO 5 publishes for RxNorm (US Core examples carry
+    # it). R4 rxnorm.html names the umls/rxnorm form, which stays the one
+    # the server advertises; this only widens what is accepted.
+    "http://www.nlm.nih.gov/research/rxnorm": "RXNORM",
     "https://www.whocc.no/atc": "ATC",
     "https://www.whocc.no/atc/": "ATC",
 }

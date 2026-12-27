@@ -119,3 +119,17 @@ def test_lookup_by_the_atc_oid_is_not_unrecognized_ev5667_2(tmp_path):
     assert response.status_code == 400, response.text
     assert "Unrecognized system URI" not in response.text
     assert "not-found" in response.text
+
+
+# ---------------------------------------------------------------------------
+# EV5698-A1 (LOW) — the THO 5 RxNorm URI is an alias
+# ---------------------------------------------------------------------------
+
+def test_the_tho_rxnorm_uri_resolves_and_the_advertised_uri_is_unchanged_ev5698_a1():
+    from medterm4ds.engines.fhir import SYSTEM_TO_FHIR_URI, canonical_system_uri, fhir_uri_to_system
+
+    tho = "http://www.nlm.nih.gov/research/rxnorm"
+    advertised = "http://www.nlm.nih.gov/research/umls/rxnorm"
+    assert fhir_uri_to_system(tho) == "RXNORM"
+    assert canonical_system_uri(tho) == advertised
+    assert SYSTEM_TO_FHIR_URI["RXNORM"] == advertised
