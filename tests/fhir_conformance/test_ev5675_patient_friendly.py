@@ -102,6 +102,18 @@ class TestEv5675_4CanonicalPair:
         assert props == {"tty": ICD_TTY, "patient-friendly": "Diabetes Type 2", "match-type": "exact"}
         assert "canonical_code without canonical_system" in caplog.text
 
+    def test_a_whitespace_only_system_is_no_system(self, client_for, caplog):
+        """CR6-003: ``canonical_system`` is not a code-typed field, so a
+        whitespace-only value passed EV5675-2's rule and was emitted as
+        ``canonical-system`` with the QA-044 WARNING. It is a missing
+        system: the pair is refused by the EV5675-4 rule."""
+        client = client_for({"icd10cm": {ICD_E11_9: {**EXACT, "canonical_code": "E08-E13", "canonical_system": "  "}}}, "ws_system")
+        with caplog.at_level("WARNING"):
+            props = _properties(_lookup(client).json())
+        assert props == {"tty": ICD_TTY, "patient-friendly": "Diabetes Type 2", "match-type": "exact"}
+        assert "canonical_code without canonical_system" in caplog.text
+        assert "sab_label_to_fhir_uri" not in caplog.text
+
 
 class TestEv5675_3TwoFilesOneSource:
     def test_both_files_codes_are_served(self, client_for):

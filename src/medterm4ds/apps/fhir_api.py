@@ -3829,7 +3829,10 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 custom_props["patient-friendly"] = pf["name"]
             if (pf.get("match_type") or "").strip():
                 custom_props["match-type"] = pf["match_type"]
-            raw_sab = pf.get("canonical_system")
+            # CR6-003: canonical_system is not a _PF_CODE_FIELDS entry, so
+            # a whitespace-only value passed the EV5675-2 rule and was
+            # emitted as canonical-system. Read it stripped once.
+            raw_sab = (pf.get("canonical_system") or "").strip()
             # EV5675-4: a canonical code names a concept of its canonical
             # system; without the system the client cannot resolve it.
             if (pf.get("canonical_code") or "").strip() and not raw_sab:
