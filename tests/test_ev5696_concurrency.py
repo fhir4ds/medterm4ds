@@ -78,3 +78,42 @@ def test_requests_at_lifespan_exit_answer_503_not_500_ev5696_1(tmp_path):
     assert _is_503(late), (late.status_code, late.text)
     assert health.status_code == 200 and health.json()["ready"] is False
 
+
+def test_health_answers_while_the_exit_waits_for_the_call_in_flight_ev5696_2(tmp_path):
+    """The exit drains the worker off the event loop (EV5663-7 on the REST app)."""
+    app = _app(tmp_path)
+    state = app.state
+    entered = threading.Event()
+    release = threading.Event()
+
+    async def scenario():
+        lifespan = app.router.lifespan_context(app)
+        async with lifespan:
+            real = state.engine.get_code_infos
+
+            def gated(*args, **kwargs):
+                entered.set()
+                assert release.wait(30), "the gate was never released"
+                return real(*args, **kwargs)
+
+            state.engine.get_code_infos = gated
+            transport = httpx.ASGITransport(app=app, raise_app_exceptions=True)
+            async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+                in_flight = asyncio.create_task(client.post("/lookup", json={"codes": CODES}))
+                while not entered.is_set():
+                    await asyncio.sleep(0.01)
+                exiting = asyncio.create_task(lifespan.__aexit__(None, None, None))
+                await asyncio.sleep(0.1)  # the exit has closed the lane and is draining
+                assert not exiting.done()
+                health = await asyncio.wait_for(client.get("/health"), 5)
+                await asyncio.sleep(0.1)
+                assert not exiting.done()
+                state.engine.get_code_infos = real
+                release.set()
+                first = await in_flight
+                await exiting
+        return health, first
+
+    health, first = asyncio.run(scenario())
+    assert first.status_code == 200, first.text
+    assert health.status_code == 200 and health.json()["ready"] is False

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -287,8 +288,10 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             # served to the end and the calls still queued are answered on
             # the worker, not cancelled into a 500 (EV5663-6, EV5696-1).
             # The worker is drained before con.close() runs (the
-            # McpRuntime.close ordering).
-            db_executor.shutdown(wait=True)
+            # McpRuntime.close ordering). Off the event loop (EV5696-2): on
+            # the loop it stood still - /health, timers, every other
+            # request - for as long as the call in flight ran.
+            await asyncio.to_thread(db_executor.shutdown, wait=True)
             con.close()
 
     app = FastAPI(
