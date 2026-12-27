@@ -11,7 +11,7 @@ from typing import Any
 
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_str
-from medterm4ds.core.models import CodeRef, CodeRelation
+from medterm4ds.core.models import CodeRef, CodeRelation, CodeResolution
 from medterm4ds.engines.api import RemoteApiEngine
 from medterm4ds.engines.api.engine import DEFAULT_REMOTE_TIMEOUT
 from medterm4ds.engines.base import TerminologyEngine
@@ -1407,26 +1407,24 @@ def _empty_name_search_frame(backend: str):
     raise ValueError("backend must be 'pandas' or 'polars'")
 
 
-# Canonical 18-column CodeResolution schema for empty-result DataFrames.
-# Mirrors CodeResolution.to_dict() key order. Found by QC-100 (EDGE_CASE
-# MEDIUM): pre-fix, resolve_df([]) produced a 0x0 frame because there were no
-# records to infer schema from, causing downstream df['status'] to KeyError.
-# Sibling of EC-01 FIX-007 / EC-02 FIX-006 / EC-03 FIX-002 / EC-04 FIX-002.
-_RESOLUTION_COLUMNS: tuple[str, ...] = (
-    "source", "code",
-    "resolved_source", "resolved_code",
-    "status", "match_type",
-    "input_display", "resolved_display",
-    "input_cui", "resolved_cui",
-    "input_aui", "resolved_aui",
-    "input_suppress", "resolved_suppress",
-    "replacement_relationship", "normalized_code",
-    "candidates", "matched_via",
+# Column schema for empty resolution DataFrames (QC-100, EDGE_CASE MEDIUM:
+# resolve_df([]) produced a 0x0 frame and downstream df['status'] raised
+# KeyError). The schema is the record's: the keys CodeResolution.to_dict()
+# writes, read from one instance, so a field the record gains (EV5647-2's
+# candidates_truncated was missed by a hand-kept list, EV5680-1) reaches the
+# empty frame with it. Sibling of the empty-frame helpers above.
+_RESOLUTION_COLUMNS: tuple[str, ...] = tuple(
+    CodeResolution(
+        input=CodeRef(source="SOURCE", code="CODE"),
+        resolved=None,
+        status="status",
+        match_type="match_type",
+    ).to_dict()
 )
 
 
 def _empty_resolution_frame(backend: str):
-    """Return an empty DataFrame with the canonical 18-column CodeResolution schema."""
+    """Return an empty DataFrame with the CodeResolution record's columns."""
     if backend == "pandas":
         try:
             import pandas as pd
