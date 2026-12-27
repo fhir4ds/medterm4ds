@@ -94,6 +94,22 @@ class TestSingleTextType:
         assert isinstance(extract("The quick brown fox jumps over the lazy dog.", format="terms"), list)
 
 
+class TestLoneSurrogateText:
+    """EV5684-3: the named refusal, before the model."""
+
+    def test_single_text(self):
+        with pytest.raises(ValueError, match="text contains a lone UTF-16 surrogate"):
+            extract("diabetes \ud800", format="terms")
+
+    def test_batch_element(self):
+        with pytest.raises(ValueError, match="text\\[1\\] contains a lone UTF-16 surrogate"):
+            extract(["diabetes", "metformin \udfff"], format="terms")
+
+    def test_find_terms(self):
+        with pytest.raises(ValueError, match="lone UTF-16 surrogate"):
+            find_terms("diabetes \ud800")
+
+
 # -- FHIR surface --
 
 

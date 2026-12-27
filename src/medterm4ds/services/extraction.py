@@ -1835,15 +1835,20 @@ def _validate_ner_labels(ner_labels: list[str] | str | None) -> list[str] | None
 
 
 def _validate_text(text: object, position: int | None = None) -> None:
-    """Name a bad ``text`` before the pipeline sees it (EV5684-2, QC-07).
+    """Name a bad ``text`` before the pipeline sees it (EV5684-2/-3, QC-07).
 
     One text must be a ``str``: ``None``, an int and a dict used to fail
     inside spaCy (``[E1041] ...``) and bytes inside msgspec, where the list
-    form names its element.
+    form names its element. A lone UTF-16 surrogate is refused by name, the
+    rule of every service that binds caller strings (EV5666-2): spaCy's
+    tokenizer raised a raw ``UnicodeEncodeError``.
     """
+    from medterm4ds.core.normalize import reject_lone_surrogate
+
+    name = "text" if position is None else f"text[{position}]"
     if not isinstance(text, str):
-        name = "text" if position is None else f"text[{position}]"
         raise TypeError(f"{name} must be a string; got {type(text).__name__}.")
+    reject_lone_surrogate(name, text)
 
 
 def _drop_unsearchable(spans: list[FilteredSpan]) -> list[FilteredSpan]:
