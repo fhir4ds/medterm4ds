@@ -1,0 +1,67 @@
+"""QC-10 fhir-surface (v0.0.18 loop): EV5693 (SKEPTIC).
+
+A failing regression test per issue, written before its fix.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_fhir_api import _make_fhir_db  # noqa: E402
+
+pytest.importorskip("fastapi")
+
+SNOMED = "http://snomed.info/sct"
+LOOKUP = f"CodeSystem/$lookup?system={SNOMED}&code=73211009"
+CONCEPT = {"resourceType": "Parameters", "parameter": [
+    {"name": "concept", "valueCoding": {"system": SNOMED, "code": "73211009"}}]}
+
+
+@pytest.fixture
+def client(tmp_path):
+    from starlette.testclient import TestClient
+
+    from medterm4ds.apps.fhir_api import FhirApiSettings, create_fhir_app
+
+    db_path = tmp_path / "umls.duckdb"
+    _make_fhir_db(db_path)
+    app = create_fhir_app(FhirApiSettings(
+        db_path=db_path, memory_profile="low",
+        search_index_dir=str(tmp_path / "nonexistent"), prepare_cache=False,
+    ))
+    with TestClient(app) as c:
+        yield c
+
+
+def _entry(method, url, resource=None):
+    entry = {"request": {"method": method, "url": url}}
+    if resource is not None:
+        entry["resource"] = resource
+    return entry
+
+
+def _post_batch(client, entries):
+    return client.post("/fhir", content=json.dumps(
+        {"resourceType": "Bundle", "type": "batch", "entry": entries}).encode(),
+        headers={"Content-Type": "application/fhir+json"})
+
+
+# ---------------------------------------------------------------------------
+# EV5693-1 (MEDIUM) — a batch entry url urllib cannot parse 500s the whole batch
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad_url", ["http://[", "http://[::1", "http://]"])
+def test_batch_entry_url_urlparse_rejects_is_one_400_entry_ev5693_1(client, bad_url):
+    r = _post_batch(client, [_entry("GET", bad_url), _entry("GET", LOOKUP)])
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"].startswith("application/fhir+json")
+    entries = r.json()["entry"]
+    assert [e["response"]["status"] for e in entries] == ["400", "200"]
+    outcome = entries[0]["response"]["outcome"]
+    assert outcome["resourceType"] == "OperationOutcome"
+    assert f"Unparseable entry.request.url: {bad_url!r}" in outcome["issue"][0]["diagnostics"]

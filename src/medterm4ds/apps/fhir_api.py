@@ -2752,7 +2752,13 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
 
         if not isinstance(url, str) or not url:
             return None, {}
-        parsed = urlparse(url)
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            # EV5693-1: an unparseable authority ("http://[") raises here,
+            # before the per-entry isolation boundary; one such entry 500'd
+            # the whole batch (§3.7 entry independence). A per-entry 400.
+            return None, {}
         # EV5660-3: a request path arrives percent-encoded and is decoded
         # before it is routed; the entry's path was compared while still
         # encoded ('%24lookup' never matched '$lookup'). Same decoding as
