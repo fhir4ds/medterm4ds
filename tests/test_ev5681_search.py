@@ -1,5 +1,7 @@
-"""EV5681 (QC-06 search, SKEPTIC) — a source-filtered page is filled before
-it is cut. The semantic mode
+"""EV5681 (QC-06 search, SKEPTIC) — the source filter on every mode, and
+the service boundary.
+
+1. A source-filtered page is filled before it is cut. The semantic mode
    grows its fetch until the filter has ``count`` rows (WP-68 item 4,
    CR5-002); the lexical mode fetched a fixed ``max(count * 3, 10)`` and
    the hybrid mode's semantic side a fixed ``depth = max(25, count)``, so
@@ -7,6 +9,13 @@ it is cut. The semantic mode
    (production: 'diabetes' in ICD-10-CM, lexical count=5 -> 2 rows where
    20 exist; 'pneumonia' in ICD-10-PCS, hybrid count=20 -> 1 row where
    20 exist).
+2. ``SearchService`` refuses an explicitly empty ``sources`` itself (QC-425
+   lived in the module-level ``search()`` only, so the methods widened an
+   empty list to every vocabulary in the semantic and canonical modes and
+   iterated a bare string per character).
+3. The legacy modes check the TYPE of ``result_types`` as canonical mode
+   does (EV5651-4's sibling: an int raised a bare "'int' object is not
+   iterable", a dict was accepted).
 """
 
 from __future__ import annotations
@@ -76,6 +85,7 @@ def svc(tmp_path: Path) -> SearchService:
     ] + _fill([]))))
     return SearchService(search_index_dir=str(tmp_path), embedding_model_dir=str(tmp_path / "no_model"))
 
+
 class TestLexicalSourceFilterFillsThePage:
     def test_count_five_returns_five_where_eight_exist(self, svc: SearchService) -> None:
         got = svc.lexical("diabetes type", sources=["ICD10CM"], count=5)
@@ -90,6 +100,7 @@ class TestLexicalSourceFilterFillsThePage:
     def test_no_filter_is_unchanged(self, svc: SearchService) -> None:
         got = [r.code for r in svc.lexical("diabetes type", count=5)]
         assert len(got) == 5 and set(got) <= {f"S{i}" for i in range(12)}
+
 
 class TestHybridSourceFilterFillsThePage:
     @staticmethod
@@ -129,6 +140,35 @@ class TestHybridSourceFilterFillsThePage:
         assert len(full) == 7
         for c in range(1, 8):
             assert [(r.source, r.code) for r in s.hybrid("alteplase", sources=["SNOMEDCT_US"], count=c)] == full[:c]
+
+
+class TestServiceRefusesEmptySources:
+    @pytest.mark.parametrize("mode", ["lexical", "semantic", "hybrid", "canonical"])
+    def test_empty_list_is_refused_in_every_mode(self, svc: SearchService, mode: str) -> None:
+        with pytest.raises(ValueError, match="at least one non-empty vocabulary"):
+            svc.search("diabetes", mode=mode, sources=[])
+
+    @pytest.mark.parametrize("method", ["search", "lexical", "semantic", "hybrid", "canonical"])
+    def test_bare_string_is_refused(self, svc: SearchService, method: str) -> None:
+        with pytest.raises(TypeError, match="sources must be a list"):
+            getattr(svc, method)("diabetes", **({"mode": "lexical"} if method == "search" else {}), sources="RXNORM")
+
+    def test_an_empty_name_beside_a_real_one_is_filtered(self, svc: SearchService) -> None:
+        got = svc.lexical("diabetes type", sources=["ICD10CM", ""], count=3)
+        assert [r.code for r in got] == ["I0", "I1", "I2"]
+
+
+class TestLegacyResultTypesTypeCheck:
+    @pytest.mark.parametrize("mode", ["lexical", "semantic", "hybrid"])
+    def test_an_int_is_a_named_error(self, svc: SearchService, mode: str) -> None:
+        with pytest.raises(TypeError, match="result_types must be a string or a list of strings"):
+            svc.search("diabetes", mode=mode, result_types=5)
+
+    @pytest.mark.parametrize("mode", ["lexical", "semantic", "hybrid"])
+    def test_a_mapping_is_refused_like_canonical(self, svc: SearchService, mode: str) -> None:
+        with pytest.raises(TypeError, match="result_types must be a string or a list of strings"):
+            svc.search("diabetes", mode=mode, result_types={"lab": 1})
+
 
 class TestSemanticLadderBound:
     """EV5681-4: the ladder's bound is SOURCE_FILTER_FETCH_CAP, not the

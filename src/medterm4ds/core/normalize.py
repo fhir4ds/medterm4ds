@@ -37,6 +37,17 @@ SOURCE_SAB_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def require_source_name(name: object, position: int) -> None:
+    """A source-filter entry must be a string (EV5648-4): a non-string is
+    a named ``TypeError`` naming its position. The one wording, for every
+    reader of a source list."""
+    if not isinstance(name, str):
+        raise TypeError(
+            f"sources[{position}] must be a string, got "
+            f"{type(name).__name__}"
+        )
+
+
 def expand_source_aliases(names) -> set[str]:
     """Resolve ``names`` to SABs and widen each with its pairwise SAB aliases.
 
@@ -45,17 +56,10 @@ def expand_source_aliases(names) -> set[str]:
     them), then widened pairwise. EV5649-1 (QC-16): the search modes used
     only the pairwise step, so ``sources=["SNOMED CT"]`` / ``["RXN"]`` /
     ``["ICD-10-CM"]`` silently returned nothing where the SAB served rows.
-
-    A non-string entry is a named ``TypeError`` (EV5648-4): it used to fail
-    on ``.upper()`` with a bare ``AttributeError``.
     """
     sab_names = []
     for position, name in enumerate(names):
-        if not isinstance(name, str):
-            raise TypeError(
-                f"sources[{position}] must be a string, got "
-                f"{type(name).__name__}"
-            )
+        require_source_name(name, position)
         sab_names.append(normalize_source(name.upper()))
     widened = set(sab_names)
     for name in tuple(widened):

@@ -40,6 +40,7 @@ from medterm4ds.core.normalize import (
     SOURCE_LABELS,
     expand_source_aliases,
     reject_lone_surrogate,
+    require_source_name,
 )
 from medterm4ds.core.paths import env_pin, terminology_root
 from medterm4ds.engines.duckdb._engine_base import _source_hierarchy_join_sql
@@ -559,6 +560,38 @@ def _validate_query(query: Any) -> str:
     # (EV5666-2, core.normalize).
     reject_lone_surrogate("query", query)
     return query
+
+
+def _validate_sources(sources: Any) -> list[str] | None:
+    """Validate the source filter at the service boundary (QC-425).
+
+    ``None`` means every vocabulary. Any other value is a list or tuple
+    of vocabulary names with at least one non-blank name: an explicitly
+    empty filter is refused rather than widened (EV5681-2; this rule
+    lived in the module-level ``search()`` only, so ``SearchService``'s
+    own methods widened ``[]`` to every vocabulary in the semantic and
+    canonical modes and iterated a bare string per character). Blank
+    names beside real ones are dropped here, once, for the category
+    resolution and the post-filter.
+    """
+    if sources is None:
+        return None
+    if isinstance(sources, (str, bytes)) or not isinstance(sources, (list, tuple)):
+        raise TypeError(
+            "sources must be a list of vocabulary names, got "
+            f"{type(sources).__name__}"
+        )
+    names: list[str] = []
+    for position, name in enumerate(sources):
+        require_source_name(name, position)
+        if name.strip():
+            names.append(name)
+    if not names:
+        raise ValueError(
+            "sources must contain at least one non-empty vocabulary name "
+            "(e.g. SNOMEDCT_US) when provided."
+        )
+    return names
 
 
 def _validate_count(count: Any) -> int:
@@ -1976,6 +2009,15 @@ class SearchService:
             return categories
         if isinstance(result_types, str):
             result_types = [result_types]
+        elif not isinstance(result_types, (list, tuple, set, frozenset)):
+            # EV5681-3: the same type rule as canonical mode
+            # (``_result_types_to_prefixes``, EV5651-4). An int raised a
+            # bare "'int' object is not iterable"; a mapping was accepted
+            # and read by its keys.
+            raise TypeError(
+                "result_types must be a string or a list of strings, got "
+                f"{type(result_types).__name__}."
+            )
         wanted = _validate_legacy_result_types(list(result_types))
         return [c for c in categories if c in wanted]
 
@@ -2789,6 +2831,7 @@ class SearchService:
         """
         _validate_query(query)
         _validate_count(count)
+        sources = _validate_sources(sources)
         self._ensure_canonical()
         self._ensure_concepts()
 
@@ -2908,6 +2951,7 @@ class SearchService:
         """
         _validate_query(query)
         _validate_count(count)
+        sources = _validate_sources(sources)
         categories = self._restrict_categories(
             self._resolve_categories(sources), result_types
         )
@@ -3329,6 +3373,7 @@ class SearchService:
         """
         _validate_query(query)
         _validate_count(count)
+        sources = _validate_sources(sources)
         categories = self._restrict_categories(
             self._resolve_categories(sources), result_types
         )
@@ -3484,6 +3529,7 @@ class SearchService:
         """
         _validate_query(query)
         _validate_count(count)
+        sources = _validate_sources(sources)
         categories = self._restrict_categories(
             self._resolve_categories(sources), result_types
         )
@@ -3603,6 +3649,7 @@ class SearchService:
         """
         _validate_query(query)
         _validate_count(count)
+        sources = _validate_sources(sources)
         return self._search_impl(
             query, mode=mode, sources=sources, count=count, engine=engine,
             result_types=result_types,
@@ -3954,26 +4001,12 @@ def search(
     list[SearchResult]
         Ranked results with score and match_grade (certain/probable/possible).
     """
-    if sources is not None:
-        # QC-425 (MEDIUM): an all-empty source filter (e.g. sources=[''])
-        # previously returned silent 0-row success on the BM25 path while
-        # the LIKE sibling (search_names) WIDENED and source_stats rejected —
-        # one input, three behaviors. Reject, matching get_source_stats'
-        # QC-395 guard; ``sources=None`` still means all.
-        if isinstance(sources, (str, bytes)) or not isinstance(sources, (list, tuple)):
-            raise TypeError(
-                "sources must be a list of vocabulary names, got "
-                f"{type(sources).__name__}"
-            )
-        if not [s for s in sources if isinstance(s, str) and s.strip()]:
-            raise ValueError(
-                "sources must contain at least one non-empty vocabulary name "
-                "(e.g. SNOMEDCT_US) when provided."
-            )
-        # QC-424 note: unknown-source presence for BM25/semantic modes is NOT
-        # validated here — those modes read the search indexes, not the
-        # terminology tables, so a DB probe is the wrong instrument. The LIKE
-    # path (search_names) presence-checks in the engine.
+    # The source filter is validated by the service (``_validate_sources``:
+    # QC-425's rule, once, for every entry point). QC-424 note:
+    # unknown-source presence for BM25/semantic modes is NOT validated:
+    # those modes read the search indexes, not the terminology tables, so a
+    # DB probe is the wrong instrument. The LIKE path (search_names)
+    # presence-checks in the engine.
     return get_search_service().search(
         query, mode=mode, sources=sources, count=count, engine=engine,
         result_types=result_types,
