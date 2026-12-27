@@ -56,6 +56,8 @@ def resolve_codes(
         resolve_mode=resolve_mode,
     )
     if resolutions is not None:
+        if resolve_mode == "active_only":
+            return _cut_to_active_only(resolutions)
         return resolutions
     # active_only fast path (no NDC in the batch): the active lookup only.
     return _active_only_rows(effective, engine.get_code_infos(effective))
@@ -75,9 +77,29 @@ def _resolve_rows(
 def _active_only_rows(
     codes: Sequence[CodeRef], infos: Sequence[object]
 ) -> list[CodeResolution]:
+    """``active`` for a code with an active atom, ``not_found`` for the rest."""
     return [
         _active_resolution(ref, info) if info is not None else _not_found(ref)
         for ref, info in zip(codes, infos, strict=True)
+    ]
+
+
+def _cut_to_active_only(resolutions: Sequence[CodeResolution]) -> list[CodeResolution]:
+    """The rows one NDC in the batch makes the engine answer, cut to active_only.
+
+    ``engine.resolve_codes`` has no mode: it runs the replacement search for
+    every code. A batch that holds an NDC reaches it under ``active_only`` too
+    (EV5678-1), so a same-source obsolete code came back ``replaced`` or
+    ``historical`` where alone it is ``not_found``. Under ``active_only`` a
+    same-source row is the active lookup's answer and nothing else; an NDC
+    row is still its cross-source resolution.
+    """
+    return [
+        row
+        if row.status == "active"
+        or (row.resolved is not None and row.input.source != row.resolved.source)
+        else _not_found(row.input)
+        for row in resolutions
     ]
 
 
@@ -225,6 +247,10 @@ def _active_resolution(ref: CodeRef, info) -> CodeResolution:
         resolved_cui=info.cui,
         input_aui=info.aui,
         resolved_aui=info.aui,
+        # EV5678-2: the engine's active row carries both (EV1502-1); the
+        # fast path answered the same code without them.
+        input_tty=info.tty,
+        resolved_tty=info.tty,
         input_suppress=info.suppress,
         resolved_suppress=info.suppress,
         matched_via=Provenance.from_steps(
