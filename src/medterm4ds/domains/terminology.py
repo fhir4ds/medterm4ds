@@ -36,6 +36,25 @@ _SMART_CROSS_REFERENCE_TARGETS = {
 # search (EV5690-2). The context is a companion to at most ten search rows,
 # never the answer; a larger neighbourhood is ``discover``'s to give.
 MAX_CONTEXT_RELATIONS = 200
+# Depth of the descendant context (the ancestors context is fixed at 3).
+CONTEXT_MAX_DEPTH = 3
+
+
+def _validate_context_depth(descendant_depth: int | None) -> None:
+    """Refuse a ``descendant_depth`` the context walk cannot use, by name.
+
+    EV5690-3 (LOW): 9 was clamped to 3 and -1 to 1 without a word while
+    ``discover`` refuses an out-of-range depth by name (EV08-QA-06), and a
+    string reached the walk's comparison. Validated before the search runs.
+    """
+    if descendant_depth is None:
+        return
+    depth = _require_int("descendant_depth", descendant_depth)
+    if not 1 <= depth <= CONTEXT_MAX_DEPTH:
+        raise ValueError(
+            f"descendant_depth must be between 1 and {CONTEXT_MAX_DEPTH} "
+            f"(got {depth}); omit it for no descendants"
+        )
 
 
 
@@ -76,6 +95,7 @@ def diagnosis_codes(
     include_ancestors: bool | None = None,
 ) -> dict[str, Any]:
     """Search diagnosis-oriented ICD-10-CM and SNOMED CT codes."""
+    _validate_context_depth(descendant_depth)
     payload = terminology_search(
         condition,
         engine=engine,
@@ -131,6 +151,7 @@ def procedure_codes(
     include_ancestors: bool | None = None,
 ) -> dict[str, Any]:
     """Search procedure terminology sources."""
+    _validate_context_depth(descendant_depth)
     payload = terminology_search(
         procedure,
         engine=engine,

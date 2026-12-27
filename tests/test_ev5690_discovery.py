@@ -134,3 +134,39 @@ def test_mcp_diagnosis_codes_result_is_bounded_ev5690_2(tmp_path):
         runtime.close()
     assert len(answer["descendants"]) == MAX_CONTEXT_RELATIONS
     assert answer["descendants_truncated"] is True
+
+
+# ---------------------------------------------------------------------------
+# EV5690-3 (LOW) — descendant_depth is refused by name, not clamped
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("depth", [0, -1, 4, 9])
+def test_context_depth_out_of_range_is_refused_before_the_search_ev5690_3(depth):
+    from medterm4ds.domains import terminology
+
+    class SearchNeverReached(_EngineNeverReached):
+        def get_source_stats(self, *args, **kwargs):  # pragma: no cover - must not run
+            raise AssertionError("the engine was reached")
+
+    for call in (terminology.diagnosis_codes, terminology.procedure_codes):
+        with pytest.raises(ValueError, match=rf"descendant_depth must be between 1 and 3 \(got {depth}\)"):
+            call("diabetes", engine=SearchNeverReached(), descendant_depth=depth)
+
+
+@pytest.mark.parametrize("depth", ["2", True, 1.5])
+def test_context_depth_of_the_wrong_type_is_named_ev5690_3(depth):
+    from medterm4ds.domains import terminology
+
+    with pytest.raises(TypeError, match="descendant_depth must be an integer"):
+        terminology.diagnosis_codes("diabetes", engine=_EngineNeverReached(), descendant_depth=depth)
+
+
+def test_context_depth_in_range_still_walks_ev5690_3(tmp_path):
+    from medterm4ds.domains import terminology
+
+    engine, con = _engine_on(_wide_parent_db(tmp_path, 3))
+    try:
+        payload = terminology.diagnosis_codes("Zebra parent syndrome", engine=engine, limit=1, descendant_depth=3)
+    finally:
+        con.close()
+    assert len(payload["descendants"]) == 3 and payload["descendants_truncated"] is False
