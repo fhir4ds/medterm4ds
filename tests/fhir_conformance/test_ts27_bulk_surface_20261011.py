@@ -153,8 +153,8 @@ class TestBL1UnknownSourcesEmptyExport:
         assert r.returncode != 0
 
 
-class TestBL2RawTracebackOnMapTarget:
-    """BL2 — fails loud but with a traceback, not the convention."""
+class TestBL2MapTargetRefusedByConvention:
+    """BL2 — an unknown target source fails loud in the CLI convention."""
 
     def test_b20_exit_one(self, cli_db, tmp_path):
         out = tmp_path / "map-na2.jsonl"
@@ -176,11 +176,10 @@ class TestBL2RawTracebackOnMapTarget:
         )
         assert r.returncode == 1
 
-    def test_b21_traceback_not_convention(self, cli_db, tmp_path):
-        """The failure renders as a ValueError stack (Traceback…
-        ValueError: target source(s) not found) instead of the
-        'Error:' line every other op uses. Flip when the entry-point
-        catch lands."""
+    def test_b21_error_line_not_traceback(self, cli_db, tmp_path):
+        """The failure is the one ``Error:`` line every other op uses,
+        printed before any output file is written (flipped when the
+        entry-point catch landed, EV5669)."""
         out = tmp_path / "map-na3.jsonl"
         r = _run(
             [
@@ -198,8 +197,15 @@ class TestBL2RawTracebackOnMapTarget:
                 "jsonl",
             ]
         )
-        assert "Traceback" in r.stderr or "ValueError" in (r.stderr + r.stdout)
-        assert not any(line.startswith("Error:") for line in (r.stderr + r.stdout).splitlines())
+        combined = r.stderr + r.stdout
+        assert r.returncode != 0
+        assert "Traceback" not in combined
+        assert not any("ValueError" in line for line in combined.splitlines())
+        assert any(
+            line.startswith("Error:") and "NOTASAB" in line
+            for line in combined.splitlines()
+        ), combined
+        assert not out.exists()
 
 
 class TestBulkControls:
