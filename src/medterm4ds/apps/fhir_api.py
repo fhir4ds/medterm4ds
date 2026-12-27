@@ -4957,12 +4957,20 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
             target_sources = [target_source]
         else:
             target_sources = list(_all_systems_except(source))
-        mappings = get_code_mappings(
-            [CodeRef(source, code)],
-            engine=engine,
-            target_sources=target_sources,
-            max_results_per_code=50,
-        )
+        # EV5669-1 (MEDIUM): the service and the engine answer a target the
+        # database does not hold with ValueError (QC-414), and the code
+        # validators raise it too. Without the wrapper the direct routes
+        # answered 500 + text/plain where the batch entry (its own
+        # boundary) and REST answered the message.
+        try:
+            mappings = get_code_mappings(
+                [CodeRef(source, code)],
+                engine=engine,
+                target_sources=target_sources,
+                max_results_per_code=50,
+            )
+        except ValueError as exc:
+            return _fhir_error(400, str(exc))
         # CR-012 (milestone-2 review): re-resolve the source system URI to
         # canonical before passing to the response builder. Without this,
         # the Out ``match[].source.system`` field echoes the client-supplied
