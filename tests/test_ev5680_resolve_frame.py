@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 
 import medterm4ds as mt
-from medterm4ds.core.models import CodeResolution, CodeRef
+from medterm4ds.core.models import CodeRef, CodeResolution
 
 
 class _OneRowEngine:
