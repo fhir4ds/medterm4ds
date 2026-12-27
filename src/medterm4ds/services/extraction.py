@@ -2732,7 +2732,9 @@ class ExtractionService:
         ner_labels : list[str] | None
             Override the default GLiNER labels (DEFAULT_LABELS). When set,
             GLiNER will only detect spans matching these labels. None uses
-            the defaults (disease, medication, symptom, procedure, lab test, vital).
+            the defaults (lab test, vital sign, panel, therapeutic agent,
+            therapeutic class, immunization, medical intervention, disorder,
+            symptom). A padded label is read as the label (EV5684-1).
 
             Per-call override only — the shared pipeline (and its loaded
             models) are never mutated (QC-154: replacing self._nlp on the

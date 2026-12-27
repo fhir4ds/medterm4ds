@@ -1218,7 +1218,7 @@ def create_mcp_server(
         Parameters:
         - text: Free clinical text to extract from.
         - format: 'codes' (resolve to codes), 'terms' (text spans only), or 'annotated' (inline markup + spans).
-        - ner_labels: Override default GLiNER labels (disease, medication, symptom, procedure, lab test, vital).
+        - ner_labels: Override default GLiNER labels (lab test, vital sign, panel, therapeutic agent, therapeutic class, immunization, medical intervention, disorder, symptom).
         - result_types: Filter resolved concepts by result type (condition, medication, drug_class, lab, vital, procedure, vaccine, symptom).
         - mode: Search mode for code resolution (lexical, semantic, hybrid, canonical). Default: canonical (env-configurable via MEDTERM4DS_EXTRACTION_MODE).
         - min_grade: Minimum match grade (certain, exact, probable, possible, broader). Default: service-resolved — 'probable' in canonical mode, 'certain' in legacy modes (MEDTERM4DS_EXTRACTION_MIN_GRADE overrides both, read at call time).
