@@ -5244,8 +5244,16 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 if row is None:
                     return None  # not Athena-resolvable — fall through
                 ids[code] = row[0]
-        except Exception:
-            return None  # no athena tables — fall through
+        except duckdb.Error as exc:
+            # EV5672-8 (LOW): no athena tables, or a failed query. A
+            # programming bug (TypeError, ...) is not an operational failure
+            # and must propagate (GLOBAL_RULES "No broad except Exception").
+            logger.warning(
+                "Athena subsumes fast path unavailable for %s / %s: %s. "
+                "Falling back to the UMLS walk.",
+                code_a, code_b, exc,
+            )
+            return None
         return athena_subsumes(engine.con, ids[code_a], ids[code_b])
 
     # -- CodeSystem $closure --
