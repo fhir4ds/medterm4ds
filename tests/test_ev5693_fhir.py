@@ -65,3 +65,31 @@ def test_batch_entry_url_urlparse_rejects_is_one_400_entry_ev5693_1(client, bad_
     outcome = entries[0]["response"]["outcome"]
     assert outcome["resourceType"] == "OperationOutcome"
     assert f"Unparseable entry.request.url: {bad_url!r}" in outcome["issue"][0]["diagnostics"]
+
+
+# ---------------------------------------------------------------------------
+# EV5693-2 (LOW) — an empty batch response carries "entry": []
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bundle", [
+    {"resourceType": "Bundle", "type": "batch"},
+    {"resourceType": "Bundle", "type": "batch", "entry": []},
+    {"resourceType": "Bundle", "type": "transaction"},
+])
+def test_empty_batch_response_omits_entry_ev5693_2(client, bundle):
+    r = client.post("/fhir", content=json.dumps(bundle).encode(),
+                    headers={"Content-Type": "application/fhir+json"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["resourceType"] == "Bundle"
+    # R4 json.html: "JSON objects and arrays are never empty ... Omit a
+    # property if it is empty" (QC-330's rule for every Bundle builder).
+    assert "entry" not in body
+
+
+def test_empty_batch_response_omits_entry_in_xml_ev5693_2(client):
+    r = client.post("/fhir", content=b'{"resourceType":"Bundle","type":"batch"}',
+                    headers={"Content-Type": "application/fhir+json",
+                             "Accept": "application/fhir+xml"})
+    assert r.status_code == 200, r.text
+    assert "<entry" not in r.text

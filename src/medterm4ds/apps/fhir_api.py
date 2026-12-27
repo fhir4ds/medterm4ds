@@ -2558,23 +2558,25 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 await _process_batch_entry(request, entry)
             )
 
-        return _fhir_response(
-            request,
-            {
-                "resourceType": "Bundle",
-                # QC-288 (LOW): FHIR R4 http.html#transaction (§3.1.0.11.2)
-                # — the response to a type=transaction Bundle MUST be
-                # type=transaction-response. We process entries
-                # independently (read-only server, no atomicity), but the
-                # response Bundle.type must mirror the request type.
-                "type": (
-                    "transaction-response"
-                    if bundle_type == "transaction"
-                    else "batch-response"
-                ),
-                "entry": response_entries,
-            },
-        )
+        response_bundle: dict[str, Any] = {
+            "resourceType": "Bundle",
+            # QC-288 (LOW): FHIR R4 http.html#transaction (§3.1.0.11.2)
+            # — the response to a type=transaction Bundle MUST be
+            # type=transaction-response. We process entries
+            # independently (read-only server, no atomicity), but the
+            # response Bundle.type must mirror the request type.
+            "type": (
+                "transaction-response"
+                if bundle_type == "transaction"
+                else "batch-response"
+            ),
+        }
+        if response_entries:
+            # EV5693-2: a JSON array is never empty (R4 json.html); an
+            # empty batch answers a Bundle without `entry`, as the search
+            # and $extract Bundle builders do (QC-330, EV5684-5).
+            response_bundle["entry"] = response_entries
+        return _fhir_response(request, response_bundle)
 
     async def _process_batch_entry(request: Request, entry: dict[str, Any]) -> dict[str, Any]:
         """Process one entry from a batch Bundle and return a response entry.
