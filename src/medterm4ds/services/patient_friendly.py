@@ -63,6 +63,12 @@ def get_patient_friendly_names(
 
     Tuple inputs use the medterm convention ``(source, code)`` — same as
     ``CodeRef.from_pair``.
+
+    The refs handed to the engine are already resolved in ``resolve_mode``.
+    The mode travels with them (EV5676-1): the remote engine serves the
+    call on another process, which runs this function again and must read
+    the same mode, or an obsolete code answered ``ingredient`` here and a
+    miss there.
     """
     validate_patient_friendly_depth(max_depth)
     # QC-075/QC-082 (MEDIUM): max_depth == 0 silently skipped the broader
@@ -140,7 +146,7 @@ def get_patient_friendly_names(
     if known_mask is None:
         return list(
             engine.get_patient_friendly_names(
-                effective, max_depth=max_depth
+                effective, max_depth=max_depth, resolve_mode=resolve_mode
             )
         )
     known_refs = [
@@ -152,7 +158,7 @@ def get_patient_friendly_names(
         (r.code.source, r.code.code): r
         for r in (
             engine.get_patient_friendly_names(
-                known_refs, max_depth=max_depth
+                known_refs, max_depth=max_depth, resolve_mode=resolve_mode
             )
             if known_refs
             else []

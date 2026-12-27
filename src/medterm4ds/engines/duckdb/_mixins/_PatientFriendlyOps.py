@@ -23,7 +23,11 @@ class _PatientFriendlyOps:
         self,
         codes: Sequence[CodeRef],
         max_depth: int = 5,
+        resolve_mode: str = "active_only",
     ) -> list[FriendlyNameResult]:
+        # ``resolve_mode`` is part of the PatientFriendlyEngine contract
+        # (EV5676-1). The service resolved ``codes`` before calling; the
+        # walk below reads the refs as given.
         if not codes:
             return []
         # EV5675-1: the service validates ``max_depth`` for every shipped

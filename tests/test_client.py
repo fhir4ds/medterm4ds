@@ -93,7 +93,7 @@ class StaticTerminologyEngine:
             )
         ]
 
-    def get_patient_friendly_names(self, codes, max_depth=5):
+    def get_patient_friendly_names(self, codes, max_depth=5, resolve_mode="active_only"):
         return [
             FriendlyNameResult(
                 code=code,
@@ -303,7 +303,7 @@ def test_conceptmap_df_empty_batch_returns_canonical_schema():
     pytest.importorskip("pandas")
 
     class _EmptyFriendlyEngine(StaticTerminologyEngine):
-        def get_patient_friendly_names(self, codes, max_depth=5):
+        def get_patient_friendly_names(self, codes, max_depth=5, resolve_mode="active_only"):
             return []
 
     terms = mt.Terminology(_EmptyFriendlyEngine())

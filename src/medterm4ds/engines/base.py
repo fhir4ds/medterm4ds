@@ -104,8 +104,15 @@ class PatientFriendlyEngine(Protocol):
         self,
         codes: Sequence[CodeRef],
         max_depth: int = 5,
+        resolve_mode: str = "active_only",
     ) -> list[FriendlyNameResult]:
-        """Resolve patient-friendly names for one or many codes."""
+        """Resolve patient-friendly names for one or many codes.
+
+        ``resolve_mode`` is the mode the caller's refs were resolved in. An
+        engine that serves the call in this process ignores it (the refs
+        are resolved); one that hands the call to another process forwards
+        it, because that process resolves the refs again.
+        """
         ...
 
 

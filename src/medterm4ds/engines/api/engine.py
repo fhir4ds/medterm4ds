@@ -151,10 +151,16 @@ class RemoteApiEngine:
         self,
         codes: Sequence[CodeRef],
         max_depth: int = 5,
+        resolve_mode: str = "active_only",
     ) -> list[FriendlyNameResult]:
         payload = {
             "codes": [_code_payload(code) for code in codes],
             "max_depth": max_depth,
+            # EV5676-1: the server resolves the codes again, in the mode it
+            # is given. Without it the walk ran in active_only there, and
+            # an obsolete code was a miss on this facade and an
+            # `ingredient` match on the local one.
+            "resolve_mode": resolve_mode,
         }
         return [_friendly_name_result(row) for row in self._results("/patient-friendly", payload)]
 
@@ -367,7 +373,10 @@ def _friendly_name_result(row: Mapping[str, Any]) -> FriendlyNameResult:
     code = _code_ref(row)
     return FriendlyNameResult(
         code=code,
-        name=str(row.get("name") or code.code),
+        # EV5676-2: the miss row's name is null on the wire (to_dict: the
+        # identifier never poses as a display). Read it back as the empty
+        # name, not as the code.
+        name="" if row.get("name") is None else str(row["name"]),
         friendly_source=str(row.get("friendly_source") or code.source),
         match_type=str(row.get("match_type") or "unknown"),
         match_depth=int(row.get("match_depth") or 0),
