@@ -163,7 +163,9 @@ class SourceStatsRequest(BaseModel):
 
 class SampleCodesRequest(BaseModel):
     sources: SourceList | None = None
-    per_source: int = Field(default=10, ge=1)
+    # EV5690-4 (LOW): strict like HierarchyRequest (EV5672-6); lax mode
+    # read true, "5" and 10.0 as 1, 5 and 10 where the service names them.
+    per_source: int = Field(default=10, ge=1, strict=True)
 
 
 class CodeTtysRequest(BaseModel):
@@ -174,7 +176,7 @@ class SearchNamesRequest(BaseModel):
     query: str = Field(min_length=1, max_length=256)
     sources: SourceList | None = None
     tty_filters: SourceList | None = None
-    limit: int = Field(default=25, ge=1)
+    limit: int = Field(default=25, ge=1, strict=True)  # EV5690-4, as above
 
 
 class HierarchyRequest(BaseModel):

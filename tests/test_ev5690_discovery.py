@@ -170,3 +170,31 @@ def test_context_depth_in_range_still_walks_ev5690_3(tmp_path):
     finally:
         con.close()
     assert len(payload["descendants"]) == 3 and payload["descendants_truncated"] is False
+
+
+# ---------------------------------------------------------------------------
+# EV5690-4 (LOW) — REST /sample-codes and /search-names read their ints strictly
+# ---------------------------------------------------------------------------
+
+def test_rest_discovery_knobs_are_strict_ev5690_4(tmp_path):
+    pytest.importorskip("fastapi")
+    from starlette.testclient import TestClient
+
+    from medterm4ds.apps.api import ApiSettings, create_app
+
+    db_path = tmp_path / "umls.duckdb"
+    _make_duckdb(db_path)
+    app = create_app(ApiSettings(db_path=db_path, prepare_cache=False))
+    with TestClient(app) as client:
+        assert client.post("/sample-codes", json={"per_source": 1, "sources": ["CVX"]}).status_code == 200
+        assert client.post("/search-names", json={"query": "diabetes", "limit": 1}).status_code == 200
+        for path, body, knob in (
+            ("/sample-codes", {"sources": ["CVX"]}, {"per_source": True}),
+            ("/sample-codes", {"sources": ["CVX"]}, {"per_source": "1"}),
+            ("/sample-codes", {"sources": ["CVX"]}, {"per_source": 1.0}),
+            ("/search-names", {"query": "diabetes"}, {"limit": True}),
+            ("/search-names", {"query": "diabetes"}, {"limit": "1"}),
+            ("/search-names", {"query": "diabetes"}, {"limit": 1.0}),
+        ):
+            refused = client.post(path, json={**body, **knob})
+            assert refused.status_code == 422, (path, knob, refused.text)
