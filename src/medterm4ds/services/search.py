@@ -3748,7 +3748,8 @@ class SearchService:
 
         ``<index-identity>`` (``_index_dir_identity``) is the directory
         relative to the cache root, so a directory in the terminology
-        layout reads ``lexical/<release>`` and two releases never stamp
+        layout reads ``terminology/<release>/lexical/<release>`` and two
+        releases never stamp the
         the same value; a directory outside the cache root is named by its
         last component. The configured HF revision is NOT reported, since
         a pinned index directory can legitimately differ from it and a
@@ -3793,11 +3794,13 @@ class SearchService:
         """Identity of a served index directory that survives a release flip.
 
         The directory's last component is the same for every release in
-        the terminology layout (``<cache>/terminology/<release>/lexical``),
-        so two releases stamped ``bm25@lexical`` — "same index" for a
+        the terminology layout
+        (``<cache>/terminology/<release>/lexical/<release>``), so two
+        releases stamped ``bm25@lexical`` — "same index" for a
         consumer comparing stamps. Inside the cache root the path relative
-        to it is reported (``lexical/<release>``); outside it (an
-        operator-pinned directory) the last component is all there is.
+        to it is reported (``terminology/<release>/lexical/<release>``);
+        outside it (an operator-pinned directory) the last component is
+        all there is.
         """
         root = Path(_terminology_root()).resolve()
         try:
