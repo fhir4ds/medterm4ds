@@ -1798,8 +1798,9 @@ def _validate_min_grade(grade: str) -> None:
 def _validate_ner_labels(ner_labels: list[str] | str | None) -> list[str] | None:
     """Validate a per-call NER label override (EV1519-2).
 
-    ``None`` keeps the pipeline defaults and a bare ``str`` is the
-    single-label form. Anything else must be a list of non-blank strings:
+    ``None`` keeps the pipeline defaults; a ``str`` is comma-separated
+    labels (one label when there is no comma), as on FHIR and the CLI.
+    Anything else must be a list of non-blank strings:
     an empty list reached GLiNER as its own ``IndexError``, and a blank
     label ('', ' ') was accepted and left the mention's vocabulary
     unconstrained at resolve time.
@@ -1813,7 +1814,12 @@ def _validate_ner_labels(ner_labels: list[str] | str | None) -> list[str] | None
     if ner_labels is None:
         return None
     if isinstance(ner_labels, str):
-        ner_labels = [ner_labels]
+        # EV5686-1 (QC-07): a comma-separated string is the house list form
+        # (result_types, annotation_fields, and nerLabels / --ner-labels on
+        # FHIR and the CLI). Read as one label, 'disorder,symptom' was a
+        # label GLiNER still detects under, typed on every span, matched by
+        # no category row: resolution ran over every vocabulary.
+        ner_labels = ner_labels.split(",")
     if not isinstance(ner_labels, (list, tuple)):
         raise TypeError(
             "ner_labels must be a list of label strings, a single label "
@@ -2730,7 +2736,8 @@ class ExtractionService:
         Parameters
         ----------
         ner_labels : list[str] | None
-            Override the default GLiNER labels (DEFAULT_LABELS). When set,
+            Override the default GLiNER labels (DEFAULT_LABELS): a list of
+            labels, or a comma-separated string. When set,
             GLiNER will only detect spans matching these labels. None uses
             the defaults (lab test, vital sign, panel, therapeutic agent,
             therapeutic class, immunization, medical intervention, disorder,
