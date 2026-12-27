@@ -1211,7 +1211,9 @@ def _validate_cli_max_depth(
         )
 
 
-def _normalize_sources_or_exit(raw: str | None) -> tuple[str, ...] | None:
+def _normalize_sources_or_exit(
+    raw: str | None, *, flag: str = "--sources",
+) -> tuple[str, ...] | None:
     # QC-387/QC-395 (LOW): an explicitly-supplied --sources value that
     # contains no non-empty vocabulary names is a client/script bug
     # (``--sources ''`` — empty variable, shell quoting slip). Pre-fix, the
@@ -1219,6 +1221,7 @@ def _normalize_sources_or_exit(raw: str | None) -> tuple[str, ...] | None:
     # sources/sample-codes surfaces silently WIDENED scope to every source
     # in the database. Sibling of the QC-324/QC-378 empty-input guard
     # family: reject with a diagnostic; ``None`` still means "default/all".
+    # EV5669-4 (LOW): the diagnostic names the flag the value came from.
     if raw is None:
         return None
     try:
@@ -1229,7 +1232,7 @@ def _normalize_sources_or_exit(raw: str | None) -> tuple[str, ...] | None:
         raise SystemExit(f"Error: {exc}") from exc
     if not normalized:
         raise SystemExit(
-            "--sources must contain at least one non-empty vocabulary name "
+            f"{flag} must contain at least one non-empty vocabulary name "
             "(e.g. SNOMEDCT_US), got no usable entries."
         )
     return normalized
@@ -1381,7 +1384,7 @@ def run_mapping_conceptmap(args: argparse.Namespace) -> int:
     _validate_cli_max_depth(args, warn_on_zero=False)
 
     sources = _normalize_sources_or_exit(args.sources)
-    target_sources = _normalize_sources_or_exit(args.target_sources)
+    target_sources = _normalize_sources_or_exit(args.target_sources, flag="--target-sources")
     output_path = Path(args.output)
     output_format = args.format or _format_from_path(output_path)
     checkpoint_path = default_checkpoint_path(output_path)
@@ -1496,7 +1499,7 @@ def run_bulk_lookup(args: argparse.Namespace) -> int:
 
 def run_bulk_mapping(args: argparse.Namespace) -> int:
     sources = _normalize_sources_or_exit(args.sources)
-    target_sources = _normalize_sources_or_exit(args.target_sources)
+    target_sources = _normalize_sources_or_exit(args.target_sources, flag="--target-sources")
     return _run_bulk_record_export(
         args,
         sources=sources,
