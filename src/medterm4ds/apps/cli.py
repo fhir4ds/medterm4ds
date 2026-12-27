@@ -25,6 +25,7 @@ from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.outputs import (
     OutputPosition,
     default_checkpoint_path,
+    flatten_optimize_rule_row,
     read_output_position,
     render_table,
     render_tree,
@@ -1666,7 +1667,7 @@ def run_optimize(args: argparse.Namespace) -> int:
         # Python list repr '[]' and dropped covered_codes entirely. Flatten
         # list values to ';' joined code strings for record formats.
         if resolved_format in {"csv", "table"}:
-            rows = [_flatten_optimize_rule_row(row) for row in rows]
+            rows = [flatten_optimize_rule_row(row) for row in rows]
         _write_record_results(rows, output=args.output, output_format=resolved_format)
     else:
         _write_payload(payload, output=args.output, output_format=args.format)
@@ -2923,28 +2924,6 @@ def _code_source_pairs(codes: list[str], sources: list[str]) -> list[tuple[str, 
     if len(sources) != len(codes):
         raise SystemExit("--source must be provided once for all codes or once per --code")
     return list(zip(sources, codes, strict=True))
-
-
-def _flatten_optimize_rule_row(row: dict[str, object]) -> dict[str, object]:
-    """Flatten list-valued optimize rule fields for csv/table output.
-
-    QC-200 (LOW): ``to_dict`` renders exclude/covered_codes as Python lists;
-    the csv writer serializes those as the list repr ('[]' / JSON blobs) and
-    the table renderer truncates them. Render code lists as ';'-joined
-    strings so the optimization evidence survives in record formats.
-    """
-    flat = dict(row)
-    exclude = flat.get("exclude")
-    if isinstance(exclude, list):
-        flat["exclude"] = ";".join(str(code) for code in exclude)
-    for key in ("covered_codes", "excluded_codes"):
-        values = flat.get(key)
-        if isinstance(values, list):
-            flat[key] = ";".join(
-                item["code"] if isinstance(item, dict) else str(item)
-                for item in values
-            )
-    return flat
 
 
 def _write_record_results(

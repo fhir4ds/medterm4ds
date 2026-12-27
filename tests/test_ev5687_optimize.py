@@ -20,6 +20,10 @@ S = "ICD10CM"
 def _build(con: duckdb.DuckDBPyConnection, *, best_atoms: bool = True) -> LocalDuckDBEngine:
     con.execute("CREATE SCHEMA mt4ds")
     con.execute(
+        "CREATE TABLE mrconso (CODE VARCHAR, TTY VARCHAR, STR VARCHAR, AUI VARCHAR, "
+        "SUPPRESS VARCHAR, SAB VARCHAR, CUI VARCHAR)"
+    )
+    con.execute(
         "CREATE TABLE mt4ds.walk_edges (source VARCHAR, from_code VARCHAR, from_aui VARCHAR, "
         "from_cui VARCHAR, from_tty VARCHAR, to_code VARCHAR, to_aui VARCHAR, to_cui VARCHAR, "
         "to_tty VARCHAR, relationship VARCHAR, direction VARCHAR, edge_source VARCHAR)"
@@ -162,3 +166,47 @@ class TestEv5687ServiceCodesBoundary:
                 optimize_codes([74863000], engine=engine)
         finally:
             con.close()
+
+
+class TestEv5687McpTableCells:
+    def test_the_mcp_table_joins_code_lists_like_the_cli(self, tmp_path):
+        """EV5687-4 (LOW): with include_codes the MCP table showed
+        ``{'source': 'ICD10CM', 'code': 'E11....`` for covered_codes (the
+        QC-200 flattening existed on the CLI only)."""
+        from medterm4ds.apps.mcp import McpRuntime, McpSettings
+        from medterm4ds.outputs import flatten_optimize_rule_row
+
+        db_path = tmp_path / "umls.duckdb"
+        con = duckdb.connect(str(db_path))
+        try:
+            _build(con)
+        finally:
+            con.close()
+        runtime = McpRuntime(
+            McpSettings(db_path=db_path, memory_profile="low", prepare_cache=False)
+        )
+        runtime.open()
+        try:
+            text = runtime.optimize(
+                codes=["A1", "A2"], source=S, output_format="table", include_codes=True
+            )
+        finally:
+            runtime.close()
+        assert isinstance(text, str)
+        assert "{'source'" not in text
+        assert "A1;A2" in text
+        # the same record the CLI csv/table path writes
+        row = {
+            "include_source": S,
+            "include": "P",
+            "exclude": ["R3"],
+            "covered_codes": [{"source": S, "code": "A1"}, {"source": S, "code": "A2"}],
+            "excluded_codes": [{"source": S, "code": "R3"}],
+        }
+        assert flatten_optimize_rule_row(row) == {
+            "include_source": S,
+            "include": "P",
+            "exclude": "R3",
+            "covered_codes": "A1;A2",
+            "excluded_codes": "R3",
+        }

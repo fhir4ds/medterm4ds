@@ -86,6 +86,28 @@ def render_tree(
 RENDER_FORMATS = frozenset({"dict", "json", "raw", "table", "tree"})
 
 
+def flatten_optimize_rule_row(row: dict[str, Any]) -> dict[str, Any]:
+    """One optimize rule as record cells: code lists joined with ``;``.
+
+    QC-200 (LOW): ``OptimizeRule.to_dict`` renders exclude/covered_codes as
+    Python lists (covered codes as ``{source, code}`` dicts); a table clips
+    the first cell to ``{'source': ...}`` and csv writes the list repr.
+    EV5687-4: the CLI flattened its own copy; the MCP table did not.
+    """
+    flat = dict(row)
+    exclude = flat.get("exclude")
+    if isinstance(exclude, list):
+        flat["exclude"] = ";".join(str(code) for code in exclude)
+    for key in ("covered_codes", "excluded_codes"):
+        values = flat.get(key)
+        if isinstance(values, list):
+            flat[key] = ";".join(
+                item["code"] if isinstance(item, Mapping) else str(item)
+                for item in values
+            )
+    return flat
+
+
 def render_output(
     payload: Any,
     *,

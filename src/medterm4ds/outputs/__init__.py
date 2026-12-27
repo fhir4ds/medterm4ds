@@ -26,7 +26,12 @@ from .records import (
     write_csv,
     write_jsonl,
 )
-from .render import render_output, render_table, render_tree
+from .render import (
+    flatten_optimize_rule_row,
+    render_output,
+    render_table,
+    render_tree,
+)
 
 __all__ = [
     "DEFAULT_CONCEPT_MAP_URL",
@@ -48,6 +53,7 @@ __all__ = [
     "to_record",
     "to_records",
     "fhir_equivalence",
+    "flatten_optimize_rule_row",
     "write_checkpointed_rows",
     "write_csv",
     "write_fhir_concept_map",

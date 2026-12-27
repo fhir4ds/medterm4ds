@@ -19,7 +19,7 @@ from medterm4ds.core.normalize import reject_lone_surrogate, validate_source_sab
 from medterm4ds.domains import evidence as evidence_domain
 from medterm4ds.domains import terminology as terminology_domain
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
-from medterm4ds.outputs import render_output
+from medterm4ds.outputs import flatten_optimize_rule_row, render_output
 from medterm4ds.outputs.render import validate_output_format
 from medterm4ds.services.conceptmap import get_concept_map
 from medterm4ds.services.discovery import (
@@ -706,8 +706,13 @@ class McpRuntime:
             # rules, matching the CLI table (previously capped at 50 rows
             # with a bare "... N more rows" suffix — 14% data loss for a
             # 58-rule valueset). Every rule is load-bearing.
+            # EV5687-4 (LOW): covered/excluded codes as ';'-joined code
+            # cells, as the CLI table does (QC-200), not a clipped
+            # {'source': ...} dict repr.
             return render_output(
-                {"results": payload["rules"]}, output_format="table", max_rows=None
+                {"results": [flatten_optimize_rule_row(row) for row in payload["rules"]]},
+                output_format="table",
+                max_rows=None,
             )
         # QC-205 (LOW): no title — matches the CLI tree render for the same
         # valueset (the CLI emits no title line).
