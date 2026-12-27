@@ -66,3 +66,31 @@ def test_batch_expand_still_refuses_an_unknown_body_name_ev5694_1(client):
                                          _parameters({"name": "zz", "valueString": "1"}))
     assert status == 400
     assert "zz" in outcome["issue"][0]["diagnostics"]
+
+
+# ---------------------------------------------------------------------------
+# EV5694-2 (MEDIUM) — the batch refused version / systemVersion on ValueSet
+# $validate-code where the direct route serves them as accepted no-ops
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("name", ["version", "systemVersion"])
+def test_vs_validate_version_is_an_accepted_no_op_in_a_batch_ev5694_2(client, method, name):
+    if method == "GET":
+        url = f"ValueSet/$validate-code?system={SNOMED}&code=73211009&{name}=1"
+        body = None
+    else:
+        url = "ValueSet/$validate-code"
+        body = _parameters({"name": "system", "valueUri": SNOMED}, {"name": "code", "valueCode": "73211009"},
+                           {"name": name, "valueString": "1"})
+    direct = _direct(client, method, url, body)
+    assert direct.status_code == 200, direct.text
+    status, outcome, resource = _batch_resource(client, method, url, body)
+    assert status == 200, outcome
+    assert resource["parameter"][0] == {"name": "result", "valueBoolean": True}
+
+
+def test_cs_lookup_still_refuses_version_in_a_batch_ev5694_2(client):
+    status, outcome, _ = _batch_resource(client, "GET", LOOKUP + "&version=1", None)
+    assert status == 400
+    assert "version is not supported" in outcome["issue"][0]["diagnostics"]

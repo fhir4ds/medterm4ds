@@ -2872,30 +2872,26 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                         f"{', '.join(sorted(unknown))}.",
                     )
             # Validation wings: version/systemVersion (H1/U4) and
-            # date (EB/H4) — on whichever channel carries them.
+            # date (EB/H4) — on whichever channel carries them. The
+            # direct ValueSet/$validate-code route serves version and
+            # systemVersion as accepted no-ops (AGENTS.md NOT A BUG
+            # registry: the H1 refusal is the CodeSystem surface's until a
+            # harmonization chunk flips both); the seam refused them where
+            # the direct route served them (EV5694-2). Date is a shape
+            # check on every operation.
+            _versions = () if path == "/ValueSet/$validate-code" else (
+                "version", "systemVersion",
+            )
             _vpairs: list[tuple[str | None, str]] = []
             if method == "GET":
-                _vpairs = [
-                    (params.get("version"), "version"),
-                    (params.get("systemVersion"), "systemVersion"),
+                _vpairs = [(params.get(n), n) for n in _versions] + [
                     (params.get("date"), "date"),
                 ]
             elif body_resource:
                 _vpairs = [
-                    (
-                        _raw_parameter_value(body_resource, "version"),
-                        "version",
-                    ),
-                    (
-                        _raw_parameter_value(
-                            body_resource, "systemVersion"
-                        ),
-                        "systemVersion",
-                    ),
-                    (
-                        _raw_parameter_value(body_resource, "date"),
-                        "date",
-                    ),
+                    (_raw_parameter_value(body_resource, n), n) for n in _versions
+                ] + [
+                    (_raw_parameter_value(body_resource, "date"), "date"),
                 ]
             for val, name in _vpairs:
                 if val is None or val == "":
