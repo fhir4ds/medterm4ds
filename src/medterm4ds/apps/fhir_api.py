@@ -768,6 +768,11 @@ _EXPAND_KNOWN_PARAMS = frozenset(
      "date", "valueSetVersion", "_format")
     + _EXPAND_UNSUPPORTED_PARAMS
 )
+# EV5694-1: the In parameter ``valueSet`` (0..1 ValueSet, R4
+# valueset-operation-expand.html) arrives as ``parameter[].resource`` in a
+# POST body and names no query parameter. One body-side set for the direct
+# POST route and the batch seam, which each patched it in (or not) before.
+_EXPAND_BODY_KNOWN_PARAMS = _EXPAND_KNOWN_PARAMS | {"valueSet"}
 
 # U3 fix (TS-17): unknown-query-param rejection extended from $expand to
 # the other CodeSystem operations (the EA family was op-scoped — FastAPI
@@ -2857,7 +2862,8 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                             else ()
                         )
                     )
-                    and n not in known
+                    and n not in (_EXPAND_BODY_KNOWN_PARAMS
+                                  if path == "/ValueSet/$expand" else known)
                 }
                 if unknown:
                     return _batch_error_entry(
@@ -5584,7 +5590,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
         if resource_type != "ValueSet":
             unknown_body = (
                 _parameter_names_present(body)
-                - set(_EXPAND_KNOWN_PARAMS) - {"valueSet"}
+                - set(_EXPAND_BODY_KNOWN_PARAMS)
             )
             if unknown_body:
                 return _fhir_error_response(
@@ -5675,7 +5681,7 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 "This server does not implement them; per FHIR R4 §4.9.2 "
                 "they are rejected rather than silently ignored.",
             )
-        known_names = set(_EXPAND_KNOWN_PARAMS) | {"valueSet"}
+        known_names = set(_EXPAND_BODY_KNOWN_PARAMS)
         unknown = body_names - known_names
         if unknown:
             return _fhir_error_response(
