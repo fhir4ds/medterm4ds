@@ -57,3 +57,80 @@ def test_facade_name_search_refuses_the_surrogate_before_the_engine_ev5690_1(eng
     with pytest.raises(ValueError, match="query contains a lone UTF-16 surrogate"):
         terms.search("dia\ud800betes")
     assert [row.code.code for row in terms.search("diabetes", limit=2)]  # the guard changes nothing else
+
+
+# ---------------------------------------------------------------------------
+# EV5690-2 (MEDIUM) — the context walks behind diagnosis_codes / procedure_codes
+# ---------------------------------------------------------------------------
+
+def _wide_parent_db(tmp_path: Path, children: int) -> Path:
+    """ICD-10-CM 'P0' with ``children`` direct children under PAR rows."""
+    path = tmp_path / "wide.duckdb"
+    con = duckdb.connect(str(path))
+    con.execute(
+        "CREATE TABLE mrconso (CODE VARCHAR, TTY VARCHAR, STR VARCHAR, AUI VARCHAR,"
+        " SUPPRESS VARCHAR, SAB VARCHAR, CUI VARCHAR)"
+    )
+    atoms = [("P0", "PT", "Zebra parent syndrome", "AP0", "N", "ICD10CM", "CP0")]
+    edges = []
+    for index in range(children):
+        code, aui = f"P0.{index:03d}", f"AC{index:03d}"
+        atoms.append((code, "PT", f"Zebra parent syndrome type {index}", aui, "N", "ICD10CM", f"CC{index}"))
+        edges += [(aui, "AP0", None, "PAR"), ("AP0", aui, None, "CHD")]
+    con.executemany("INSERT INTO mrconso VALUES (?, ?, ?, ?, ?, ?, ?)", atoms)
+    con.execute("CREATE TABLE mrrel (AUI1 VARCHAR, AUI2 VARCHAR, RELA VARCHAR, REL VARCHAR)")
+    con.executemany("INSERT INTO mrrel VALUES (?, ?, ?, ?)", edges)
+    con.close()
+    return path
+
+
+def _engine_on(path: Path):
+    from medterm4ds.engines.duckdb import LocalDuckDBEngine
+
+    con = duckdb.connect(str(path), read_only=True)
+    return LocalDuckDBEngine(con), con
+
+
+def test_context_descendants_are_bounded_and_the_cut_is_signalled_ev5690_2(tmp_path):
+    from medterm4ds.domains import terminology
+    from medterm4ds.domains.terminology import MAX_CONTEXT_RELATIONS
+
+    engine, con = _engine_on(_wide_parent_db(tmp_path, MAX_CONTEXT_RELATIONS + 5))
+    try:
+        payload = terminology.diagnosis_codes(
+            "Zebra parent syndrome", engine=engine, descendant_depth=1, include_ancestors=True,
+        )
+    finally:
+        con.close()
+    assert payload["result_count"] == 20  # the search is untouched
+    assert len(payload["descendants"]) == MAX_CONTEXT_RELATIONS
+    assert payload["descendants_truncated"] is True
+    # The nine searched children each name P0 as their parent: nothing to cut.
+    assert len(payload["ancestors"]) == 9 and payload["ancestors_truncated"] is False
+
+
+def test_context_descendants_below_the_bound_carry_no_cut_ev5690_2(tmp_path):
+    from medterm4ds.domains import terminology
+
+    engine, con = _engine_on(_wide_parent_db(tmp_path, 4))
+    try:
+        payload = terminology.diagnosis_codes("Zebra parent syndrome type 003", engine=engine, descendant_depth=1)
+    finally:
+        con.close()
+    assert payload["descendants"] == [] and payload["descendants_truncated"] is False
+    assert "ancestors" not in payload and "ancestors_truncated" not in payload
+
+
+def test_mcp_diagnosis_codes_result_is_bounded_ev5690_2(tmp_path):
+    pytest.importorskip("mcp")
+    from medterm4ds.apps.mcp import McpRuntime, McpSettings
+    from medterm4ds.domains.terminology import MAX_CONTEXT_RELATIONS
+
+    runtime = McpRuntime(McpSettings(db_path=_wide_parent_db(tmp_path, MAX_CONTEXT_RELATIONS + 5), prepare_cache=False))
+    runtime.open()
+    try:
+        answer = runtime.diagnosis_codes(condition="Zebra parent syndrome", descendant_depth=1)
+    finally:
+        runtime.close()
+    assert len(answer["descendants"]) == MAX_CONTEXT_RELATIONS
+    assert answer["descendants_truncated"] is True

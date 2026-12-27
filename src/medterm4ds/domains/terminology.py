@@ -32,6 +32,11 @@ _SMART_CROSS_REFERENCE_TARGETS = {
     "HCPCS": ("CPT", "SNOMEDCT_US", "RXNORM"),
 }
 
+# Rows per context list (``descendants`` / ``ancestors``) beside a domain
+# search (EV5690-2). The context is a companion to at most ten search rows,
+# never the answer; a larger neighbourhood is ``discover``'s to give.
+MAX_CONTEXT_RELATIONS = 200
+
 
 
 def terminology_search(
@@ -484,19 +489,32 @@ def _add_context_relations(
     include_ancestors: bool | None,
 ) -> None:
     refs = [CodeRef(row["source"], row["code"]) for row in payload.get("results", [])[:10]]
-    if descendant_depth:
-        descendants = get_code_relations(
-            refs,
-            engine=engine,
-            direction="descendants",
-            max_depth=min(max(descendant_depth, 1), 3),
-        )
-        payload["descendants"] = [row.to_dict() for row in descendants]
+    if descendant_depth is not None:
+        descendants, cut = _context_walk(engine, refs, "descendants", descendant_depth)
+        payload["descendants"] = descendants
+        payload["descendants_truncated"] = cut
     if include_ancestors:
-        ancestors = get_code_relations(
-            refs,
-            engine=engine,
-            direction="ancestors",
-            max_depth=3,
-        )
-        payload["ancestors"] = [row.to_dict() for row in ancestors]
+        ancestors, cut = _context_walk(engine, refs, "ancestors", 3)
+        payload["ancestors"] = ancestors
+        payload["ancestors_truncated"] = cut
+
+
+def _context_walk(
+    engine, refs: Sequence[CodeRef], direction: str, max_depth: int
+) -> tuple[list[dict[str, Any]], bool]:
+    """Relations for the context of a search, cut at ``MAX_CONTEXT_RELATIONS``.
+
+    Returns the rows and whether the cut dropped any. EV5690-2 (MEDIUM):
+    the walk had no row limit, and one broad root answered 62,790 rows
+    (23 MB) as an MCP tool result, the QC-216 shape on ``discover``'s
+    sibling. One row past the bound proves more existed, as the MCP
+    ``code_relations`` ``truncated`` flag does.
+    """
+    rows = get_code_relations(
+        refs,
+        engine=engine,
+        direction=direction,
+        max_depth=max_depth,
+        limit=MAX_CONTEXT_RELATIONS + 1,
+    )
+    return [row.to_dict() for row in rows[:MAX_CONTEXT_RELATIONS]], len(rows) > MAX_CONTEXT_RELATIONS
