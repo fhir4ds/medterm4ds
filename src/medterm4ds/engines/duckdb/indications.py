@@ -34,7 +34,24 @@ _INDICATION_TARGET_TTYS = ("IN", "MIN", "SCDG")
 def validate_indication_relationships(relationship_types: Sequence[str] | str | None) -> tuple[str, ...]:
     if relationship_types is None:
         return _DEFAULT_INDICATION_RELATIONSHIPS
-    raw_values = [relationship_types] if isinstance(relationship_types, str) else list(relationship_types)
+    # EV5691-2 (LOW): a comma-separated string is the house list form
+    # (EV5686-1); an explicitly-empty list must not widen to the default
+    # (QC-395, cross_reference's to_sources rule); a non-string entry is
+    # named rather than answered with AttributeError.
+    if isinstance(relationship_types, str):
+        raw_values: list[object] = relationship_types.split(",")
+    elif isinstance(relationship_types, Sequence) and not isinstance(relationship_types, (str, bytes)):
+        raw_values = list(relationship_types)
+    else:
+        raise TypeError(
+            "relationship_types must be a list of strings or a comma-separated "
+            f"string, got {type(relationship_types).__name__}"
+        )
+    for value in raw_values:
+        if not isinstance(value, str):
+            raise TypeError(
+                f"relationship_types entry must be a string, got {type(value).__name__}"
+            )
     relationships = tuple(
         dict.fromkeys(
             value.strip().lower()
@@ -53,7 +70,12 @@ def validate_indication_relationships(relationship_types: Sequence[str] | str | 
             + ". Supported values: "
             + ", ".join(sorted(_ALLOWED_INDICATION_RELATIONSHIPS))
         )
-    return relationships or _DEFAULT_INDICATION_RELATIONSHIPS
+    if not relationships:
+        raise ValueError(
+            "relationship_types must name at least one relationship when provided "
+            "(None selects may_treat)."
+        )
+    return relationships
 
 
 def query_condition_medication_relationships(
