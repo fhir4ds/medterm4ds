@@ -6707,7 +6707,14 @@ def create_fhir_app(settings: FhirApiSettings | None = None) -> Any:
                 "resource": d,
                 "search": {"mode": "match"},
             })
-        return {"resourceType": "Bundle", "type": "searchset", "total": len(entries), "entry": entries}
+        # EV5684-5 (QC-07): no ``entry: []`` — the $search page builder and
+        # build_*_bundle omit the key when it is empty (QC-330).
+        bundle: dict[str, Any] = {
+            "resourceType": "Bundle", "type": "searchset", "total": len(entries),
+        }
+        if entries:
+            bundle["entry"] = entries
+        return bundle
 
     def _do_search(engine: LocalDuckDBEngine,
         query_text: str,
