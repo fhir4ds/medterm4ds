@@ -1,0 +1,880 @@
+{
+ "arms": {
+  "candidate": {
+   "fixture_cold_engine": {
+    "client_construction_ms": 803.102231991943,
+    "first_request_ms": 6.2537649646401405,
+    "second_request_ms": 2.63450900092721,
+    "cold_to_warm_ratio": 2.3737876630670613,
+    "status": 200
+   },
+   "search_rows": {
+    "search lexical sources=all count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 20
+    },
+    "search lexical sources=RXNORM count=1": {
+     "metformin": 1,
+     "chest pain": 1,
+     "hemoglobin a1c": 1
+    },
+    "search lexical sources=RXNORM count=5": {
+     "metformin": 5,
+     "chest pain": 5,
+     "hemoglobin a1c": 3
+    },
+    "search lexical sources=RXNORM count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 3
+    },
+    "search semantic sources=all count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 20
+    },
+    "search semantic sources=RXNORM count=1": {
+     "metformin": 1,
+     "chest pain": 1,
+     "hemoglobin a1c": 1
+    },
+    "search semantic sources=RXNORM count=5": {
+     "metformin": 5,
+     "chest pain": 5,
+     "hemoglobin a1c": 5
+    },
+    "search semantic sources=RXNORM count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 20
+    },
+    "search hybrid sources=all count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 20
+    },
+    "search hybrid sources=RXNORM count=1": {
+     "metformin": 1,
+     "chest pain": 1,
+     "hemoglobin a1c": 1
+    },
+    "search hybrid sources=RXNORM count=5": {
+     "metformin": 5,
+     "chest pain": 5,
+     "hemoglobin a1c": 5
+    },
+    "search hybrid sources=RXNORM count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 20
+    },
+    "search canonical sources=all count=20": {
+     "metformin": 13,
+     "chest pain": 9,
+     "hemoglobin a1c": 2
+    },
+    "search canonical sources=RXNORM count=1": {
+     "metformin": 1,
+     "chest pain": 0,
+     "hemoglobin a1c": 0
+    },
+    "search canonical sources=RXNORM count=5": {
+     "metformin": 5,
+     "chest pain": 0,
+     "hemoglobin a1c": 0
+    },
+    "search canonical sources=RXNORM count=20": {
+     "metformin": 12,
+     "chest pain": 0,
+     "hemoglobin a1c": 0
+    }
+   },
+   "medterm4ds_file": "/home/jmontavon/src/medterm4ds/src/medterm4ds/__init__.py",
+   "medterm4ds_version": "0.0.18",
+   "python": "3.13.13",
+   "duckdb": "1.5.3",
+   "torch": "2.12.1",
+   "faiss": "1.14.3",
+   "numpy": "2.4.6",
+   "wall_s": 199.4,
+   "round_s": 202.7
+  },
+  "control": {
+   "fixture_cold_engine": {
+    "client_construction_ms": 787.7340160193853,
+    "first_request_ms": 5.982283037155867,
+    "second_request_ms": 2.503279014490545,
+    "cold_to_warm_ratio": 2.389778767179635,
+    "status": 200
+   },
+   "search_rows": {
+    "search lexical sources=all count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 20
+    },
+    "search lexical sources=RXNORM count=1": {
+     "metformin": 1,
+     "chest pain": 1,
+     "hemoglobin a1c": 0
+    },
+    "search lexical sources=RXNORM count=5": {
+     "metformin": 5,
+     "chest pain": 5,
+     "hemoglobin a1c": 0
+    },
+    "search lexical sources=RXNORM count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 0
+    },
+    "search semantic sources=all count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 20
+    },
+    "search semantic sources=RXNORM count=1": {
+     "metformin": 1,
+     "chest pain": 1,
+     "hemoglobin a1c": 0
+    },
+    "search semantic sources=RXNORM count=5": {
+     "metformin": 5,
+     "chest pain": 5,
+     "hemoglobin a1c": 0
+    },
+    "search semantic sources=RXNORM count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 1
+    },
+    "search hybrid sources=all count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 20
+    },
+    "search hybrid sources=RXNORM count=1": {
+     "metformin": 1,
+     "chest pain": 1,
+     "hemoglobin a1c": 0
+    },
+    "search hybrid sources=RXNORM count=5": {
+     "metformin": 5,
+     "chest pain": 5,
+     "hemoglobin a1c": 0
+    },
+    "search hybrid sources=RXNORM count=20": {
+     "metformin": 20,
+     "chest pain": 20,
+     "hemoglobin a1c": 0
+    },
+    "search canonical sources=all count=20": {
+     "metformin": 13,
+     "chest pain": 9,
+     "hemoglobin a1c": 2
+    },
+    "search canonical sources=RXNORM count=1": {
+     "metformin": 1,
+     "chest pain": 0,
+     "hemoglobin a1c": 0
+    },
+    "search canonical sources=RXNORM count=5": {
+     "metformin": 5,
+     "chest pain": 0,
+     "hemoglobin a1c": 0
+    },
+    "search canonical sources=RXNORM count=20": {
+     "metformin": 12,
+     "chest pain": 0,
+     "hemoglobin a1c": 0
+    }
+   },
+   "medterm4ds_file": "/tmp/opencode/bench/control/src/medterm4ds/__init__.py",
+   "medterm4ds_version": "0.0.17",
+   "python": "3.13.13",
+   "duckdb": "1.5.3",
+   "torch": "2.12.1",
+   "faiss": "1.14.3",
+   "numpy": "2.4.6",
+   "wall_s": 219.5,
+   "round_s": 222.8
+  }
+ },
+ "candidate_head": "49dac92",
+ "machine": {
+  "platform": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.35",
+  "cpu_count": 32,
+  "loadavg_1m_start": 5.806640625
+ },
+ "rows": [
+  {
+   "probe": "$closure add 2 concepts",
+   "candidate": {
+    "median_ms": 0.001,
+    "q1_ms": 0.0,
+    "q3_ms": 0.001,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 0.001,
+    "q1_ms": 0.0,
+    "q3_ms": 0.001,
+    "n": 75
+   },
+   "ratio": 1.0
+  },
+  {
+   "probe": "$expand isa SNOMED",
+   "candidate": {
+    "median_ms": 107.964,
+    "q1_ms": 105.458,
+    "q3_ms": 110.56,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 95.402,
+    "q1_ms": 93.674,
+    "q3_ms": 98.197,
+    "n": 75
+   },
+   "ratio": 1.132
+  },
+  {
+   "probe": "$lookup SNOMED",
+   "candidate": {
+    "median_ms": 13.499,
+    "q1_ms": 12.929,
+    "q3_ms": 14.127,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 13.332,
+    "q1_ms": 12.909,
+    "q3_ms": 13.786,
+    "n": 75
+   },
+   "ratio": 1.013
+  },
+  {
+   "probe": "$search metformin",
+   "candidate": {
+    "median_ms": 28.56,
+    "q1_ms": 27.116,
+    "q3_ms": 29.632,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 29.742,
+    "q1_ms": 28.729,
+    "q3_ms": 31.278,
+    "n": 75
+   },
+   "ratio": 0.96
+  },
+  {
+   "probe": "$subsumes depth 8",
+   "candidate": {
+    "median_ms": 476.912,
+    "q1_ms": 472.965,
+    "q3_ms": 485.168,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 373.063,
+    "q1_ms": 369.36,
+    "q3_ms": 381.938,
+    "n": 75
+   },
+   "ratio": 1.278
+  },
+  {
+   "probe": "$subsumes parent-child",
+   "candidate": {
+    "median_ms": 100.925,
+    "q1_ms": 98.877,
+    "q3_ms": 102.207,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 90.777,
+    "q1_ms": 88.826,
+    "q3_ms": 95.19,
+    "n": 75
+   },
+   "ratio": 1.112
+  },
+  {
+   "probe": "$translate SNOMED->ICD-10-CM",
+   "candidate": {
+    "median_ms": 646.931,
+    "q1_ms": 641.194,
+    "q3_ms": 656.103,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 646.183,
+    "q1_ms": 641.287,
+    "q3_ms": 657.676,
+    "n": 75
+   },
+   "ratio": 1.001
+  },
+  {
+   "probe": "REST /resolve 2 codes",
+   "candidate": {
+    "median_ms": 22.573,
+    "q1_ms": 21.93,
+    "q3_ms": 23.2,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 22.462,
+    "q1_ms": 21.922,
+    "q3_ms": 22.873,
+    "n": 75
+   },
+   "ratio": 1.005
+  },
+  {
+   "probe": "batch 10 $lookup",
+   "candidate": {
+    "median_ms": 125.446,
+    "q1_ms": 124.363,
+    "q3_ms": 127.166,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 125.12,
+    "q1_ms": 124.029,
+    "q3_ms": 129.302,
+    "n": 75
+   },
+   "ratio": 1.003
+  },
+  {
+   "probe": "fixture $closure",
+   "candidate": {
+    "median_ms": 25.119,
+    "q1_ms": 23.633,
+    "q3_ms": 26.411,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 21.196,
+    "q1_ms": 20.161,
+    "q3_ms": 22.209,
+    "n": 75
+   },
+   "ratio": 1.185
+  },
+  {
+   "probe": "fixture $expand filter",
+   "candidate": {
+    "median_ms": 4.879,
+    "q1_ms": 4.74,
+    "q3_ms": 5.142,
+    "n": 125
+   },
+   "control": {
+    "median_ms": 4.866,
+    "q1_ms": 4.728,
+    "q3_ms": 5.079,
+    "n": 125
+   },
+   "ratio": 1.003
+  },
+  {
+   "probe": "fixture $expand isa",
+   "candidate": {
+    "median_ms": 9.591,
+    "q1_ms": 9.012,
+    "q3_ms": 10.509,
+    "n": 125
+   },
+   "control": {
+    "median_ms": 8.369,
+    "q1_ms": 8.029,
+    "q3_ms": 8.679,
+    "n": 125
+   },
+   "ratio": 1.146
+  },
+  {
+   "probe": "fixture $expand list",
+   "candidate": {
+    "median_ms": 0.869,
+    "q1_ms": 0.774,
+    "q3_ms": 0.962,
+    "n": 125
+   },
+   "control": {
+    "median_ms": 0.897,
+    "q1_ms": 0.855,
+    "q3_ms": 0.959,
+    "n": 125
+   },
+   "ratio": 0.969
+  },
+  {
+   "probe": "fixture $lookup",
+   "candidate": {
+    "median_ms": 2.203,
+    "q1_ms": 2.123,
+    "q3_ms": 2.299,
+    "n": 125
+   },
+   "control": {
+    "median_ms": 2.184,
+    "q1_ms": 2.088,
+    "q3_ms": 2.359,
+    "n": 125
+   },
+   "ratio": 1.009
+  },
+  {
+   "probe": "fixture $lookup json",
+   "candidate": {
+    "median_ms": 2.242,
+    "q1_ms": 2.195,
+    "q3_ms": 2.335,
+    "n": 125
+   },
+   "control": {
+    "median_ms": 2.203,
+    "q1_ms": 2.131,
+    "q3_ms": 2.318,
+    "n": 125
+   },
+   "ratio": 1.018
+  },
+  {
+   "probe": "fixture $lookup xml",
+   "candidate": {
+    "median_ms": 2.269,
+    "q1_ms": 2.17,
+    "q3_ms": 2.419,
+    "n": 125
+   },
+   "control": {
+    "median_ms": 2.233,
+    "q1_ms": 2.153,
+    "q3_ms": 2.417,
+    "n": 125
+   },
+   "ratio": 1.016
+  },
+  {
+   "probe": "fixture $subsumes",
+   "candidate": {
+    "median_ms": 5.822,
+    "q1_ms": 5.635,
+    "q3_ms": 6.196,
+    "n": 125
+   },
+   "control": {
+    "median_ms": 5.439,
+    "q1_ms": 5.296,
+    "q3_ms": 5.832,
+    "n": 125
+   },
+   "ratio": 1.07
+  },
+  {
+   "probe": "fixture $translate",
+   "candidate": {
+    "median_ms": 3.382,
+    "q1_ms": 3.296,
+    "q3_ms": 3.576,
+    "n": 125
+   },
+   "control": {
+    "median_ms": 3.321,
+    "q1_ms": 3.243,
+    "q3_ms": 3.466,
+    "n": 125
+   },
+   "ratio": 1.018
+  },
+  {
+   "probe": "fixture $validate-code",
+   "candidate": {
+    "median_ms": 2.193,
+    "q1_ms": 2.134,
+    "q3_ms": 2.309,
+    "n": 125
+   },
+   "control": {
+    "median_ms": 2.115,
+    "q1_ms": 2.053,
+    "q3_ms": 2.225,
+    "n": 125
+   },
+   "ratio": 1.037
+  },
+  {
+   "probe": "fixture $validate-code VS",
+   "candidate": {
+    "median_ms": 2.209,
+    "q1_ms": 2.142,
+    "q3_ms": 2.33,
+    "n": 125
+   },
+   "control": {
+    "median_ms": 2.215,
+    "q1_ms": 2.13,
+    "q3_ms": 2.34,
+    "n": 125
+   },
+   "ratio": 0.997
+  },
+  {
+   "probe": "hierarchy ancestors ICD10CM E11.9 depth 40",
+   "candidate": {
+    "median_ms": 93.866,
+    "q1_ms": 92.252,
+    "q3_ms": 97.77,
+    "n": 40
+   },
+   "control": {
+    "median_ms": 86.479,
+    "q1_ms": 83.106,
+    "q3_ms": 90.153,
+    "n": 40
+   },
+   "ratio": 1.085
+  },
+  {
+   "probe": "hierarchy ancestors SNOMED 44054006 depth 40",
+   "candidate": {
+    "median_ms": 1590.195,
+    "q1_ms": 1569.546,
+    "q3_ms": 1603.893,
+    "n": 40
+   },
+   "control": {
+    "median_ms": 428.889,
+    "q1_ms": 422.21,
+    "q3_ms": 434.782,
+    "n": 40
+   },
+   "ratio": 3.708
+  },
+  {
+   "probe": "hierarchy descendants SNOMED 73211009 depth 3 limit 200",
+   "candidate": {
+    "median_ms": 165.268,
+    "q1_ms": 161.084,
+    "q3_ms": 167.409,
+    "n": 40
+   },
+   "control": {
+    "median_ms": 149.667,
+    "q1_ms": 147.197,
+    "q3_ms": 155.087,
+    "n": 40
+   },
+   "ratio": 1.104
+  },
+  {
+   "probe": "optimize SNOMED 3 codes",
+   "candidate": {
+    "median_ms": 21550.639,
+    "q1_ms": 21344.052,
+    "q3_ms": 21827.195,
+    "n": 10
+   },
+   "control": {
+    "median_ms": 34457.719,
+    "q1_ms": 34382.325,
+    "q3_ms": 34995.164,
+    "n": 10
+   },
+   "ratio": 0.625
+  },
+  {
+   "probe": "resolve 5000 codes",
+   "candidate": {
+    "median_ms": 19795.446,
+    "q1_ms": 19721.837,
+    "q3_ms": 19822.211,
+    "n": 10
+   },
+   "control": {
+    "median_ms": 19753.997,
+    "q1_ms": 19733.311,
+    "q3_ms": 19783.089,
+    "n": 10
+   },
+   "ratio": 1.002
+  },
+  {
+   "probe": "search canonical sources=RXNORM count=1",
+   "candidate": {
+    "median_ms": 46.239,
+    "q1_ms": 33.979,
+    "q3_ms": 48.077,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 47.288,
+    "q1_ms": 46.137,
+    "q3_ms": 48.763,
+    "n": 75
+   },
+   "ratio": 0.978
+  },
+  {
+   "probe": "search canonical sources=RXNORM count=20",
+   "candidate": {
+    "median_ms": 45.478,
+    "q1_ms": 44.183,
+    "q3_ms": 47.19,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 45.639,
+    "q1_ms": 44.279,
+    "q3_ms": 46.948,
+    "n": 75
+   },
+   "ratio": 0.996
+  },
+  {
+   "probe": "search canonical sources=RXNORM count=5",
+   "candidate": {
+    "median_ms": 46.679,
+    "q1_ms": 44.981,
+    "q3_ms": 48.126,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 46.788,
+    "q1_ms": 45.691,
+    "q3_ms": 48.306,
+    "n": 75
+   },
+   "ratio": 0.998
+  },
+  {
+   "probe": "search canonical sources=all count=20",
+   "candidate": {
+    "median_ms": 31.347,
+    "q1_ms": 29.735,
+    "q3_ms": 43.736,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 48.293,
+    "q1_ms": 46.954,
+    "q3_ms": 49.851,
+    "n": 75
+   },
+   "ratio": 0.649
+  },
+  {
+   "probe": "search hybrid sources=RXNORM count=1",
+   "candidate": {
+    "median_ms": 45.686,
+    "q1_ms": 42.775,
+    "q3_ms": 141.544,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 36.459,
+    "q1_ms": 25.895,
+    "q3_ms": 42.353,
+    "n": 75
+   },
+   "ratio": 1.253
+  },
+  {
+   "probe": "search hybrid sources=RXNORM count=20",
+   "candidate": {
+    "median_ms": 39.981,
+    "q1_ms": 35.024,
+    "q3_ms": 90.61,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 42.884,
+    "q1_ms": 39.047,
+    "q3_ms": 50.734,
+    "n": 75
+   },
+   "ratio": 0.932
+  },
+  {
+   "probe": "search hybrid sources=RXNORM count=5",
+   "candidate": {
+    "median_ms": 41.928,
+    "q1_ms": 38.9,
+    "q3_ms": 133.674,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 39.938,
+    "q1_ms": 28.964,
+    "q3_ms": 44.67,
+    "n": 75
+   },
+   "ratio": 1.05
+  },
+  {
+   "probe": "search hybrid sources=all count=20",
+   "candidate": {
+    "median_ms": 116.927,
+    "q1_ms": 97.112,
+    "q3_ms": 143.397,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 101.232,
+    "q1_ms": 86.673,
+    "q3_ms": 140.729,
+    "n": 75
+   },
+   "ratio": 1.155
+  },
+  {
+   "probe": "search lexical sources=RXNORM count=1",
+   "candidate": {
+    "median_ms": 1.646,
+    "q1_ms": 0.372,
+    "q3_ms": 1.742,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 2.049,
+    "q1_ms": 1.963,
+    "q3_ms": 2.219,
+    "n": 75
+   },
+   "ratio": 0.803
+  },
+  {
+   "probe": "search lexical sources=RXNORM count=20",
+   "candidate": {
+    "median_ms": 2.323,
+    "q1_ms": 0.467,
+    "q3_ms": 2.718,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 4.499,
+    "q1_ms": 4.224,
+    "q3_ms": 14.15,
+    "n": 75
+   },
+   "ratio": 0.516
+  },
+  {
+   "probe": "search lexical sources=RXNORM count=5",
+   "candidate": {
+    "median_ms": 1.67,
+    "q1_ms": 0.441,
+    "q3_ms": 1.842,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 2.323,
+    "q1_ms": 2.244,
+    "q3_ms": 2.452,
+    "n": 75
+   },
+   "ratio": 0.719
+  },
+  {
+   "probe": "search lexical sources=all count=20",
+   "candidate": {
+    "median_ms": 13.082,
+    "q1_ms": 5.878,
+    "q3_ms": 56.485,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 13.235,
+    "q1_ms": 5.925,
+    "q3_ms": 56.897,
+    "n": 75
+   },
+   "ratio": 0.988
+  },
+  {
+   "probe": "search semantic sources=RXNORM count=1",
+   "candidate": {
+    "median_ms": 20.603,
+    "q1_ms": 18.488,
+    "q3_ms": 75.686,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 18.801,
+    "q1_ms": 17.773,
+    "q3_ms": 20.209,
+    "n": 75
+   },
+   "ratio": 1.096
+  },
+  {
+   "probe": "search semantic sources=RXNORM count=20",
+   "candidate": {
+    "median_ms": 22.919,
+    "q1_ms": 20.087,
+    "q3_ms": 79.385,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 20.227,
+    "q1_ms": 19.561,
+    "q3_ms": 22.198,
+    "n": 75
+   },
+   "ratio": 1.133
+  },
+  {
+   "probe": "search semantic sources=RXNORM count=5",
+   "candidate": {
+    "median_ms": 21.597,
+    "q1_ms": 19.025,
+    "q3_ms": 95.021,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 18.744,
+    "q1_ms": 17.87,
+    "q3_ms": 20.637,
+    "n": 75
+   },
+   "ratio": 1.152
+  },
+  {
+   "probe": "search semantic sources=all count=20",
+   "candidate": {
+    "median_ms": 78.519,
+    "q1_ms": 77.058,
+    "q3_ms": 80.336,
+    "n": 75
+   },
+   "control": {
+    "median_ms": 78.967,
+    "q1_ms": 76.516,
+    "q3_ms": 81.358,
+    "n": 75
+   },
+   "ratio": 0.994
+  }
+ ],
+ "repeat": 15,
+ "generated": "2026-12-27T19:18:00+00:00",
+ "failures": [],
+ "control_head": "cef983b",
+ "rounds": 5,
+ "env": {
+  "MEDTERM4DS_NATIVE_THREADS": 8,
+  "duckdb_threads": 8,
+  "duckdb_memory_limit": "12GB",
+  "db": "data/umls_current.duckdb"
+ },
+ "order": "A/B, B/A, ... (candidate first in odd rounds)"
+}

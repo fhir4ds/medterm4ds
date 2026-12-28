@@ -178,12 +178,13 @@ class TestExpansionShapeControls:
             "/fhir/ValueSet/$expand",
             params={"url": DM_ISA_URL, "activeOnly": "true"},
         )
-        assert "url=" in r.json()["expansion"]["params"]
+        # EV5695-1: the echo is expansion.parameter (R4), name / value[x]
+        assert {"name": "url", "valueUri": DM_ISA_URL} in r.json()["expansion"]["parameter"]
         r2 = fhir_client.get(
             "/fhir/ValueSet/$expand",
             params={"filter": "diabetes", "count": 5},
         )
-        assert "filter=" in r2.json()["expansion"]["params"]
+        assert {"name": "filter", "valueString": "diabetes"} in r2.json()["expansion"]["parameter"]
 
     def test_c15_offset_absent_p1(self, fhir_client):
         """P1 re-verified in the output-shape context: expansion

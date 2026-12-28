@@ -90,7 +90,13 @@ class _LookupOps:
 
 
     def get_code_ttys(self, codes: Sequence[CodeRef]) -> list[CodeInfo]:
-        """Return active atoms and TTYs for input codes."""
+        """Return active atoms and TTYs for input codes.
+
+        EV5668-2 (LOW): the atoms of a code are ordered by the ranking
+        ``get_code_infos`` uses on the same path, so the first atom listed is
+        the one a lookup answers (the prepared path: the per-source ranking
+        of ``mt4ds.best_atoms``; the raw path: PT, MH, LN, then AUI).
+        """
         if not codes:
             return []
         ordered = [CodeRef(source=code.source, code=code.code) for code in codes]
@@ -102,6 +108,10 @@ class _LookupOps:
         for source, code_ordinals in grouped.items():
             with self._temp_code_ordinals(code_ordinals) as temp:
                 if self._table_exists("atoms"):
+                    from medterm4ds.engines.duckdb.prepared import _best_atom_order_sql
+
+                    # The ranking mt4ds.best_atoms is built with (it reads
+                    # source, tty, name and aui, and ends with aui).
                     source_rows = self.con.execute(
                         f"""
                         SELECT i.ordinal, a.code, a.name, a.cui, a.aui, a.tty, a.suppress
@@ -109,15 +119,7 @@ class _LookupOps:
                         JOIN mt4ds.atoms a ON a.code = i.code
                         WHERE a.source = ?
                           AND a.is_active = true
-                        ORDER BY i.ordinal,
-                                 CASE a.tty
-                                     WHEN 'PT' THEN 0
-                                     WHEN 'MH' THEN 1
-                                     WHEN 'LN' THEN 2
-                                     ELSE 3
-                                 END,
-                                 a.tty,
-                                 a.aui
+                        ORDER BY i.ordinal, {_best_atom_order_sql()}
                         """,
                         [source],
                     ).fetchall()
@@ -136,7 +138,6 @@ class _LookupOps:
                                      WHEN 'LN' THEN 2
                                      ELSE 3
                                  END,
-                                 c.TTY,
                                  c.AUI
                         """,
                         [source],

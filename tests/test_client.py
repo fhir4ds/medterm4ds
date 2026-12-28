@@ -93,7 +93,7 @@ class StaticTerminologyEngine:
             )
         ]
 
-    def get_patient_friendly_names(self, codes, max_depth=5):
+    def get_patient_friendly_names(self, codes, max_depth=5, resolve_mode="active_only"):
         return [
             FriendlyNameResult(
                 code=code,
@@ -303,7 +303,7 @@ def test_conceptmap_df_empty_batch_returns_canonical_schema():
     pytest.importorskip("pandas")
 
     class _EmptyFriendlyEngine(StaticTerminologyEngine):
-        def get_patient_friendly_names(self, codes, max_depth=5):
+        def get_patient_friendly_names(self, codes, max_depth=5, resolve_mode="active_only"):
             return []
 
     terms = mt.Terminology(_EmptyFriendlyEngine())
@@ -429,18 +429,16 @@ def test_resolve_df_empty_batch_returns_canonical_schema():
     empty_df = terms.resolve_df([])
 
     assert empty_df.shape[0] == 0
-    # 18 columns per CodeResolution.to_dict().
-    assert set(empty_df.columns) == {
-        "source", "code",
-        "resolved_source", "resolved_code",
-        "status", "match_type",
-        "input_display", "resolved_display",
-        "input_cui", "resolved_cui",
-        "input_aui", "resolved_aui",
-        "input_suppress", "resolved_suppress",
-        "replacement_relationship", "normalized_code",
-        "candidates", "matched_via",
-    }
+    # The record's columns (EV5680-1: this literal list and the one in
+    # client.py both missed candidates_truncated, EV5647-2).
+    assert list(empty_df.columns) == list(
+        CodeResolution(
+            input=CodeRef("RXNORM", "128793"),
+            resolved=None,
+            status="not_found",
+            match_type="not_found",
+        ).to_dict()
+    )
     # The critical downstream operation that KeyError'd pre-fix:
     assert empty_df["status"].notna().sum() == 0
 

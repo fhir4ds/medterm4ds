@@ -479,7 +479,8 @@ def test_s23_batch_empty_entry_list_returns_empty_response(fhir_client):
     body = r.json()
     assert body.get("resourceType") == "Bundle"
     assert body.get("type") == "batch-response"
-    assert body.get("entry") == []
+    # EV5693-2: an empty response Bundle omits entry (R4 json: no empty arrays)
+    assert "entry" not in body
 
 
 def test_s24_batch_entry_missing_request_isolated(fhir_client):

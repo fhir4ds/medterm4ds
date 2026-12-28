@@ -37,6 +37,17 @@ SOURCE_SAB_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def require_source_name(name: object, position: int) -> None:
+    """A source-filter entry must be a string (EV5648-4): a non-string is
+    a named ``TypeError`` naming its position. The one wording, for every
+    reader of a source list."""
+    if not isinstance(name, str):
+        raise TypeError(
+            f"sources[{position}] must be a string, got "
+            f"{type(name).__name__}"
+        )
+
+
 def expand_source_aliases(names) -> set[str]:
     """Resolve ``names`` to SABs and widen each with its pairwise SAB aliases.
 
@@ -45,17 +56,10 @@ def expand_source_aliases(names) -> set[str]:
     them), then widened pairwise. EV5649-1 (QC-16): the search modes used
     only the pairwise step, so ``sources=["SNOMED CT"]`` / ``["RXN"]`` /
     ``["ICD-10-CM"]`` silently returned nothing where the SAB served rows.
-
-    A non-string entry is a named ``TypeError`` (EV5648-4): it used to fail
-    on ``.upper()`` with a bare ``AttributeError``.
     """
     sab_names = []
     for position, name in enumerate(names):
-        if not isinstance(name, str):
-            raise TypeError(
-                f"sources[{position}] must be a string, got "
-                f"{type(name).__name__}"
-            )
+        require_source_name(name, position)
         sab_names.append(normalize_source(name.upper()))
     widened = set(sab_names)
     for name in tuple(widened):
@@ -133,6 +137,25 @@ DEFAULT_INVENTORY_SOURCES = (
 )
 
 
+def reject_lone_surrogate(field: str, value: str) -> None:
+    """Reject a string holding a lone UTF-16 surrogate (U+D800..U+DFFF).
+
+    EV5666-2 (MEDIUM): a lone surrogate is not a character. Python carries
+    one from ``surrogateescape`` decoding (a file path, an argv byte, a
+    Windows-1252 export) or a JSON reader, and it passes every ``str`` check.
+    The first thing that encodes it fails: DuckDB's binder raised a raw
+    ``RuntimeError`` and took the whole batch with it. The message is the
+    one ``services.search`` established for a query (EV5648-2), so every
+    field names itself the same way.
+    """
+    for index, character in enumerate(value):
+        if 0xD800 <= ord(character) <= 0xDFFF:
+            raise ValueError(
+                f"{field} contains a lone UTF-16 surrogate (U+{ord(character):04X}) "
+                f"at position {index}; it is not encodable text"
+            )
+
+
 def validate_source_sab(source: str) -> None:
     """Reject empty/whitespace and URI/OID-form source names.
 
@@ -158,6 +181,7 @@ def validate_source_sab(source: str) -> None:
             "source must be a non-empty vocabulary name (UMLS SAB, "
             f"e.g. SNOMEDCT_US), got {source!r}."
         )
+    reject_lone_surrogate("source", source)
     # The name is judged on its stripped form: a comma-separated inventory
     # carries its separators' spaces ('SNOMED, urn:oid:...').
     stripped = source.strip()
@@ -177,6 +201,7 @@ def validate_code_nonempty(code: str) -> None:
     """
     if not code.strip():
         raise ValueError(f"code must be a non-empty string, got {code!r}")
+    reject_lone_surrogate("code", code)
 
 
 def normalize_icd10_to_category(code: str) -> str:

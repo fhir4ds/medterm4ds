@@ -71,6 +71,9 @@ FHIR_URI_ALIASES: dict[str, str] = {
     "urn:oid:2.16.840.1.113883.6.103": "ICD9CM",
     "urn:oid:2.16.840.1.113883.6.3": "ICD10",
     "urn:oid:2.16.840.1.113883.6.69": "NDC",
+    # EV5667-2: ATC was the one advertised system without its OID (the
+    # identifier HL7 Terminology lists for http://www.whocc.no/atc).
+    "urn:oid:2.16.840.1.113883.6.77": "ATC",
     # Backwards-compat: the prior (incorrect) HCPCS URI was the THO
     # CodeSystem resource URL rather than the canonical system URI. Keep
     # it as an alias so existing clients that learned the wrong URI still
@@ -85,6 +88,10 @@ FHIR_URI_ALIASES: dict[str, str] = {
     # ATC aliases: the WHO-DDD site publishes the URI with a trailing slash
     # and an https variant. Both forms appear in the wild.
     "http://www.whocc.no/atc/": "ATC",
+    # EV5698-A1: the URI THO 5 publishes for RxNorm (US Core examples carry
+    # it). R4 rxnorm.html names the umls/rxnorm form, which stays the one
+    # the server advertises; this only widens what is accepted.
+    "http://www.nlm.nih.gov/research/rxnorm": "RXNORM",
     "https://www.whocc.no/atc": "ATC",
     "https://www.whocc.no/atc/": "ATC",
 }

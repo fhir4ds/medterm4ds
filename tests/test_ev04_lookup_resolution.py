@@ -55,7 +55,7 @@ class _HistoricalBrandEngine:
                 )
         return out
 
-    def get_patient_friendly_names(self, codes, max_depth=5):
+    def get_patient_friendly_names(self, codes, max_depth=5, resolve_mode="active_only"):
         return [
             FriendlyNameResult(
                 code=c,

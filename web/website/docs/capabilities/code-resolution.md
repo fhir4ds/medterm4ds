@@ -48,6 +48,22 @@ Outputs above were measured on the UMLS 2026AA database.
 | `ambiguous` | More than one replacement is known; `candidates` lists them and nothing is resolved |
 | `not_found` | Code does not exist in the source |
 
+## Resolve modes
+
+`terms.resolve(..., resolve_mode=...)` takes one of three modes:
+
+| Mode | Meaning |
+|---|---|
+| `historical` (default) | The full row of every code: `active`, `replaced`, `ambiguous`, `historical` or `not_found` |
+| `resolve_current` | The same rows; `resolved` carries the current code |
+| `active_only` | No replacement search: an active code answers `active`, every other code `not_found`; an NDC input is still translated to its RxNorm concept |
+
+Since 0.0.18, `active_only` answers the same whether a code is resolved alone
+or in a batch that holds an NDC: a same-source obsolete code is `not_found`
+(it could come back `replaced` or `historical`). An active row also carries
+the atom types `input_tty` and `resolved_tty` of the input and of the atom
+that answered.
+
 ## NDC resolution
 
 NDC (National Drug Code) inputs are resolved to RxNorm codes through the NDC

@@ -13,8 +13,11 @@ pip install medterm4ds
 # With DuckDB engine (required for local DB workflows)
 pip install "medterm4ds[duckdb]"
 
-# With FHIR R4 terminology server + intelligent search (BM25 + SapBERT)
+# With the FHIR R4 terminology server
 pip install "medterm4ds[fhir]"
+
+# With intelligent search (BM25 + SapBERT): mt.search(), CLI search, $search
+pip install "medterm4ds[search]"
 
 # With text extraction (NER + clinical NLP)
 pip install "medterm4ds[extraction]"
@@ -28,11 +31,17 @@ pip install "medterm4ds[all]"
 | Extra | Capabilities unlocked | Key dependencies |
 |---|---|---|
 | (none) | Core engine, CLI, MCP (basic) | duckdb |
-| `[fhir]` | FHIR R4 server, `mt.search()` (BM25 + SapBERT) | fastapi, torch, faiss |
-| `[extraction]` | `mt.extract()` (NER + ConText + search) | medspacy, transformers |
+| `[search]` | Intelligent search (BM25 + SapBERT): `mt.search()`, CLI `search`, FHIR `$search` | torch (`>=2.0.0,<2.14`), transformers, faiss-cpu |
+| `[fhir]` | FHIR R4 terminology server (`$search` needs `[search]` too) | fastapi, uvicorn, fhir.resources |
+| `[extraction]` | `mt.extract()` (NER + ConText) | gliner, medspacy, transformers |
 | `[api]` | REST API server | fastapi, uvicorn |
 | `[mcp]` | MCP server (37+ tools) | fastmcp |
 | `[dataframe]` | pandas/polars helpers | pandas, polars |
+
+Dependency ranges: `duckdb>=0.9.0,<2.0.2` (the suite runs on 1.5.6 and 2.0.1,
+the versions fhir4ds tests), and `torch>=2.0.0,<2.14` in the `search`, `all`
+and `dev` extras: torch 2.14 removes `torch.jit.script`, which the GLiNER
+model load path uses.
 
 ## Connecting to UMLS data
 

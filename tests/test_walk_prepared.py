@@ -345,6 +345,11 @@ def test_discover_limit_caps_descendant_rows_qc216(
     (depth=3) returned all 49,696 descendants (~18MB payload) in production."""
     from medterm4ds.domains.terminology import discover
 
+    # Since EV5692-1 `discover` with a code refuses a source the database
+    # does not carry, reading the sources from the raw mrconso table; the
+    # prepared-only fixture needs that table to say ICD10CM is present.
+    con.execute("CREATE TABLE mrconso (SAB VARCHAR, CODE VARCHAR)")
+    con.execute("INSERT INTO mrconso VALUES ('ICD10CM', 'ROOT')")
     engine = LocalDuckDBEngine(con)
     payload = discover("ICD10CM", engine=engine, code="ROOT", depth=2, limit=1)
     assert len(payload["descendants"]) == 1

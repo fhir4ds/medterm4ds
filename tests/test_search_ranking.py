@@ -264,6 +264,9 @@ class TestExactSurfaceFirst:
     def test_exact_flag_not_leaked_into_to_dict(self, search_svc):
         r = search_svc.lexical("Tylenol", count=1)[0]
         assert "_exact_surface" not in r.to_dict()
+        # WP-68 item 2: ``index_version`` joined the public shape (the
+        # identity of the index that produced the row). ``_exact_surface``
+        # stays internal ranking metadata and must not appear.
         assert set(r.to_dict()) == {
             "code",
             "source",
@@ -272,6 +275,7 @@ class TestExactSurfaceFirst:
             "score",
             "match_grade",
             "category",
+            "index_version",
         }
 
 

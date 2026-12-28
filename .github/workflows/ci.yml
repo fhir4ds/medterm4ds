@@ -48,13 +48,14 @@ jobs:
 
 
   duckdb-versions:
-    # Support matrix (2026-11-09): full suite must pass on every pinned
-    # DuckDB line we claim. 2.x is opt-in for users but required here.
+    # Support matrix (2026-12-16): the full suite must pass on the latest
+    # patch of each DuckDB minor line we admit, the same two slots fhir4ds
+    # tests, so an install of both packages resolves one DuckDB.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        duckdb-version: ["1.5.5", "1.5.6", "2.0.0"]
+        duckdb-version: ["1.5.6", "2.0.1"]
 
     steps:
       - uses: actions/checkout@v4

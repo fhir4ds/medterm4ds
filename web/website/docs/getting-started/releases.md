@@ -4,6 +4,62 @@ title: Releases
 
 This page tracks Medical Terminology for Data Science package releases.
 
+## 0.0.18
+
+A terminology-enrichment and contract release with three breaking changes
+(`expansion.parameter`, the patient-friendly engine signature, and
+`hierarchy(limit=N)` as a total). A database prepared before this release
+should run `medterm4ds data prepare-derived --db <db>`: it adds the walk
+tables for ICD-10 (WHO) and ICD-9-CM, stamps the terminology release, and
+keeps `optimize` on those two vocabularies from taking minutes per call.
+
+- **Terminology enrichment (Python API)**: `enrich_codes` validates and
+  normalizes a batch of codings against the engine's snapshot and answers
+  one outcome per coding (`auto_enriched`, `candidate`, `validated`,
+  `unresolved`, `ambiguous`, `inactive`, `invalid_code`); a malformed
+  coding never aborts a batch. The result is a versioned contract with a
+  JSON schema, and every result names the terminology release that produced
+  it. Python only: no CLI, MCP or FHIR command.
+- **Search**: every lexical, semantic or hybrid row carries `index_version`,
+  the index that produced it (`SearchService.served_index_version` answers
+  the same without a search), and `index_coverage` reports how many rows
+  each vocabulary has in the lexical or semantic index. A source-filtered
+  page is filled before it is cut, in every mode; a semantic fetch grows,
+  bounded, until the filter has its rows. An explicitly empty `sources`,
+  a bare string or a non-string entry is refused.
+- **`expansion.parameter` replaces `expansion.params` (breaking)**: a
+  ValueSet `$expand` echoes its input parameters as the R4 typed list.
+- **`PatientFriendlyEngine.get_patient_friendly_names` takes
+  `resolve_mode` (a protocol change)**, locally and over `connect_remote`.
+- **`hierarchy(limit=N)` is N rows in total** (it was N per source); the
+  context walk of `diagnosis_codes` / `procedure_codes` is capped at 200
+  rows per list and says so with `descendants_truncated` /
+  `ancestors_truncated`.
+- **ICD-10 (WHO) and ICD-9-CM are walkable**, and `$subsumes` is advertised
+  for them, on a database that has run `data prepare-derived`.
+- **`resolve_codes(..., resolve_mode="active_only")`**: a same-source
+  obsolete code beside an NDC answers `not_found`; rows carry `input_tty` /
+  `resolved_tty`, as do REST `/resolve` and `connect_remote`.
+- **Optimize is active-only** and refuses an empty `relationship`; MCP
+  `optimize` takes its rule format in `rule_format` (`output_format` is an
+  alias).
+- **Extraction**: the lexical mode floors at `probable` by default (semantic
+  and hybrid keep `certain`); an explicit `min_grade` wins in every mode.
+- **REST answers 503 at shutdown** and its request models are strict
+  (`"true"`, `1.0` and `"5"` are refused with 422).
+- **Input validation on the Python API**: a lone UTF-16 surrogate is a named
+  `ValueError`, `CodeRef.from_pair` a named `TypeError` for anything but a
+  2-item sequence, and `drugs_for_indication`, `discover`, `iter_concept_map`,
+  `terminology_search` and `cross_reference` name their invalid arguments.
+- **DuckDB range**: `duckdb>=0.9.0,<2.0.2` (was `<2.0.1`); the suite runs on
+  1.5.6 and 2.0.1, the versions fhir4ds tests. **`torch` is capped below
+  2.14** (2.14 removes `torch.jit.script`, which the GLiNER load path uses).
+- **Fixed**: a hierarchy edge counts when both codes are active (true
+  ICD-10 pairs answered `not-subsumed`); the recursive walk keeps one row per
+  concept and depth; CDC CPT↔CVX mappings carry the engine's preferred
+  terms; patient-friendly names over `connect_remote` keep the caller's
+  `resolve_mode`.
+
 ## 0.0.17
 
 A fix release for the default database.

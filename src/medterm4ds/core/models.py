@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,9 +40,25 @@ class CodeRef:
         medterm convention); that ambiguity was removed in v0.0.1 because it
         caused silent source/code swaps when refactoring between tuple and
         CodeRef forms.
+
+        EV5690-5 (LOW): a bare string, a 1- or 3-item tuple, None or a
+        number reached the unpacking and came back as Python's own
+        ``not enough values to unpack`` / ``cannot unpack non-iterable``
+        on every service that reads caller pairs through here. The shape
+        is checked and named once, in this constructor.
         """
-        source, code = pair
-        return cls(source=source, code=code)
+        if (
+            isinstance(pair, Sequence)
+            and not isinstance(pair, (str, bytes))
+            and len(pair) == 2
+        ):
+            source, code = pair
+            return cls(source=source, code=code)
+        length = f" of length {len(pair)}" if isinstance(pair, (str, bytes, Sequence)) else ""
+        raise TypeError(
+            f"CodeRef.from_pair expects a (source, code) pair; "
+            f"got {type(pair).__name__}{length}"
+        )
 
     def as_pair(self) -> tuple[str, str]:
         """Return ``(source, code)`` tuple (matches from_pair order)."""
