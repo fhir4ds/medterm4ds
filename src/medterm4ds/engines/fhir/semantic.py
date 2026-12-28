@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +89,16 @@ class SemanticSearchEngine:
         """Embedding-space id from the model manifest (None until loaded
         or when the layout carries no manifest)."""
         return self._space_id
+
+    @property
+    def index_dir(self) -> Path | None:
+        """Directory the per-category FAISS indexes are served from.
+
+        None until the engine is loaded (WP-68 item 2: the service stamps
+        this onto results as index provenance, so it must be the directory
+        actually read, not a configured source).
+        """
+        return self._index_root if self._loaded else None
 
     @property
     def _index_root(self) -> Path:
@@ -296,6 +307,66 @@ class SemanticSearchEngine:
 
         results.sort(key=lambda r: r["score"], reverse=True)
         return results[:top_k]
+
+    def search_exhausted(self, categories: list[str], top_k: int) -> bool:
+        """True when ``search(categories, top_k)`` has returned every row.
+
+        Each category is searched with ``min(top_k, index.ntotal)``, so a
+        fetch is complete once ``top_k`` reaches the smallest category
+        index. ``search`` truncates its output to ``top_k`` regardless, so
+        a caller cannot infer exhaustion from the row count — it must ask
+        here (WP-68 item 4: the service grows its fetch until a source
+        filter is satisfied, and must know when to stop).
+        """
+        for cat in categories:
+            index = self._faiss_indexes.get(cat)
+            if index is None:
+                continue
+            if top_k < index.ntotal:
+                return False
+        return True
+
+    @property
+    def loaded_categories(self) -> list[str]:
+        """Categories whose metadata is loaded (sorted); loads the engine."""
+        self._ensure_loaded()
+        return sorted(self._metadata)
+
+    def coverage(
+        self, code_classifier: Callable[[str, str], str | None] | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """What the loaded per-category metadata holds, per vocabulary.
+
+        Rows per vocabulary (uppercase UMLS SAB) with the per-category
+        split, read from the loaded metadata (WP-68 item 3); loads the
+        engine first. The published metadata stores system names
+        inconsistently (the ``lab`` index mixes ``snomedct_us`` and
+        ``SNOMEDCT_US``); names are normalized here so one vocabulary is
+        never split in two.
+
+        ``code_classifier(sab, code)`` optionally sorts a vocabulary's
+        codes into named classes (the returned name, or ``None`` for "no
+        class"); every vocabulary then carries a ``code_classes`` count,
+        empty for the ones the classifier does not classify.
+        """
+        self._ensure_loaded()
+        counts: dict[str, dict[str, Any]] = {}
+        for cat, rows in self._metadata.items():
+            for row in rows:
+                sab = str(row.get("system") or "").upper()
+                if not sab:
+                    continue
+                entry = counts.setdefault(
+                    sab, {"rows": 0, "categories": {}, "code_classes": {}}
+                )
+                entry["rows"] += 1
+                entry["categories"][cat] = entry["categories"].get(cat, 0) + 1
+                if code_classifier is not None:
+                    cls = code_classifier(sab, str(row.get("code") or ""))
+                    if cls is not None:
+                        classes = entry["code_classes"]
+                        classes[cls] = classes.get(cls, 0) + 1
+        return counts
 
     def rerank(
         self,

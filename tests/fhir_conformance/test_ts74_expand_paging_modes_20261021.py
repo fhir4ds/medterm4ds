@@ -150,13 +150,14 @@ class TestEchoControls:
             "/fhir/ValueSet/$expand",
             params={"filter": "diabetes", "count": 2, "offset": 2},
         )
-        params = r.json()["expansion"]["params"]
-        assert "offset=2" in params
-        assert "filter=diabetes" in params
+        # EV5695-1: the echo is expansion.parameter (R4), name / value[x]
+        params = r.json()["expansion"]["parameter"]
+        assert {"name": "offset", "valueInteger": 2} in params
+        assert {"name": "filter", "valueString": "diabetes"} in params
 
     def test_e11_offset_field_still_absent(self, expand_client):
         """P1 re-verified: expansion.offset is still never emitted
-        (keys are contains/params/timestamp/total) — unchanged from
+        (keys are contains/parameter/timestamp/total) — unchanged from
         its registration; no drift."""
         r = expand_client.get(
             "/fhir/ValueSet/$expand",

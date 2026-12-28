@@ -15,10 +15,11 @@ from medterm4ds.apps._asyncutil import run_db as _run_db_impl
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_str
 from medterm4ds.core.models import CodeInfo, CodeRef
+from medterm4ds.core.normalize import reject_lone_surrogate, validate_source_sab
 from medterm4ds.domains import evidence as evidence_domain
 from medterm4ds.domains import terminology as terminology_domain
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
-from medterm4ds.outputs import render_output
+from medterm4ds.outputs import flatten_optimize_rule_row, render_output
 from medterm4ds.outputs.render import validate_output_format
 from medterm4ds.services.conceptmap import get_concept_map
 from medterm4ds.services.discovery import (
@@ -32,6 +33,8 @@ from medterm4ds.services.hierarchy import (
     get_descendants_bfs,
     normalize_hierarchy_direction,
     seeds_with_ancestors_beyond,
+    validate_walk_limit,
+    validate_walk_max_depth,
 )
 from medterm4ds.services.inventory import DEFAULT_INVENTORY_SOURCES, sources_from_env
 from medterm4ds.services.lookup import get_code_infos
@@ -639,7 +642,7 @@ class McpRuntime:
         source: str,
         relationship: str | None = None,
         output_format: str = "dict",
-        rule_format: str = "compact",
+        rule_format: str | None = None,
         include_codes: bool = False,
     ) -> dict[str, Any] | str:
         # QC-086 (MEDIUM): source=None crashed inside CodeRef.__post_init__
@@ -677,13 +680,18 @@ class McpRuntime:
         # format is `rule_format`). Accept the documented Python vocabulary
         # as an alias so carrying Python usage onto MCP does the intended
         # thing instead of failing with a render-format error.
+        # EV5689-1 (LOW): the alias used to override an explicitly different
+        # `rule_format` silently. None means "not given"; two different rule
+        # formats in one call are refused.
         if output_format in {"compact", "flat"}:
+            if rule_format is not None and rule_format != output_format:
+                raise ValueError(
+                    f"output_format={output_format!r} is a rule format here and "
+                    f"conflicts with rule_format={rule_format!r}; pass one"
+                )
             rule_format = output_format
             output_format = "dict"
-        # QC-198 (MEDIUM): validate rule_format at the MCP boundary so the
-        # error names the parameter the client actually sent. Pre-fix a typo
-        # surfaced the service message "output_format must be compact or
-        # flat" — a parameter that does not exist on this surface.
+        rule_format = rule_format or "compact"
         if rule_format not in {"compact", "flat"}:
             raise ValueError("rule_format must be compact or flat")
         # EV5655 (recorded, not filed): the render format was refused only
@@ -703,8 +711,13 @@ class McpRuntime:
             # rules, matching the CLI table (previously capped at 50 rows
             # with a bare "... N more rows" suffix — 14% data loss for a
             # 58-rule valueset). Every rule is load-bearing.
+            # EV5687-4 (LOW): covered/excluded codes as ';'-joined code
+            # cells, as the CLI table does (QC-200), not a clipped
+            # {'source': ...} dict repr.
             return render_output(
-                {"results": payload["rules"]}, output_format="table", max_rows=None
+                {"results": [flatten_optimize_rule_row(row) for row in payload["rules"]]},
+                output_format="table",
+                max_rows=None,
             )
         # QC-205 (LOW): no title — matches the CLI tree render for the same
         # valueset (the CLI emits no title line).
@@ -779,6 +792,10 @@ class McpRuntime:
         past the cap is fetched so a walk that ends exactly at the cap is
         not flagged (the CR-055 rule).
         """
+        # EV5672-5 (LOW): one row past the cap is requested before the walk
+        # runs, so the cap is checked here: ``limit=-1`` asked for LIMIT 0
+        # and answered ``[], truncated`` where the other directions refuse it.
+        validate_walk_limit(limit)
         relations = get_code_relations(
             refs,
             engine=self._engine(),
@@ -817,23 +834,11 @@ class McpRuntime:
         404684003 at the default max_depth=5 was still running after a 240s
         watchdog kill), head-of-line blocking the single-worker executor.
         """
-        # Mirror get_code_relations' limit validation (QC-053).
-        if not isinstance(limit, int) or isinstance(limit, bool):
-            raise TypeError(f"limit must be an integer, got {type(limit).__name__}")
-        if limit < 0:
-            raise ValueError("limit must be non-negative")
-        # EV08-QA-06 (LOW, run-2): max_depth=0/-1 silently returned
-        # {'results': []} while the ancestors direction of the same tool
-        # family validates "max_depth must be at least 1" (via
-        # get_code_relations, services/hierarchy.py:46) — intra-family
-        # asymmetry. get_descendants_bfs has no depth validation of its
-        # own (it silently returns [] at depth < 1), so guard here.
-        if not isinstance(max_depth, int) or isinstance(max_depth, bool):
-            raise TypeError(
-                f"max_depth must be an integer, got {type(max_depth).__name__}"
-            )
-        if max_depth < 1:
-            raise ValueError("max_depth must be at least 1")
+        # The walk helpers have no validation of their own (the BFS
+        # answers [] at depth < 1; EV08-QA-06), so the service's two
+        # definitions are applied here (QC-053; EV5672-5).
+        validate_walk_limit(limit)
+        validate_walk_max_depth(max_depth)
         results: list[dict[str, Any]] = []
         truncated = False
         for ref in refs:
@@ -1223,10 +1228,10 @@ def create_mcp_server(
         Parameters:
         - text: Free clinical text to extract from.
         - format: 'codes' (resolve to codes), 'terms' (text spans only), or 'annotated' (inline markup + spans).
-        - ner_labels: Override default GLiNER labels (disease, medication, symptom, procedure, lab test, vital).
+        - ner_labels: Override default GLiNER labels (lab test, vital sign, panel, therapeutic agent, therapeutic class, immunization, medical intervention, disorder, symptom).
         - result_types: Filter resolved concepts by result type (condition, medication, drug_class, lab, vital, procedure, vaccine, symptom).
         - mode: Search mode for code resolution (lexical, semantic, hybrid, canonical). Default: canonical (env-configurable via MEDTERM4DS_EXTRACTION_MODE).
-        - min_grade: Minimum match grade (certain, exact, probable, possible, broader). Default: service-resolved — 'probable' in canonical mode, 'certain' in legacy modes (MEDTERM4DS_EXTRACTION_MIN_GRADE overrides both, read at call time).
+        - min_grade: Minimum match grade (certain, exact, probable, possible, broader). Default: service-resolved — 'probable' in canonical mode and in lexical mode (BM25 grades no row above probable), 'certain' in the semantic and hybrid modes (MEDTERM4DS_EXTRACTION_MIN_GRADE overrides both, read at call time).
         - annotation_fields: Fields rendered in each annotated inline marker (format='annotated' only): text, name, type, source_code (SOURCE:code), canonical_id, status. Default: text,type; unresolved fields render as UNKNOWN.
         - include_negated: Include negated mentions (default: excluded).
         - include_uncertain: Include uncertain mentions (default: excluded).
@@ -1431,7 +1436,7 @@ def create_mcp_server(
         source: str,
         relationship: str | None = None,
         output_format: str = "dict",
-        rule_format: str = "compact",
+        rule_format: str | None = None,
         include_codes: bool = False,
     ) -> dict[str, Any] | str:
         """Optimize a valueset into compact hierarchy include/exclude rules.
@@ -1444,7 +1449,8 @@ def create_mcp_server(
         Note: output_format here is the RENDER format (dict/table/tree); the
         rule format is rule_format (compact/flat). Passing
         output_format='compact'/'flat' (the Python/CLI rule-format
-        vocabulary) is accepted as a rule_format alias."""
+        vocabulary) is accepted as a rule_format alias; two different rule
+        formats in one call are refused."""
         return await _run_db(server_runtime.optimize, codes=codes, source=source, relationship=relationship, output_format=output_format, rule_format=rule_format, include_codes=include_codes)
 
     @mcp.tool()
@@ -1587,6 +1593,9 @@ def build_code_refs(codes: Sequence[str], sources: Sequence[str]) -> list[CodeRe
             raise ValueError(
                 f"code must be a non-empty string in entry {code!r}"
             )
+        # EV5666-2: a lone surrogate is not a code; it failed in DuckDB's
+        # binder and came back to the model as a pybind message.
+        reject_lone_surrogate("code", code)
         refs.append(CodeRef(source=source, code=code))
     return refs
 
@@ -1613,21 +1622,10 @@ def _validate_source_sab(source: Any) -> None:
     # guard (core/normalize.py validate_source_sab) now raises TypeError
     # on non-strings; mirror that here so every source-bearing MCP
     # surface fails loud with a named parameter.
-    if not isinstance(source, str):
-        raise TypeError(
-            f"source must be a string, got {type(source).__name__}"
-        )
-    if not source.strip():
-        raise ValueError(
-            "source must be a non-empty vocabulary name (UMLS SAB, "
-            f"e.g. SNOMEDCT_US), got {source!r}."
-        )
-    if "://" in source or source.lower().startswith("urn:oid:"):
-        raise ValueError(
-            f"source expects a UMLS SAB string (e.g. SNOMEDCT_US), got "
-            f"{source!r} (looks like a URI/OID). FHIR URIs are not accepted "
-            f"here; use the SAB form."
-        )
+    # EV5666-2: the body was a verbatim copy of the canonical guard and did
+    # not grow with it. Delegate, so both surfaces always raise the same
+    # diagnostic (including the lone-surrogate rejection).
+    validate_source_sab(source)
 
 
 def _validate_single_code_inputs(*, code: Any, source: Any) -> None:
@@ -1651,6 +1649,7 @@ def _validate_single_code_inputs(*, code: Any, source: Any) -> None:
     # pattern rationale) — only the FHIR surface rejected it before.
     if not code.strip():
         raise ValueError("code must be a non-empty string")
+    reject_lone_surrogate("code", code)  # EV5666-2
 
 
 def _env_int(name: str) -> int | None:

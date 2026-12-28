@@ -236,12 +236,34 @@ def _manifest_value(con, key: str) -> str | None:
     return None if row is None or row[0] is None else str(row[0])
 
 
+#: Manifest key naming the medterm4ds terminology release under which the
+#: prepared tables were built (a terminology release id such as
+#: "2026.12.9.1" — NOT the UMLS release, which is ``umls_release``).
+TERMINOLOGY_RELEASE_KEY = "terminology_release"
+
+
+def read_release_manifest(con) -> dict[str, str | None]:
+    """The two release identities ``mt4ds.prepare_manifest`` may carry.
+
+    ``terminology_release``: the terminology release the prepared tables
+    were built under (stamped by :func:`prepare_mt4ds_schema`; absent from
+    a database prepared before the stamp existed and from the slim
+    ``lookup.duckdb``). ``umls_release``: the UMLS release (e.g. ``2026AB``).
+    Both are ``None`` without the table or the key. One query per key —
+    unlike :func:`verify_mt4ds_schema` this counts nothing.
+    """
+    return {
+        "terminology_release": _manifest_value(con, TERMINOLOGY_RELEASE_KEY),
+        "umls_release": _manifest_value(con, "umls_release"),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Builder functions for prepared runtime tables
 # ---------------------------------------------------------------------------
 
 # Sources that use REL='PAR' AND RELA IS NULL for hierarchy
-_PAR_SOURCES = frozenset({"ICD10CM", "ICD10PCS", "HCPCS", "LNC"})
+_PAR_SOURCES = frozenset({"ICD10CM", "ICD10PCS", "ICD10", "ICD9CM", "HCPCS", "LNC"})
 
 # Sources that use the RELA isa/inverse_isa family (+ ATC has_member /
 # member_of, LOINC-not) for hierarchy. RXNORM added by QC-349 (EC-15 HIGH):
@@ -1615,6 +1637,14 @@ def prepare_mt4ds_schema(
     schema_was_current = previous_version == PREPARED_SCHEMA_VERSION
     if replace or not schema_was_current:
         _upsert_manifest(con, "prepared_schema_version", PREPARED_SCHEMA_BUILDING)
+        # Which terminology release the prepared tables are built under.
+        # Only a run that rebuilds re-stamps it: a no-op run on a current
+        # schema keeps the stamp of the build (and an older database
+        # without the key keeps none, so its release stays "unverified"
+        # to a consumer until it is rebuilt).
+        from medterm4ds.core.terminology import release as terminology_release
+
+        _upsert_manifest(con, TERMINOLOGY_RELEASE_KEY, terminology_release())
     _upsert_manifest(con, "patient_friendly_policy_version", PATIENT_FRIENDLY_POLICY_VERSION)
     if db_role:
         _upsert_manifest(con, "db_role", db_role)
@@ -1742,6 +1772,7 @@ def verify_mt4ds_schema(con) -> dict[str, object]:
         "umls_release": None,
         "db_role": None,
         "source_archive": None,
+        "terminology_release": None,
         "errors": [],
     }
 
@@ -1855,6 +1886,7 @@ def verify_mt4ds_schema(con) -> dict[str, object]:
             ("umls_release", "umls_release"),
             ("db_role", "db_role"),
             ("source_archive", "source_archive"),
+            (TERMINOLOGY_RELEASE_KEY, TERMINOLOGY_RELEASE_KEY),
         ]:
             try:
                 rows = con.execute(

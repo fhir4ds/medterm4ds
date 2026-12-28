@@ -10,11 +10,11 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from medterm4ds import __version__
-from medterm4ds.apps._asyncutil import run_db
+from medterm4ds.apps._asyncutil import drain, run_lane
 from medterm4ds.apps._request_limits import MAX_REQUEST_BODY_BYTES, RequestBodyGuard
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_port, env_str
-from medterm4ds.core.models import CodeRef
+from medterm4ds.core.models import CodeRef, CodeResolution
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.services.conceptmap import get_concept_map
 from medterm4ds.services.discovery import (
@@ -163,7 +163,9 @@ class SourceStatsRequest(BaseModel):
 
 class SampleCodesRequest(BaseModel):
     sources: SourceList | None = None
-    per_source: int = Field(default=10, ge=1)
+    # EV5690-4 (LOW): strict like HierarchyRequest (EV5672-6); lax mode
+    # read true, "5" and 10.0 as 1, 5 and 10 where the service names them.
+    per_source: int = Field(default=10, ge=1, strict=True)
 
 
 class CodeTtysRequest(BaseModel):
@@ -174,27 +176,35 @@ class SearchNamesRequest(BaseModel):
     query: str = Field(min_length=1, max_length=256)
     sources: SourceList | None = None
     tty_filters: SourceList | None = None
-    limit: int = Field(default=25, ge=1)
+    limit: int = Field(default=25, ge=1, strict=True)  # EV5690-4, as above
 
 
 class HierarchyRequest(BaseModel):
     codes: list[CodeInput] = Field(default_factory=list, max_length=MAX_CODES_PER_REQUEST)
     direction: Literal["parents", "children", "ancestors", "descendants"]
-    max_depth: int = Field(default=5, ge=1)
+    # EV5672-6 (LOW): strict, like MappingRequest (EV5669-5) and
+    # terms.hierarchy. In lax mode pydantic read true as 1, 1.0 as 1 and
+    # "5" as 5, and include_retired "no" as True, so REST answered where the
+    # local facade raises TypeError.
+    max_depth: int = Field(default=5, ge=1, strict=True)
     # QC-494: ge=0 — the service contract treats limit=0 as "no rows"
     # (validated non-negative in services.hierarchy.get_code_relations);
     # ge=1 made the remote surface 422 on a value the local engine accepts.
-    limit: int | None = Field(default=None, ge=0)
+    limit: int | None = Field(default=None, ge=0, strict=True)
     # include_retired: include retired/editorial-suppressed concepts as walk
     # targets (default active-only, per the QC-238 pruning).
-    include_retired: bool = False
+    include_retired: bool = Field(default=False, strict=True)
 
 
 class MappingRequest(BaseModel):
     codes: list[CodeInput] = Field(default_factory=list, max_length=MAX_CODES_PER_REQUEST)
     target_sources: SourceList = Field(default_factory=list, min_length=1)
-    max_results_per_code: int = Field(default=50, ge=1)
-    max_depth: int = Field(default=0, ge=0)
+    # EV5669-5 (LOW): strict, like ConceptMapRequest.max_depth below and the
+    # service's own type check (``max_results_per_code must be int, got
+    # bool``). In lax mode pydantic read true as 1, 1.0 as 1 and "5" as 5,
+    # so REST answered where terms.map and MCP raised.
+    max_results_per_code: int = Field(default=50, ge=1, strict=True)
+    max_depth: int = Field(default=0, ge=0, strict=True)
     include_target_ancestors: bool = False
     include_target_descendants: bool = False
     resolve_mode: str = "active_only"
@@ -209,7 +219,9 @@ class ConceptMapRequest(BaseModel):
         le=MAX_PATIENT_FRIENDLY_DEPTH,
         strict=True,
     )
-    batch_size: int = Field(default=5000, ge=1)
+    # EV5676-5 (LOW): strict like ``max_depth`` above it (EV5672-6); "5"
+    # was read as 5.
+    batch_size: int = Field(default=5000, ge=1, strict=True)
     target_source: str = "PATIENT_FRIENDLY"
 
 
@@ -270,9 +282,15 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             yield
         finally:
             app.state.ready = False
-            # wait=True so any in-flight DuckDB call finishes before
-            # con.close() runs (mirror of McpRuntime.close ordering).
-            db_executor.shutdown(wait=True, cancel_futures=True)
+            # From here a lane call answers 503 instead of running (see
+            # _run_lane). wait=True without cancel: the call in flight is
+            # served to the end and the calls still queued are answered on
+            # the worker, not cancelled into a 500 (EV5663-6, EV5696-1).
+            # The worker is drained before con.close() runs (the
+            # McpRuntime.close ordering). Off the event loop (EV5696-2): on
+            # the loop it stood still - /health, timers, every other
+            # request - for as long as the call in flight ran.
+            await drain(db_executor)
             con.close()
 
     app = FastAPI(
@@ -347,9 +365,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             get_patient_friendly_names,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -364,9 +381,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             get_code_infos,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -380,15 +396,14 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             resolve_codes,
             [code.to_ref() for code in payload.codes],
             engine=engine,
             resolve_mode=payload.resolve_mode,
         )
-        return {"results": [result.to_dict() for result in results]}
+        return {"results": [_resolution_row(result) for result in results]}
 
     @app.post("/sources")
     async def sources(
@@ -396,9 +411,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        stats = await run_db(
-            executor, get_source_stats, engine=engine, sources=payload.sources
+        stats = await _run_lane(request, get_source_stats, engine=engine, sources=payload.sources
         )
         return {"results": [stat.to_dict() for stat in stats]}
 
@@ -414,9 +427,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        codes = await run_db(
-            executor,
+        codes = await _run_lane(
+            request,
             sample_source_codes,
             engine=engine,
             sources=payload.sources,
@@ -430,9 +442,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        infos = await run_db(
-            executor,
+        infos = await _run_lane(
+            request,
             get_code_ttys,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -445,9 +456,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             search_names,
             payload.query,
             engine=engine,
@@ -463,9 +473,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             get_code_relations,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -482,9 +491,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        results = await run_db(
-            executor,
+        results = await _run_lane(
+            request,
             get_code_mappings,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -503,9 +511,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        result = await run_db(
-            executor,
+        result = await _run_lane(
+            request,
             optimize_codes,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -525,9 +532,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         request: Request,
     ) -> dict[str, Any]:
         engine = _engine(request)
-        executor = request.app.state.db_executor
-        rows = await run_db(
-            executor,
+        rows = await _run_lane(
+            request,
             get_concept_map,
             [code.to_ref() for code in payload.codes],
             engine=engine,
@@ -538,6 +544,39 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         return {"results": [row.to_dict() for row in rows]}
 
     return app
+
+
+def _resolution_row(resolution: CodeResolution) -> dict[str, Any]:
+    """A resolution row on the wire, with the atom TTYs the hand-off needs.
+
+    EV5668-1 (MEDIUM): ``input_tty`` / ``resolved_tty`` are kept out of
+    ``to_dict()`` because they exist for the resolution -> lookup hand-off.
+    The remote engine is that hand-off across this wire: without the two
+    keys a historical lookup over ``connect_remote`` answered ``tty=None``
+    where the local facade answered the atom's TTY.
+    """
+    return {
+        **resolution.to_dict(),
+        "input_tty": resolution.input_tty,
+        "resolved_tty": resolution.resolved_tty,
+    }
+
+
+def _lane_refused() -> None:
+    raise HTTPException(status_code=503, detail="Service is shutting down.")
+
+
+async def _run_lane(request: Request, func, *args, **kwargs):
+    """Run ``func`` on the app's one database worker (EV5696-1).
+
+    The lane is closed while the app is not serving: a request that arrives
+    during the lifespan exit, or one that waited on the worker until then,
+    answers 503 instead of the shut executor's ``RuntimeError`` (a 500 with a
+    text/plain body through ``connect_remote``). The rule is
+    ``_asyncutil.run_lane``, shared with the FHIR app.
+    """
+    state = request.app.state
+    return await run_lane(state, state.db_executor, _lane_refused, func, *args, **kwargs)
 
 
 def _engine(request: Request) -> LocalDuckDBEngine:

@@ -446,6 +446,10 @@ def test_e20_batch_dispatcher_accepts_hostile_name(fhir_client, hostile_name):
 
     Mirrors SKEPTIC test_s10 (per-op POST hostile name) on the batch
     path. Per FHIR R4 §3.7: batch entries are independent.
+
+    A blank name is the one refused value (EV5693-3, ``closure_name_missing``):
+    the entry answers 400 with the direct route's diagnostic, as a name
+    left out does.
     """
     r = fhir_client.post(
         "/fhir",
@@ -457,6 +461,11 @@ def test_e20_batch_dispatcher_accepts_hostile_name(fhir_client, hostile_name):
     assert bundle["type"] == "batch-response"
     assert len(bundle["entry"]) == 1
     entry = bundle["entry"][0]
+    if not hostile_name.strip():
+        assert entry["response"]["status"] == "400"
+        assert entry["response"]["outcome"]["issue"][0]["diagnostics"] == \
+            "name parameter is required for $closure."
+        return
     assert entry["response"]["status"] == "200"
     assert entry["resource"]["resourceType"] == "Parameters"
     # The return parameter (version hash) is present

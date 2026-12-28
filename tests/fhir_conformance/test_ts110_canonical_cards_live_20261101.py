@@ -22,7 +22,7 @@ hold?
   L3. 'hemoglobin a1c' → lab anchor card complete.
   L4. result_types filter: ['medication'] on a broad query returns
       ONLY VAL-MED-* ids.
-  L5. sources filter: canonical(..., sources={'RXNORM'}) returns
+  L5. sources filter: canonical(..., sources=['RXNORM']) returns
       only RXNORM-anchored results.
   L6. batch round-trip: canonical_batch([q1..q3]) returns per-query
       lists aligned with the single-query canonical() answers for
@@ -202,10 +202,10 @@ def test_l4_result_types_filter(svc):
 
 def test_l5_sources_filter(svc):
     s, _ = svc
-    results = s.canonical("metformin", sources={"RXNORM"}, count=10)
+    results = s.canonical("metformin", sources=["RXNORM"], count=10)
     assert results
     # Contract (post drug-class anchors, per services/search.py's
-    # documented pairwise aliasing): a sources={'RXNORM'} filter admits
+    # documented pairwise aliasing): a sources=['RXNORM'] filter admits
     # RXNORM anchors AND their ATC alias (drug-class queries filter to
     # RXNORM but expect ATC class anchors — see the "ACE inhibitors"
     # rationale in _canonical_concept_search). Foreign systems

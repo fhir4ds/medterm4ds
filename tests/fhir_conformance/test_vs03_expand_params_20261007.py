@@ -33,8 +33,8 @@ EB (LOW-MED, NEW) — date param accepts non-dates.
     today's. Fix shape: validate FHIR dateTime (partial allowed) → 400;
     if versioned expansion is unsupported, 400 on ANY date (per §4.9.2).
 
-EC (LOW, NEW) — expansion.params never echoed.
-    R4 expansion.params (0..1 string, SHOULD): the filters actually
+EC (LOW, NEW) — the applied parameters were never echoed (EV5695-1: the element is expansion.parameter, not the undefined expansion.params).
+    R4 expansion.parameter (SHOULD): the filters actually
     applied. Server emits {contains, timestamp, total} only; a client
     cannot distinguish "displayLanguage honored" from "dropped" by
     reading the response — the observability gap that hides EA.
@@ -149,10 +149,10 @@ class TestEBDateParam:
 
 
 class TestECExpansionParamsEcho:
-    """EC — expansion.params absent (observability)."""
+    """EC — the applied parameters absent (observability)."""
 
     def test_e30_params_not_echoed(self, fhir_client):
-        """R4 expansion.params SHOULD carry the applied filters; the
+        """R4 expansion.parameter SHOULD carry the applied filters; the
         expansion object carries {contains, timestamp, total} only.
         Flip when the applied subset is echoed."""
         r = fhir_client.get(
@@ -161,8 +161,8 @@ class TestECExpansionParamsEcho:
         )
         assert r.status_code == 200
         # c-fixbatch2 (EC fix): applied params are echoed (R4 SHOULD).
-        assert r.json()["expansion"].get("params") is not None
-        assert "activeOnly=true" in r.json()["expansion"]["params"]
+        # EV5695-1: the echo is expansion.parameter (R4), name / value[x]
+        assert r.json()["expansion"]["parameter"][0] == {"name": "activeOnly", "valueBoolean": True}
 
 
 class TestExpandControls:

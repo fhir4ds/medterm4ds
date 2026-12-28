@@ -64,7 +64,15 @@ class _HierarchyOps:
                         include_retired=include_retired,
                     )
                 )
-        return [
+        # EV5674-1 (MEDIUM): the row cap is applied here, once, after the
+        # walk is ordered. The prepared path's SQL LIMIT bounds what each
+        # chunk transfers; the raw path had no LIMIT at all, so `limit=1`
+        # returned the whole expansion on a database without walk_edges
+        # (the slim lookup.duckdb; ICD-10 and ICD-9-CM). Each chunk returns
+        # its first rows in (ordinal, depth, target) order and a later
+        # chunk's ordinals all follow an earlier one's, so the first `limit`
+        # rows of the concatenation are the walk's first rows.
+        ordered = [
             relation
             for _ordinal, relation in sorted(
                 rows,
@@ -76,6 +84,7 @@ class _HierarchyOps:
                 ),
             )
         ]
+        return ordered if limit is None else ordered[:limit]
 
 
 

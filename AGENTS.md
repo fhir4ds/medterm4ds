@@ -2,7 +2,7 @@
 
 Clinical terminology layer for the fhir4ds stack: lexical + semantic + canonical
 serving over UMLS-derived vocabularies, shipped on PyPI as `medterm4ds`
-(v0.0.17). Consumed by fhir4ds (pinned dep) and the canonical curation team.
+(v0.0.18). Consumed by fhir4ds (pinned dep) and the canonical curation team.
 
 ## Layout
 - `src/medterm4ds/` — the library (lexical/semantic/canonical serving, embedding
@@ -15,7 +15,11 @@ serving over UMLS-derived vocabularies, shipped on PyPI as `medterm4ds`
   duplicate GLiNER/HF-download storms — fleet rule, medterm4ds iter-107/110)
 
 ## Commands
-- Install: `.venv/bin/uv sync --frozen --extra dev` (or `pip install medterm4ds==0.0.17` for released)
+- Install: `.venv/bin/uv sync --frozen --extra dev` (or `pip install medterm4ds==0.0.18` for released)
+- DuckDB range follows fhir4ds: the CI `duckdb-versions` matrix tests the
+  latest patch of each minor line (now 1.5.6 and 2.0.1); move the matrix and
+  the `<x.y.z+1` cap together when fhir4ds moves. medterm4ds loads no
+  DuckDB extension. The dev lock stays on 1.5.3.
 - Test: `.venv/bin/python -m pytest -x` (serial; see the one-gate rule). The gate
   runs in the repo's lock-built `.venv` (uv-managed CPython 3.13 from `uv.lock`;
   resync: `.venv/bin/uv sync --frozen --extra dev`). Never run it on
@@ -76,6 +80,11 @@ Two environments, one owner each (agreed with the fhir4ds lane, 2026-11-28):
   athena until 2026-12-01. Athena is fetched at container start from the
   private model repo `fhir4ds/athena`; the publish script refuses a repo that
   is not private.
+- A full gate needs ~30 GB of free disk (2026-12-27): the live `ts109`–`ts111`
+  conformance tests each download the 4–5 GB 2026.10.31.1 release into their
+  own pytest tmp root, and pytest keeps the last three runs under
+  `/tmp/pytest-of-jmontavon`. Check `df -h /` first and stop the run if the
+  volume nears full; the box is shared.
 - DuckDB accepts `COPY ... TO ?` with a bound path, writes nothing and
   raises nothing. Build the target path with `core.sql.sql_literal` and
   check that the file exists afterwards.

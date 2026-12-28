@@ -15,6 +15,7 @@ Public entry points (called by LocalDuckDBEngine):
 
 from __future__ import annotations
 
+import numbers
 from collections.abc import Sequence
 from typing import Any
 
@@ -29,12 +30,50 @@ _ALLOWED_INDICATION_RELATIONSHIPS = {
     "contraindicated_with_disease",
 }
 _INDICATION_TARGET_TTYS = ("IN", "MIN", "SCDG")
+MAX_INDICATION_DEPTH = 8
+
+
+def validate_indication_bounds(limit: int, max_depth: int) -> None:
+    """Refuse a ``limit`` or ``max_depth`` the indication walk cannot use, by name.
+
+    EV5691-3 (LOW): the query clamped both (``max(1, limit)``, depth to
+    0..8) and the caller's payload echoed the sent value, so ``limit=0``
+    answered one row and ``max_depth=99`` reported 99 after walking 8
+    (EV08-QA-06's shape). ``bool`` is excluded because ``isinstance(True,
+    int)`` is True in Python.
+    """
+    for name, value in (("limit", limit), ("max_depth", max_depth)):
+        if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+            raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    if limit < 1:
+        raise ValueError("limit must be at least 1")
+    if not 0 <= max_depth <= MAX_INDICATION_DEPTH:
+        raise ValueError(
+            f"max_depth must be between 0 and {MAX_INDICATION_DEPTH} (got {max_depth})"
+        )
 
 
 def validate_indication_relationships(relationship_types: Sequence[str] | str | None) -> tuple[str, ...]:
     if relationship_types is None:
         return _DEFAULT_INDICATION_RELATIONSHIPS
-    raw_values = [relationship_types] if isinstance(relationship_types, str) else list(relationship_types)
+    # EV5691-2 (LOW): a comma-separated string is the house list form
+    # (EV5686-1); an explicitly-empty list must not widen to the default
+    # (QC-395, cross_reference's to_sources rule); a non-string entry is
+    # named rather than answered with AttributeError.
+    if isinstance(relationship_types, str):
+        raw_values: list[object] = relationship_types.split(",")
+    elif isinstance(relationship_types, Sequence) and not isinstance(relationship_types, (str, bytes)):
+        raw_values = list(relationship_types)
+    else:
+        raise TypeError(
+            "relationship_types must be a list of strings or a comma-separated "
+            f"string, got {type(relationship_types).__name__}"
+        )
+    for value in raw_values:
+        if not isinstance(value, str):
+            raise TypeError(
+                f"relationship_types entry must be a string, got {type(value).__name__}"
+            )
     relationships = tuple(
         dict.fromkeys(
             value.strip().lower()
@@ -53,7 +92,12 @@ def validate_indication_relationships(relationship_types: Sequence[str] | str | 
             + ". Supported values: "
             + ", ".join(sorted(_ALLOWED_INDICATION_RELATIONSHIPS))
         )
-    return relationships or _DEFAULT_INDICATION_RELATIONSHIPS
+    if not relationships:
+        raise ValueError(
+            "relationship_types must name at least one relationship when provided "
+            "(None selects may_treat)."
+        )
+    return relationships
 
 
 def query_condition_medication_relationships(
@@ -72,7 +116,7 @@ def query_condition_medication_relationships(
     relationship_placeholders = ", ".join(["?"] * len(relationships))
     params = [
         *values,
-        max(0, min(int(max_depth), 8)),
+        max(0, min(int(max_depth), MAX_INDICATION_DEPTH)),
         *relationships,
         bool(include_product_groups),
         max(1, int(limit)),

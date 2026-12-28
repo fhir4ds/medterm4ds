@@ -18,6 +18,28 @@ class _MappingOps:
     instantiated on its own.
     """
 
+    def require_target_sources_present(self, target_sources: Sequence[str]) -> None:
+        """Raise ValueError unless at least one target source is in this database.
+
+        QC-414 (MEDIUM): an unknown-SAB target (e.g. 'BOGUS') previously
+        returned [] — indistinguishable from 'code has no mapping' — while
+        the input 'sources' side rejects the same value. Reject only when
+        NO requested target exists in any mapping-relevant table: candidate
+        lists (FHIR $translate all-targets, smart cross-reference defaults)
+        legitimately over-include sources a given database may not carry.
+
+        ``get_code_mappings`` applies this rule, and a caller that creates
+        artifacts before mapping (the CLI bulk commands, EV5669-3) applies
+        the same method first, so the rule has one definition.
+        """
+        target_sources = _dedupe(target_sources)
+        known = self._known_mapping_sources()
+        if known is not None and not any(t in known for t in target_sources):
+            raise ValueError(
+                "target source(s) not found in this database: "
+                + ", ".join(repr(t) for t in target_sources)
+            )
+
     def _known_mapping_sources(self) -> set[str] | None:
         """Sources present in any mapping-relevant table (QC-414).
 
@@ -78,19 +100,8 @@ class _MappingOps:
             raise ValueError("max_depth must be non-negative")
 
         ordered = [CodeRef(source=code.source, code=code.code) for code in codes]
+        self.require_target_sources_present(target_sources)
         target_sources = _dedupe(target_sources)
-        # QC-414 (MEDIUM): an unknown-SAB target (e.g. 'BOGUS') previously
-        # returned [] — indistinguishable from 'code has no mapping' — while
-        # the input 'sources' side rejects the same value. Reject only when
-        # NO requested target exists in any mapping-relevant table: candidate
-        # lists (FHIR $translate all-targets, smart cross-reference defaults)
-        # legitimately over-include sources a given database may not carry.
-        known = self._known_mapping_sources()
-        if known is not None and not any(t in known for t in target_sources):
-            raise ValueError(
-                "target source(s) not found in this database: "
-                + ", ".join(repr(t) for t in target_sources)
-            )
         if (
             not include_target_ancestors
             and not include_target_descendants
@@ -263,7 +274,16 @@ class _MappingOps:
     ) -> dict[str, set[str]]:
         if not codes:
             return {}
-        if _is_isa_relationship(relationship) and self._table_exists("walk_edges"):
+        # EV5687-5 (MEDIUM): the per-source gate of the hierarchy walk
+        # (QC-402, EV5672-1). A table-existence check alone sent every
+        # source to ``walk_edges``, and a source the table holds no row of
+        # (ICD10, ICD9CM on a database prepared before EV5672-1) came back
+        # with no edge: optimize answered one rule per code, reduction 0,
+        # where the hierarchy walk falls back to raw mrrel and answers the
+        # parents.
+        if _is_isa_relationship(relationship) and (
+            self._table_exists("walk_edges") and self._walk_edges_cover_source(source)
+        ):
             output = {str(code): set() for code in codes}
             for chunk in _chunks([str(code) for code in codes], self.query_chunk_size):
                 code_placeholders = ",".join(["?"] * len(chunk))
@@ -286,11 +306,46 @@ class _MappingOps:
                     """,
                     [source, *chunk],
                 ).fetchall()
+                # EV5687-1 (MEDIUM): ``walk_edges`` carries every edge,
+                # retired concepts included (the hierarchy walk prunes them
+                # when it reads the table, EV5673-1). An unpruned read made
+                # the optimizer count retired concepts as covered leaves, as
+                # excluded codes and as rule candidates, so its rules
+                # disagreed with the is-a expansion of the same code. Judge
+                # active-ness by CODE, as the hierarchy walk does, whenever
+                # ``best_atoms`` is there to judge it (its gate, QC-402).
+                # The active codes are read once per source and held beside
+                # the table-existence cache: a per-chunk join against
+                # ``best_atoms`` (a correlated EXISTS, a CTE, a temp table)
+                # tripled the walk's time on one thread.
+                active = self._active_codes(source)
                 for source_code, target_code in rows:
-                    output.setdefault(str(source_code), set()).add(str(target_code))
+                    code_a = str(source_code)
+                    code_b = str(target_code)
+                    if active is not None and (code_a not in active or code_b not in active):
+                        continue
+                    output[code_a].add(code_b)
             return output
 
         if _is_isa_relationship(relationship):
+            # EV5687-A1 / CR6-001: this is the raw mrrel fallback the QC-402
+            # gate chose. On a database prepared before EV5672-1 it is every
+            # ICD10 / ICD9CM is-a request, and the optimize walk over the raw
+            # table costs minutes where walk_edges costs under a second
+            # (EV5687-A1: 161 s for three ICD10 codes, 592 s for one chapter
+            # node). The answer is right; the cost is not bounded on any
+            # surface, so the operator is told which source and what to run
+            # (once per source; the walk calls here several times a request).
+            if source not in self._optimize_raw_fallback_warned:
+                self._optimize_raw_fallback_warned.add(source)
+                logger.warning(
+                    "optimize: source %r has no rows in mt4ds.walk_edges — the "
+                    "is-a walk reads the raw mrrel table for this call; on ICD10 "
+                    "and ICD9CM that can take minutes per call. Run "
+                    "`medterm4ds data prepare-derived --db <db>` to build the "
+                    "walk table for this source.",
+                    source,
+                )
             source_join, source_target = _source_hierarchy_join_sql(
                 source,
                 "c.AUI",
@@ -332,6 +387,29 @@ class _MappingOps:
                 output.setdefault(str(source_code), set()).add(str(target_code))
         return output
 
+
+
+    def _active_codes(self, source: str) -> frozenset[str] | None:
+        """Codes of ``source`` that have an active atom, or None unjudged.
+
+        ``mt4ds.best_atoms.is_active`` is the hierarchy walk's rule (an edge
+        or a code is active when ANY of the code's atoms is active). None
+        when the table is absent: a database that cannot judge activity
+        keeps every edge (the hierarchy walk's own gate, QC-402). The set
+        lives as long as the table-existence cache and is cleared with it.
+        """
+        if not self._table_exists("best_atoms"):
+            return None
+        cached = self._active_codes_cache.get(source)
+        if cached is None:
+            rows = self.con.execute(
+                "SELECT DISTINCT code FROM mt4ds.best_atoms "
+                "WHERE source = ? AND is_active = true",
+                [source],
+            ).fetchall()
+            cached = frozenset(str(row[0]) for row in rows)
+            self._active_codes_cache[source] = cached
+        return cached
 
 
     def _get_source_code_mappings(self, source, code_ordinals, *, target_sources, max_results_per_code):

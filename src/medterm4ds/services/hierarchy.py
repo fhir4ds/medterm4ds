@@ -38,22 +38,8 @@ def get_code_relations(
     as walk targets; the default walks active concepts only (QC-238).
     """
     normalized_direction = normalize_hierarchy_direction(direction)
-    # QC-051 (MEDIUM): pre-fix, a string ``max_depth='5'`` crashed with
-    # ``TypeError: '<' not supported between instances of 'str' and 'int'``
-    # in the engine. Sibling of EC-02 FIX-005. ``bool`` is excluded because
-    # ``isinstance(True, int)`` is True in Python.
-    if not isinstance(max_depth, int) or isinstance(max_depth, bool):
-        raise TypeError(f"max_depth must be an integer, got {type(max_depth).__name__}")
-    if max_depth < 1:
-        raise ValueError("max_depth must be at least 1")
-    # QC-053 (LOW): pre-fix, ``limit=-1`` propagated to the SQL LIMIT clause
-    # and raised ``duckdb.BinderException: LIMIT/OFFSET cannot be negative``.
-    # Surface as a clean ValueError at the service boundary.
-    if limit is not None:
-        if not isinstance(limit, int) or isinstance(limit, bool):
-            raise TypeError(f"limit must be an integer or None, got {type(limit).__name__}")
-        if limit < 0:
-            raise ValueError("limit must be non-negative")
+    validate_walk_max_depth(max_depth)
+    validate_walk_limit(limit)
     normalized = hierarchy_code_refs(codes, engine)
     return engine.get_code_relations(
         normalized,
@@ -62,6 +48,37 @@ def get_code_relations(
         limit=limit,
         include_retired=include_retired,
     )
+
+
+def validate_walk_max_depth(max_depth: int) -> None:
+    """Refuse a ``max_depth`` a walk cannot use, by name.
+
+    QC-051 (MEDIUM): pre-fix, a string ``max_depth='5'`` crashed with
+    ``TypeError: '<' not supported between instances of 'str' and 'int'``
+    in the engine. Sibling of EC-02 FIX-005. ``bool`` is excluded because
+    ``isinstance(True, int)`` is True in Python. One definition for every
+    walk entry point (EV5672-5: the MCP ancestor walk copied the rule and
+    lost it).
+    """
+    if not isinstance(max_depth, int) or isinstance(max_depth, bool):
+        raise TypeError(f"max_depth must be an integer, got {type(max_depth).__name__}")
+    if max_depth < 1:
+        raise ValueError("max_depth must be at least 1")
+
+
+def validate_walk_limit(limit: int | None) -> None:
+    """Refuse a row ``limit`` a walk cannot use, by name.
+
+    QC-053 (LOW): pre-fix, ``limit=-1`` propagated to the SQL LIMIT clause
+    and raised ``duckdb.BinderException: LIMIT/OFFSET cannot be negative``.
+    Surface as a clean ValueError at the service boundary.
+    """
+    if limit is None:
+        return
+    if not isinstance(limit, int) or isinstance(limit, bool):
+        raise TypeError(f"limit must be an integer or None, got {type(limit).__name__}")
+    if limit < 0:
+        raise ValueError("limit must be non-negative")
 
 
 def hierarchy_code_refs(
@@ -390,7 +407,9 @@ def get_ancestors_bfs(
                 continue
             seen_this_layer.add(parent_code)
             visited.add(parent_code)
-            results.append(rel)
+            # EV5672-3 (LOW): the layer of this ancestor, as the downward
+            # walk reports it (QC-432); get_parents rows all say depth 1.
+            results.append(replace(rel, depth=_depth + 1))
             new_frontier.append(parent_code)
             if stop_at is not None and parent_code == stop_at:
                 found_target = True

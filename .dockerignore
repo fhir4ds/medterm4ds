@@ -1,0 +1,13 @@
+# Build context for `docker build -f deploy/hf-spaces/fhir-server/Dockerfile .`
+# (the image COPYs only deploy/hf-spaces/fhir-server/app.py, its requirements.txt
+# and src/). The production databases under data/ and the local environments
+# are not part of the image and must not be sent to the daemon as context.
+data/
+.venv/
+web/
+dist/
+build/
+.temp/
+.git/
+**/node_modules/
+**/__pycache__/

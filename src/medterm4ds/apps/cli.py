@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,10 +20,12 @@ from medterm4ds.core.config import (
 from medterm4ds.core.display import join_limited
 from medterm4ds.core.env import env_int, env_str
 from medterm4ds.core.models import CodeRef
+from medterm4ds.core.normalize import reject_lone_surrogate
 from medterm4ds.engines.duckdb import LocalDuckDBEngine
 from medterm4ds.outputs import (
     OutputPosition,
     default_checkpoint_path,
+    flatten_optimize_rule_row,
     read_output_position,
     render_table,
     render_tree,
@@ -340,7 +343,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-grade", default=None,
         choices=["certain", "exact", "probable", "possible", "broader"],
         help="Minimum ConText certainty grade to keep. Default: defer to the "
-             "service (probable in canonical mode, certain in legacy modes; "
+             "service (probable in the canonical and lexical modes, certain "
+             "in the semantic and hybrid modes; "
              "$MEDTERM4DS_EXTRACTION_MIN_GRADE overrides both).",
     )
     # QA-005: annotation_fields existed only on the Python API — wire
@@ -1209,7 +1213,15 @@ def _validate_cli_max_depth(
         )
 
 
-def _normalize_sources_or_exit(raw: str | None) -> tuple[str, ...] | None:
+_NO_USABLE_SOURCES_MESSAGE = (
+    "{flag} must contain at least one non-empty vocabulary name "
+    "(e.g. SNOMEDCT_US), got no usable entries."
+)
+
+
+def _normalize_sources_or_exit(
+    raw: str | None, *, flag: str = "--sources",
+) -> tuple[str, ...] | None:
     # QC-387/QC-395 (LOW): an explicitly-supplied --sources value that
     # contains no non-empty vocabulary names is a client/script bug
     # (``--sources ''`` — empty variable, shell quoting slip). Pre-fix, the
@@ -1217,15 +1229,36 @@ def _normalize_sources_or_exit(raw: str | None) -> tuple[str, ...] | None:
     # sources/sample-codes surfaces silently WIDENED scope to every source
     # in the database. Sibling of the QC-324/QC-378 empty-input guard
     # family: reject with a diagnostic; ``None`` still means "default/all".
+    # EV5669-4 (LOW): the diagnostic names the flag the value came from.
     if raw is None:
         return None
-    normalized = normalize_sources(raw)
+    try:
+        normalized = normalize_sources(raw)
+    except ValueError as exc:
+        # EV5669-3: a URI/OID-form name is refused by normalize_sources;
+        # as a clean line, not the traceback every bulk command showed.
+        raise SystemExit(f"Error: {exc}") from exc
     if not normalized:
-        raise SystemExit(
-            "--sources must contain at least one non-empty vocabulary name "
-            "(e.g. SNOMEDCT_US), got no usable entries."
-        )
+        raise SystemExit(_NO_USABLE_SOURCES_MESSAGE.format(flag=flag))
     return normalized
+
+
+def _check_mapping_targets(
+    engine: LocalDuckDBEngine, target_sources: tuple[str, ...],
+) -> None:
+    """Refuse a target the mapping would refuse, as one ``Error:`` line.
+
+    EV5669-3 (MEDIUM): ``run_mapping`` already turns the service's and the
+    engine's ValueError into a clean message (QC-022/QC-027); the two bulk
+    commands pulled the first row instead and showed the traceback, after
+    ``bulk map`` had created its output file. The engine's own rule
+    (``require_target_sources_present``) runs here, before any artifact
+    exists (QC-377).
+    """
+    try:
+        engine.require_target_sources_present(target_sources)
+    except ValueError as exc:
+        raise SystemExit(f"Error: {exc}") from exc
 
 
 def run_patient_friendly_conceptmap(args: argparse.Namespace) -> int:
@@ -1356,7 +1389,7 @@ def run_mapping_conceptmap(args: argparse.Namespace) -> int:
     _validate_cli_max_depth(args, warn_on_zero=False)
 
     sources = _normalize_sources_or_exit(args.sources)
-    target_sources = _normalize_sources_or_exit(args.target_sources)
+    target_sources = _normalize_sources_or_exit(args.target_sources, flag="--target-sources")
     output_path = Path(args.output)
     output_format = args.format or _format_from_path(output_path)
     checkpoint_path = default_checkpoint_path(output_path)
@@ -1393,6 +1426,8 @@ def run_mapping_conceptmap(args: argparse.Namespace) -> int:
                 create_indexes=args.cache_indexes,
             )
             progress.print(f"prepared cache in {time.perf_counter() - start:.2f}s")
+
+        _check_mapping_targets(engine, target_sources)
 
         codes = iter_source_codes(
             con,
@@ -1469,13 +1504,14 @@ def run_bulk_lookup(args: argparse.Namespace) -> int:
 
 def run_bulk_mapping(args: argparse.Namespace) -> int:
     sources = _normalize_sources_or_exit(args.sources)
-    target_sources = _normalize_sources_or_exit(args.target_sources)
+    target_sources = _normalize_sources_or_exit(args.target_sources, flag="--target-sources")
     return _run_bulk_record_export(
         args,
         sources=sources,
         cache_sources=(*sources, *target_sources),
         command="bulk map",
         allow_resume=False,
+        preflight=lambda engine: _check_mapping_targets(engine, target_sources),
         row_factory=lambda codes, engine: iter_mapping_bulk(
             codes,
             engine=engine,
@@ -1631,7 +1667,7 @@ def run_optimize(args: argparse.Namespace) -> int:
         # Python list repr '[]' and dropped covered_codes entirely. Flatten
         # list values to ';' joined code strings for record formats.
         if resolved_format in {"csv", "table"}:
-            rows = [_flatten_optimize_rule_row(row) for row in rows]
+            rows = [flatten_optimize_rule_row(row) for row in rows]
         _write_record_results(rows, output=args.output, output_format=resolved_format)
     else:
         _write_payload(payload, output=args.output, output_format=args.format)
@@ -1932,8 +1968,15 @@ def run_text_search(args: argparse.Namespace) -> int:
     # EV5650-1 (QC-16): the service matches result types case- and
     # space-insensitively ('LAB' and ' Lab ' are 'lab', as FHIR and Python
     # accept); normalise here so the adapter drops nothing the service
-    # would have kept.
-    requested = [t.strip().lower() for t in (getattr(args, "result_types", None) or [])]
+    # would have kept. EV5682-1: values split on commas like ``--sources``
+    # does ('--result-types lab,medication' used to be one unknown name
+    # (that matched nothing, with a warning).
+    requested = [
+        part.strip().lower()
+        for value in (getattr(args, "result_types", None) or [])
+        for part in value.split(",")
+        if part.strip()
+    ]
     result_types: list[str] | None = None
     if requested:
         if args.mode != "canonical":
@@ -2022,11 +2065,26 @@ def run_text_search(args: argparse.Namespace) -> int:
                 except Exception:
                     pass
                 con = None
+    # EV5681-5: ``--sources`` is a list of names; a comma is the separator
+    # the other commands accept in one value (``--sources RXNORM,SNOMEDCT_US``
+    # on ``lookup``), so it is one here too. Blank parts are dropped; a
+    # value with no usable name is refused like ``_normalize_sources_or_exit``
+    # does for every other command (`,` or `,,,` answered 0 rows, rc 0).
+    sources: list[str] | None = None
+    if args.sources is not None:
+        sources = [
+            part.strip()
+            for name in args.sources
+            for part in name.split(",")
+            if part.strip()
+        ]
+        if not sources:
+            raise SystemExit(_NO_USABLE_SOURCES_MESSAGE.format(flag="--sources"))
     try:
         results = search_service(
             args.query,
             mode=args.mode,
-            sources=args.sources,
+            sources=sources,
             count=args.limit,
             result_types=result_types,
             engine=engine,
@@ -2050,6 +2108,7 @@ def run_extract(args: argparse.Namespace) -> int:
     """Extract medical concepts from free text."""
     from medterm4ds.services.extraction import extract as extract_service
 
+    _refuse_non_json_annotated_output(args)
     # QC-169: --ner-labels/--result-types are single comma-separated strings
     # on the parser; the service accepts str | list — pass a list.
     ner_labels = args.ner_labels.split(",") if args.ner_labels else None
@@ -2115,6 +2174,26 @@ def run_extract(args: argparse.Namespace) -> int:
         output_format=args.format_output,
     )
     return 0
+
+
+def _refuse_non_json_annotated_output(args: argparse.Namespace) -> None:
+    """EV5685-4 (QC-07): ``--format annotated`` writes JSON only.
+
+    ``--format-output csv/jsonl`` was silently ignored and a ``.csv`` or
+    ``.jsonl`` ``--output`` path received a JSON document, where the path
+    infers the format for the other formats (QC-354). Refused before the
+    NER pass (the QC-377 family), never after the work.
+    """
+    if args.format != "annotated":
+        return
+    requested = args.format_output
+    if requested is None and args.output:
+        requested = Path(args.output).suffix.lstrip(".").lower()
+    if requested in ("csv", "jsonl"):
+        raise SystemExit(
+            f"Error: --format annotated writes JSON only; drop "
+            f"--format-output {requested} and use a .json --output."
+        )
 
 
 def _data_cli_errors(func):
@@ -2582,6 +2661,7 @@ def _run_bulk_record_export(
     allow_resume: bool,
     metadata: dict[str, object] | None = None,
     max_depth_limit: int | None = None,
+    preflight: Callable[[LocalDuckDBEngine], None] | None = None,
 ) -> int:
     try:
         import duckdb
@@ -2657,6 +2737,11 @@ def _run_bulk_record_export(
             start = time.perf_counter()
             engine.prepare_cache(cache_sources, create_indexes=args.cache_indexes)
             progress.print(f"prepared cache in {time.perf_counter() - start:.2f}s")
+
+        # EV5669-3: a caller whose rows refuse some inputs checks them here,
+        # after the engine exists and before any output or checkpoint file.
+        if preflight is not None:
+            preflight(engine)
 
         codes = iter_source_codes(
             con,
@@ -2825,33 +2910,20 @@ def _code_source_pairs(codes: list[str], sources: list[str]) -> list[tuple[str, 
             "--code must be a non-empty terminology code "
             f"(got {join_limited(empty_codes, repr_values=True)})."
         )
+    # EV5666-2 (MEDIUM): a non-UTF-8 argv byte (a Windows-1252 export, say)
+    # arrives as a lone surrogate. It is not a code; before this guard it
+    # reached DuckDB and printed a binder traceback (exit 1).
+    for flag, values in (("--source", sources), ("--code", codes)):
+        for value in values:
+            try:
+                reject_lone_surrogate(flag, value)
+            except ValueError as exc:
+                raise SystemExit(f"{exc} (pass UTF-8 text)") from None
     if len(sources) == 1 and len(codes) > 1:
         sources = sources * len(codes)
     if len(sources) != len(codes):
         raise SystemExit("--source must be provided once for all codes or once per --code")
     return list(zip(sources, codes, strict=True))
-
-
-def _flatten_optimize_rule_row(row: dict[str, object]) -> dict[str, object]:
-    """Flatten list-valued optimize rule fields for csv/table output.
-
-    QC-200 (LOW): ``to_dict`` renders exclude/covered_codes as Python lists;
-    the csv writer serializes those as the list repr ('[]' / JSON blobs) and
-    the table renderer truncates them. Render code lists as ';'-joined
-    strings so the optimization evidence survives in record formats.
-    """
-    flat = dict(row)
-    exclude = flat.get("exclude")
-    if isinstance(exclude, list):
-        flat["exclude"] = ";".join(str(code) for code in exclude)
-    for key in ("covered_codes", "excluded_codes"):
-        values = flat.get(key)
-        if isinstance(values, list):
-            flat[key] = ";".join(
-                item["code"] if isinstance(item, dict) else str(item)
-                for item in values
-            )
-    return flat
 
 
 def _write_record_results(

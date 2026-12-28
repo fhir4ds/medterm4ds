@@ -47,7 +47,7 @@ Controls (fresh): paging matrix CONFORMANT across url/filter/compose
     order across identical requests, past-end pages uniformly omit
     `contains` (all three modes); expansion.timestamp is a valid R4
     instant (seconds + timezone; fraction optional per the R4 regex);
-    expansion.params echo (EC fix) carries the applied subset;
+    expansion.parameter echo (EC fix, EV5695-1) carries the applied subset;
     unknown-code precedence — code validity is reported before any
     display evaluation.
 """
@@ -235,15 +235,18 @@ class TestPagingMatrixControls:
         )
 
     def test_c15_params_echo_applied_subset(self, fhir_client):
-        """EC fix held: params echoes url/filter/count/offset/activeOnly
-        actually applied."""
+        """EC fix held: expansion.parameter echoes url/filter/count/offset/
+        activeOnly actually applied (EV5695-1: name / value[x] pairs, the
+        R4 element; the undefined expansion.params is gone)."""
         r = fhir_client.get(
             "/fhir/ValueSet/$expand",
             params={"filter": "diabetes", "count": 1},
         )
-        params_echo = r.json()["expansion"].get("params", "")
-        assert "filter=diabetes" in params_echo
-        assert "activeOnly=true" in params_echo
+        expansion = r.json()["expansion"]
+        assert "params" not in expansion
+        assert {"name": "filter", "valueString": "diabetes"} in expansion["parameter"]
+        assert {"name": "activeOnly", "valueBoolean": True} in expansion["parameter"]
+        assert {"name": "count", "valueInteger": 1} in expansion["parameter"]
 
     def test_c16_unknown_code_precedes_display(self, fhir_client):
         """Unknown code + display: the CODE validity error is reported

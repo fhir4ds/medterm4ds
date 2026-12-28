@@ -1798,22 +1798,34 @@ def _validate_min_grade(grade: str) -> None:
 def _validate_ner_labels(ner_labels: list[str] | str | None) -> list[str] | None:
     """Validate a per-call NER label override (EV1519-2).
 
-    ``None`` keeps the pipeline defaults and a bare ``str`` is the
-    single-label form. Anything else must be a list of non-blank strings:
+    ``None`` keeps the pipeline defaults; a ``str`` is comma-separated
+    labels (one label when there is no comma), as on FHIR and the CLI.
+    Anything else must be a list of non-blank strings:
     an empty list reached GLiNER as its own ``IndexError``, and a blank
     label ('', ' ') was accepted and left the mention's vocabulary
     unconstrained at resolve time.
+
+    EV5684-1 (QC-07): a label is returned stripped. GLiNER detects under a
+    padded label (' lab test ') and the span then carries it verbatim, so
+    the label -> search-category table missed it and the mention resolved
+    over every vocabulary ('CBC' as a SNOMED CT procedure, not the LOINC
+    panel): the blank label's hazard, one space away.
     """
     if ner_labels is None:
         return None
     if isinstance(ner_labels, str):
-        ner_labels = [ner_labels]
+        # EV5686-1 (QC-07): a comma-separated string is the house list form
+        # (result_types, annotation_fields, and nerLabels / --ner-labels on
+        # FHIR and the CLI). Read as one label, 'disorder,symptom' was a
+        # label GLiNER still detects under, typed on every span, matched by
+        # no category row: resolution ran over every vocabulary.
+        ner_labels = ner_labels.split(",")
     if not isinstance(ner_labels, (list, tuple)):
         raise TypeError(
             "ner_labels must be a list of label strings, a single label "
             f"string, or None; got {type(ner_labels).__name__}."
         )
-    labels = list(ner_labels)
+    labels = [label.strip() if isinstance(label, str) else label for label in ner_labels]
     if not labels:
         raise ValueError(
             "ner_labels must not be empty: pass None to detect with the "
@@ -1826,6 +1838,23 @@ def _validate_ner_labels(ner_labels: list[str] | str | None) -> list[str] | None
                 f"(index {index} is {label!r})."
             )
     return labels
+
+
+def _validate_text(text: object, position: int | None = None) -> None:
+    """Name a bad ``text`` before the pipeline sees it (EV5684-2/-3, QC-07).
+
+    One text must be a ``str``: ``None``, an int and a dict used to fail
+    inside spaCy (``[E1041] ...``) and bytes inside msgspec, where the list
+    form names its element. A lone UTF-16 surrogate is refused by name, the
+    rule of every service that binds caller strings (EV5666-2): spaCy's
+    tokenizer raised a raw ``UnicodeEncodeError``.
+    """
+    from medterm4ds.core.normalize import reject_lone_surrogate
+
+    name = "text" if position is None else f"text[{position}]"
+    if not isinstance(text, str):
+        raise TypeError(f"{name} must be a string; got {type(text).__name__}.")
+    reject_lone_surrogate(name, text)
 
 
 def _drop_unsearchable(spans: list[FilteredSpan]) -> list[FilteredSpan]:
@@ -2707,9 +2736,12 @@ class ExtractionService:
         Parameters
         ----------
         ner_labels : list[str] | None
-            Override the default GLiNER labels (DEFAULT_LABELS). When set,
+            Override the default GLiNER labels (DEFAULT_LABELS): a list of
+            labels, or a comma-separated string. When set,
             GLiNER will only detect spans matching these labels. None uses
-            the defaults (disease, medication, symptom, procedure, lab test, vital).
+            the defaults (lab test, vital sign, panel, therapeutic agent,
+            therapeutic class, immunization, medical intervention, disorder,
+            symptom). A padded label is read as the label (EV5684-1).
 
             Per-call override only — the shared pipeline (and its loaded
             models) are never mutated (QC-154: replacing self._nlp on the
@@ -2718,6 +2750,7 @@ class ExtractionService:
             and ~0.7GB transient RSS per flip).
         """
         ner_labels = _validate_ner_labels(ner_labels)
+        _validate_text(text)
         with self._lock:
             return self._find_terms_locked(
                 text,
@@ -2810,11 +2843,7 @@ class ExtractionService:
         # 'certain' returns exact-only) and the operator env override
         # MEDTERM4DS_EXTRACTION_MIN_GRADE wins (QC-165), read at call
         # time. Legacy modes keep the service-configured self._min_grade.
-        if search_mode == "canonical":
-            default_threshold = _env_min_grade_override() or "probable"
-        else:
-            default_threshold = self._min_grade
-        grade_threshold = min_grade or default_threshold
+        grade_threshold = min_grade or self._default_grade_floor(search_mode)
         # QC-153: validate result_types EAGERLY (raises ValueError for bogus
         # values, which the FHIR layer maps to a 400 per the service-
         # delegation pattern) and reduce to canonical_id prefixes for the
@@ -3161,6 +3190,31 @@ class ExtractionService:
         # silently if the QC-183 status-inclusive key ever changed.
         return _dedup_concepts(concepts)
 
+    def _default_grade_floor(self, search_mode: str) -> str:
+        """The floor a call uses when it names none, by search mode.
+
+        Canonical (EV05-EXPLORER-1): ``probable`` — anchors grade
+        exact/probable at best — or the operator's
+        ``MEDTERM4DS_EXTRACTION_MIN_GRADE``, read at call time (QC-165).
+        Lexical (EV5685-1): the same two, because BM25 grades no row above
+        ``probable``. The semantic and hybrid modes keep the service's
+        configured floor.
+
+        EV5685-2 (QC-07): the pooled batch path read ``min_grade or
+        "probable"`` here and never the operator's floor, so a list input
+        answered differently from the single text under one. One
+        definition for both paths.
+        """
+        if search_mode == "canonical":
+            return _env_min_grade_override() or "probable"
+        if search_mode == "lexical":
+            # EV5685-1 (QC-07): BM25 grades no row above 'probable' (an
+            # exact surface needs a normalized score above 0.95), so the
+            # legacy 'certain' floor emptied the mode: 24 of 26 mentions on
+            # a clinical sample dropped, on every surface, with no signal.
+            return _env_min_grade_override() or "probable"
+        return self._min_grade
+
     def _resolve_spans_batch_locked(
         self,
         spans_lists: list[list[FilteredSpan]],
@@ -3194,7 +3248,7 @@ class ExtractionService:
             get_search_service,
         )
         search = get_search_service()
-        grade_threshold = min_grade or "probable"
+        grade_threshold = min_grade or self._default_grade_floor(search_mode)
         result_type_prefixes = _result_types_to_prefixes(result_types)
         _validate_min_grade(grade_threshold)
 
@@ -3428,6 +3482,7 @@ class ExtractionService:
                         f"extract() list inputs must contain only strings "
                         f"(index {i} is {type(t).__name__})"
                     )
+                _validate_text(t, i)
             # One lock acquisition for the whole batch: batch inputs stay
             # on one lane instead of interleaving with other threads per
             # text. Both heavy stages are pooled cross-text: NLP (one GLiNER
@@ -3474,6 +3529,7 @@ class ExtractionService:
                     result_types=result_types, min_grade=min_grade,
                 )
 
+        _validate_text(text)
         if format == "annotated":
             return self._extract_annotated(
                 text,

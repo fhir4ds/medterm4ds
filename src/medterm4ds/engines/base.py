@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from medterm4ds.core.models import (
     CodeInfo,
@@ -20,6 +20,7 @@ from medterm4ds.core.models import (
 HierarchyDirection = Literal["parents", "children", "ancestors", "descendants"]
 
 
+@runtime_checkable
 class LookupEngine(Protocol):
     """Batch-first exact code lookup engine."""
 
@@ -103,8 +104,15 @@ class PatientFriendlyEngine(Protocol):
         self,
         codes: Sequence[CodeRef],
         max_depth: int = 5,
+        resolve_mode: str = "active_only",
     ) -> list[FriendlyNameResult]:
-        """Resolve patient-friendly names for one or many codes."""
+        """Resolve patient-friendly names for one or many codes.
+
+        ``resolve_mode`` is the mode the caller's refs were resolved in. An
+        engine that serves the call in this process ignores it (the refs
+        are resolved); one that hands the call to another process forwards
+        it, because that process resolves the refs again.
+        """
         ...
 
 
