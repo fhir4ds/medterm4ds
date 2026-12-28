@@ -23,6 +23,7 @@ class StaticEngine:
         self,
         codes: list[CodeRef],
         max_depth: int = 5,
+        resolve_mode: str = "active_only",
     ) -> list[FriendlyNameResult]:
         self.calls.append(list(codes))
         return [self.results[(code.source, code.code)] for code in codes]

@@ -32,6 +32,30 @@ _SMART_CROSS_REFERENCE_TARGETS = {
     "HCPCS": ("CPT", "SNOMEDCT_US", "RXNORM"),
 }
 
+# Rows per context list (``descendants`` / ``ancestors``) beside a domain
+# search (EV5690-2). The context is a companion to at most ten search rows,
+# never the answer; a larger neighbourhood is ``discover``'s to give.
+MAX_CONTEXT_RELATIONS = 200
+# Depth of the descendant context (the ancestors context is fixed at 3).
+CONTEXT_MAX_DEPTH = 3
+
+
+def _validate_context_depth(descendant_depth: int | None) -> None:
+    """Refuse a ``descendant_depth`` the context walk cannot use, by name.
+
+    EV5690-3 (LOW): 9 was clamped to 3 and -1 to 1 without a word while
+    ``discover`` refuses an out-of-range depth by name (EV08-QA-06), and a
+    string reached the walk's comparison. Validated before the search runs.
+    """
+    if descendant_depth is None:
+        return
+    depth = _require_int("descendant_depth", descendant_depth)
+    if not 1 <= depth <= CONTEXT_MAX_DEPTH:
+        raise ValueError(
+            f"descendant_depth must be between 1 and {CONTEXT_MAX_DEPTH} "
+            f"(got {depth}); omit it for no descendants"
+        )
+
 
 
 def terminology_search(
@@ -45,6 +69,11 @@ def terminology_search(
     query_field: str = "query",
 ) -> dict[str, Any]:
     """Search domain terminology sources and return structured rows."""
+    if isinstance(sources, (str, bytes)) or not isinstance(sources, Sequence):
+        raise TypeError(
+            f"sources must be a sequence of vocabulary names "
+            f"(e.g. ('ICD10CM', 'SNOMEDCT_US')), got {type(sources).__name__}"
+        )
     normalized_sources = tuple(dict.fromkeys(normalize_source(source) for source in sources))
     rows = search_names(
         query,
@@ -71,6 +100,7 @@ def diagnosis_codes(
     include_ancestors: bool | None = None,
 ) -> dict[str, Any]:
     """Search diagnosis-oriented ICD-10-CM and SNOMED CT codes."""
+    _validate_context_depth(descendant_depth)
     payload = terminology_search(
         condition,
         engine=engine,
@@ -126,6 +156,7 @@ def procedure_codes(
     include_ancestors: bool | None = None,
 ) -> dict[str, Any]:
     """Search procedure terminology sources."""
+    _validate_context_depth(descendant_depth)
     payload = terminology_search(
         procedure,
         engine=engine,
@@ -263,10 +294,13 @@ def drugs_for_indication(
     from medterm4ds.services.indications import (
         _INDICATION_TARGET_TTYS,
         format_condition_medication_row,
+        validate_indication_bounds,
         validate_indication_relationships,
     )
 
     relationships = validate_indication_relationships(relationship_types)
+    # EV5691-3: named, before the search runs (the query used to clamp).
+    validate_indication_bounds(limit, max_depth)
     normalized_source = normalize_source(source) if source else None
     input_code = str(code or condition) if normalized_source else None
     diagnosis_limit = min(max(int(limit), 1), 10)
@@ -372,6 +406,11 @@ def discover(
             "results": rows,
         }
 
+    # EV5692-1 (LOW): the no-code branch refuses a source this database
+    # does not carry (through sample_source_codes, QC-221); the code branch
+    # answered a success-shaped missing-code record for the same source.
+    # One refusal for both, as cross_reference has.
+    require_source(engine, source)
     ref = CodeRef(source, code)
     root = get_code_infos([ref], engine=engine)[0]
     if root is None:
@@ -426,7 +465,12 @@ def cross_reference(
     mode = _require_str("mode", mode)
     # EV5657-3 (EV08-SKEPTIC-1): a str is a Sequence, so a bare
     # to_sources='RXNORM' was read as ['R', 'X', 'N', 'O', 'M'].
-    if isinstance(to_sources, (str, bytes)):
+    if to_sources is not None and (
+        isinstance(to_sources, (str, bytes)) or not isinstance(to_sources, Sequence)
+    ):
+        # EV5657-3 for a bare string; EV5690-6: None is the default (the
+        # smart targets); a number, a bool or any other non-Sequence is
+        # refused by name.
         raise TypeError(
             "to_sources must be a sequence of vocabulary names "
             f"(e.g. ['RXNORM']), got {type(to_sources).__name__}"
@@ -484,19 +528,32 @@ def _add_context_relations(
     include_ancestors: bool | None,
 ) -> None:
     refs = [CodeRef(row["source"], row["code"]) for row in payload.get("results", [])[:10]]
-    if descendant_depth:
-        descendants = get_code_relations(
-            refs,
-            engine=engine,
-            direction="descendants",
-            max_depth=min(max(descendant_depth, 1), 3),
-        )
-        payload["descendants"] = [row.to_dict() for row in descendants]
+    if descendant_depth is not None:
+        descendants, cut = _context_walk(engine, refs, "descendants", descendant_depth)
+        payload["descendants"] = descendants
+        payload["descendants_truncated"] = cut
     if include_ancestors:
-        ancestors = get_code_relations(
-            refs,
-            engine=engine,
-            direction="ancestors",
-            max_depth=3,
-        )
-        payload["ancestors"] = [row.to_dict() for row in ancestors]
+        ancestors, cut = _context_walk(engine, refs, "ancestors", 3)
+        payload["ancestors"] = ancestors
+        payload["ancestors_truncated"] = cut
+
+
+def _context_walk(
+    engine, refs: Sequence[CodeRef], direction: str, max_depth: int
+) -> tuple[list[dict[str, Any]], bool]:
+    """Relations for the context of a search, cut at ``MAX_CONTEXT_RELATIONS``.
+
+    Returns the rows and whether the cut dropped any. EV5690-2 (MEDIUM):
+    the walk had no row limit, and one broad root answered 62,790 rows
+    (23 MB) as an MCP tool result, the QC-216 shape on ``discover``'s
+    sibling. One row past the bound proves more existed, as the MCP
+    ``code_relations`` ``truncated`` flag does.
+    """
+    rows = get_code_relations(
+        refs,
+        engine=engine,
+        direction=direction,
+        max_depth=max_depth,
+        limit=MAX_CONTEXT_RELATIONS + 1,
+    )
+    return [row.to_dict() for row in rows[:MAX_CONTEXT_RELATIONS]], len(rows) > MAX_CONTEXT_RELATIONS

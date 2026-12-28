@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 
 from medterm4ds.core.models import CodeRef, CodeResolution, Provenance, ProvenanceStep
-from medterm4ds.core.normalize import validate_code_nonempty, validate_source_sab
+from medterm4ds.core.normalize import (
+    reject_lone_surrogate,
+    validate_code_nonempty,
+    validate_source_sab,
+)
 from medterm4ds.engines.base import LookupEngine, ResolutionEngine
 
 ResolveMode = str
+
+logger = logging.getLogger(__name__)
 
 #: Allowed ``resolve_mode`` values — single source of truth shared by the
 #: CLI argparse ``choices=`` and the Python API validation. Found by QC-002
@@ -42,16 +49,13 @@ def resolve_codes(
       to their RxNorm concept.
     """
     effective, resolutions = effective_code_refs(
-        _validated_refs(
-            [
-                item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
-                for item in codes
-            ]
-        ),
+        [item if isinstance(item, CodeRef) else CodeRef.from_pair(item) for item in codes],
         engine=engine,
         resolve_mode=resolve_mode,
     )
     if resolutions is not None:
+        if resolve_mode == "active_only":
+            return _cut_to_active_only(resolutions)
         return resolutions
     # active_only fast path (no NDC in the batch): the active lookup only.
     return _active_only_rows(effective, engine.get_code_infos(effective))
@@ -71,9 +75,29 @@ def _resolve_rows(
 def _active_only_rows(
     codes: Sequence[CodeRef], infos: Sequence[object]
 ) -> list[CodeResolution]:
+    """``active`` for a code with an active atom, ``not_found`` for the rest."""
     return [
         _active_resolution(ref, info) if info is not None else _not_found(ref)
         for ref, info in zip(codes, infos, strict=True)
+    ]
+
+
+def _cut_to_active_only(resolutions: Sequence[CodeResolution]) -> list[CodeResolution]:
+    """The rows one NDC in the batch makes the engine answer, cut to active_only.
+
+    ``engine.resolve_codes`` has no mode: it runs the replacement search for
+    every code. A batch that holds an NDC reaches it under ``active_only`` too
+    (EV5678-1), so a same-source obsolete code came back ``replaced`` or
+    ``historical`` where alone it is ``not_found``. Under ``active_only`` a
+    same-source row is the active lookup's answer and nothing else; an NDC
+    row is still its cross-source resolution.
+    """
+    return [
+        row
+        if row.status == "active"
+        or (row.resolved is not None and row.input.source != row.resolved.source)
+        else _not_found(row.input)
+        for row in resolutions
     ]
 
 
@@ -90,22 +114,42 @@ def _not_found(ref: CodeRef) -> CodeResolution:
     )
 
 
-def _validated_refs(normalized: list[CodeRef]) -> list[CodeRef]:
-    """Validate source/code at the resolve service boundary.
+def bindable_source(source: str) -> str:
+    """The source of an isolated batch element: itself, or ``""``.
 
-    EV04-QA-01 (MEDIUM): the EC-19/QC-422 canonical validators were wired
-    into lookup/mapping/patient_friendly but not the resolve surface —
-    ``mt.resolve("", "E11")`` returned a success-shaped not_found row while
-    ``mt.lookup`` raised the same input loud. Mirrors lookup.py's
-    single-vs-batch block (QC01-001): single-code calls keep the hard
-    ValueError (programming-error signal); in BATCH inputs the bad element
-    is isolated to an empty-code ref (not-found row) with a WARNING naming
-    the first offender, so a 1000-row batch does not die on row 501.
+    EV5666-2 (MEDIUM): an invalid element answers a not-found row through an
+    empty-code ref that keeps its source (a row keeps saying what was asked
+    for). A source holding a lone surrogate cannot be bound to a query at
+    all, so the row it stood for failed the whole batch in DuckDB's binder.
+    For that one case the source is dropped: an empty source binds and
+    matches nothing, like the empty code does. Any other source is kept.
+    """
+    try:
+        reject_lone_surrogate("source", source)
+    except ValueError:
+        return ""
+    return source
+
+
+def isolate_invalid_refs(
+    normalized: list[CodeRef], *, caller: str
+) -> tuple[list[CodeRef], int, CodeRef | None]:
+    """Validate source/code at the resolve service boundary (EV5666-A1).
+
+    One rule for every service that resolves a batch (``resolve_codes``,
+    ``effective_code_refs`` and, through it, ``get_code_infos``):
+    single-code calls keep the hard ValueError (programming-error signal);
+    in BATCH inputs the bad element is isolated to an empty-code ref
+    (not-found row; EV5666-2) and one WARNING names the first offender, so
+    a 1000-row batch does not die on row 501.
+
+    Returns the refs to carry on, how many were invalid and the first one.
+    The WARNING is logged here, once per batch: callers do not repeat it.
     """
     if len(normalized) == 1:
         validate_source_sab(normalized[0].source)
         validate_code_nonempty(str(normalized[0].code))
-        return normalized
+        return normalized, 0, None
 
     invalid_count = 0
     first_invalid: CodeRef | None = None
@@ -118,22 +162,21 @@ def _validated_refs(normalized: list[CodeRef]) -> list[CodeRef]:
             invalid_count += 1
             if first_invalid is None:
                 first_invalid = ref
-            kept.append(CodeRef(source=ref.source, code=""))
+            kept.append(CodeRef(source=bindable_source(ref.source), code=""))
         else:
             kept.append(ref)
-    if invalid_count:
-        import logging
-
-        logging.getLogger(__name__).warning(
-            "effective_code_refs: %d/%d batch elements invalid and returned "
-            "as not-found rows (first: source=%r code=%r)",
+    if first_invalid is not None:
+        logger.warning(
+            "%s: %d/%d batch elements invalid and returned as not-found rows "
+            "(first: source=%r code=%r)",
+            caller,
             invalid_count,
             len(normalized),
             first_invalid.source,
             first_invalid.code,
         )
-        return kept
-    return normalized
+        return kept, invalid_count, first_invalid
+    return normalized, 0, None
 
 
 def effective_code_refs(
@@ -152,11 +195,12 @@ def effective_code_refs(
             f"resolve_mode must be one of {sorted(ALLOWED_RESOLVE_MODES)!r}, "
             f"got {resolve_mode!r}"
         )
-    normalized = _validated_refs(
+    normalized, _, _ = isolate_invalid_refs(
         [
             item if isinstance(item, CodeRef) else CodeRef.from_pair(item)
             for item in codes
-        ]
+        ],
+        caller="effective_code_refs",
     )
     if resolve_mode == "active_only" and all(ref.source != "NDC" for ref in normalized):
         return normalized, None
@@ -204,6 +248,10 @@ def _active_resolution(ref: CodeRef, info) -> CodeResolution:
         resolved_cui=info.cui,
         input_aui=info.aui,
         resolved_aui=info.aui,
+        # EV5678-2: the engine's active row carries both (EV1502-1); the
+        # fast path answered the same code without them.
+        input_tty=info.tty,
+        resolved_tty=info.tty,
         input_suppress=info.suppress,
         resolved_suppress=info.suppress,
         matched_via=Provenance.from_steps(

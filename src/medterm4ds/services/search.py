@@ -36,7 +36,12 @@ from typing import Any
 from medterm4ds.core import paths as _paths
 from medterm4ds.core.env import env_str
 from medterm4ds.core.models import CodeRef
-from medterm4ds.core.normalize import SOURCE_LABELS, expand_source_aliases
+from medterm4ds.core.normalize import (
+    SOURCE_LABELS,
+    expand_source_aliases,
+    reject_lone_surrogate,
+    require_source_name,
+)
 from medterm4ds.core.paths import env_pin, terminology_root
 from medterm4ds.engines.duckdb._engine_base import _source_hierarchy_join_sql
 
@@ -362,6 +367,12 @@ MAX_QUERY_CHARS = 1000
 # from here so the surfaces cannot drift apart again.
 MAX_SEARCH_COUNT = 200
 
+# Raw rows the semantic fetch may grow to under a source filter before it
+# answers short (``SearchService._semantic_impl``). The filter is applied
+# after the FAISS search, so a vocabulary that shares a category index with
+# larger vocabularies needs a deeper pool for its page.
+SOURCE_FILTER_FETCH_CAP = 2000
+
 # Where ``SearchService._ancestor_fallback`` takes its ancestor rows.
 ANCESTOR_FALLBACK_MODES = ("auto", "prepared", "off")
 # ``prepared``: on ``lookup.duckdb`` (no index on ``mrconso``) ``auto`` costs
@@ -545,13 +556,42 @@ def _validate_query(query: Any) -> str:
     # EV5648-2 (QC-16): a lone UTF-16 surrogate is not encodable text; the
     # SapBERT tokenizer failed on it with an unplaced TypeError (500 on POST
     # $search). Reject it here, where every mode and surface validates.
-    for ch in query:
-        if 0xD800 <= ord(ch) <= 0xDFFF:
-            raise ValueError(
-                f"query contains a lone UTF-16 surrogate (U+{ord(ch):04X}) "
-                f"at position {query.index(ch)}; it is not encodable text"
-            )
+    # The check and its message are shared with the lookup validators
+    # (EV5666-2, core.normalize).
+    reject_lone_surrogate("query", query)
     return query
+
+
+def _validate_sources(sources: Any) -> list[str] | None:
+    """Validate the source filter at the service boundary (QC-425).
+
+    ``None`` means every vocabulary. Any other value is a list or tuple
+    of vocabulary names with at least one non-blank name: an explicitly
+    empty filter is refused rather than widened (EV5681-2; this rule
+    lived in the module-level ``search()`` only, so ``SearchService``'s
+    own methods widened ``[]`` to every vocabulary in the semantic and
+    canonical modes and iterated a bare string per character). Blank
+    names beside real ones are dropped here, once, for the category
+    resolution and the post-filter.
+    """
+    if sources is None:
+        return None
+    if isinstance(sources, (str, bytes)) or not isinstance(sources, (list, tuple)):
+        raise TypeError(
+            "sources must be a list of vocabulary names, got "
+            f"{type(sources).__name__}"
+        )
+    names: list[str] = []
+    for position, name in enumerate(sources):
+        require_source_name(name, position)
+        if name.strip():
+            names.append(name)
+    if not names:
+        raise ValueError(
+            "sources must contain at least one non-empty vocabulary name "
+            "(e.g. SNOMEDCT_US) when provided."
+        )
+    return names
 
 
 def _validate_count(count: Any) -> int:
@@ -1089,6 +1129,12 @@ def _query_tokens(query: str) -> list[str]:
 _LETTER_RUN_RE = re.compile(r"[a-z]{3,}")
 
 
+def _source_of_rid(rid: int, rid_to_system: list) -> str:
+    """The result ``source`` of an index row (the BM25 loader's spelling)."""
+    sys_name = (rid_to_system[rid] if rid < len(rid_to_system) else "").upper()
+    return _SYSTEM_LABELS_REVERSE.get(sys_name, sys_name)
+
+
 def _posting_candidates(token: str, postings: dict) -> list[str]:
     """Posting keys a query token can look up (AMUX-20, v3-aware).
 
@@ -1341,6 +1387,8 @@ class SearchService:
         self._bm25_indexes: dict[str, dict] = {}
         # Memoized index_coverage() keyed by the BM25 directory (WP-68).
         self._bm25_coverage: tuple[Path, dict[str, Any]] | None = None
+        # Memoized semantic index_coverage() keyed by the semantic engine.
+        self._semantic_coverage_memo: tuple[Any, dict[str, Any]] | None = None
         self._semantic_engine = None
         self._bm25_loaded = False
         # Refuse a misspelt MEDTERM4DS_ANCESTOR_FALLBACK here, where a server
@@ -1961,6 +2009,15 @@ class SearchService:
             return categories
         if isinstance(result_types, str):
             result_types = [result_types]
+        elif not isinstance(result_types, (list, tuple, set, frozenset)):
+            # EV5681-3: the same type rule as canonical mode
+            # (``_result_types_to_prefixes``, EV5651-4). An int raised a
+            # bare "'int' object is not iterable"; a mapping was accepted
+            # and read by its keys.
+            raise TypeError(
+                "result_types must be a string or a list of strings, got "
+                f"{type(result_types).__name__}."
+            )
         wanted = _validate_legacy_result_types(list(result_types))
         return [c for c in categories if c in wanted]
 
@@ -2290,11 +2347,18 @@ class SearchService:
         # result_types=["condition","symptom"] → {"VAL-COND-", "VAL-SYMP-"}
         result_type_prefixes = _result_types_to_prefixes(result_types)
 
-        # Over-fetch to account for source and result_type filtering
+        # Over-fetch to account for source and result_type filtering, and
+        # under a filter grow the pool until the page is filled
+        # (EV5683-1): the anchor's system and the canonical_id prefix are
+        # metadata, so the filter runs after the FAISS search, and a fixed
+        # pool of max(count * 5, 50) answered short whenever the wanted
+        # anchors sat behind enough others ('glucose' in LOINC, count=5: 1
+        # row where count=20 finds 3). Growth stops when the page is
+        # filled, when the pool reaches the score threshold or the index's
+        # end, or at the index size; the search's cost is flat in k.
         needs_filter = bool(sources or result_type_prefixes)
-        k = min(self._concepts_faiss.ntotal, max(count * 5 if needs_filter else count, 50))
-        scores, ids = self._concepts_faiss.search(query_emb, k)
-
+        cap = self._concepts_faiss.ntotal
+        k = min(cap, max(count * 5 if needs_filter else count, 50))
         # EV03-SKEPTIC-1: source-name normalization via the ONE shared
         # pairwise alias map (core.normalize.SOURCE_SAB_ALIASES).
         # RXNORM ↔ ATC because drug-class queries commonly filter to
@@ -2303,58 +2367,66 @@ class SearchService:
         # ATC class anchor and falls back to a specific drug. Same pairs
         # as LNC ↔ LOINC and SNOMEDCT_US ↔ SNOMED.
         source_set = expand_source_aliases(sources) if sources else None
-        results: list[CanonicalSearchResult] = []
-        seen_ids: set[str] = set()
-        for score, idx in zip(scores[0], ids[0], strict=False):
-            if idx < 0:
-                break
-            if score < min_score:
-                break  # results are sorted by score; stop at threshold
-            m = self._concepts_meta[idx]
-            cid = m["canonical_id"]
-            vset = self._canonical_by_id.get(cid, {})
-            # Terminology-layout metadata carries only {canonical_id, name};
-            # card fields come from value_sets.json (single source of truth).
-            anchor_system = (
-                m.get("anchor_system")
-                or vset.get("anchor_system")
-                or vset.get("system")
-            )
-            anchor_code = (
-                m.get("anchor_code")
-                or vset.get("anchor_code")
-                or vset.get("code")
-            )
-            meta_name = m.get("patient_friendly_name") or m.get("name")
-            if source_set and anchor_system not in source_set:
-                continue
-            if result_type_prefixes and not any(cid.startswith(p) for p in result_type_prefixes):
-                continue
-            if cid in seen_ids:
-                continue
-            seen_ids.add(cid)
+        while True:
+            scores, ids = self._concepts_faiss.search(query_emb, k)
+            results: list[CanonicalSearchResult] = []
+            seen_ids: set[str] = set()
+            complete = False  # the pool reached the threshold or the end
+            for score, idx in zip(scores[0], ids[0], strict=False):
+                if idx < 0:
+                    complete = True
+                    break
+                if score < min_score:
+                    complete = True  # results are sorted by score
+                    break
+                m = self._concepts_meta[idx]
+                cid = m["canonical_id"]
+                vset = self._canonical_by_id.get(cid, {})
+                # Terminology-layout metadata carries only {canonical_id, name};
+                # card fields come from value_sets.json (single source of truth).
+                anchor_system = (
+                    m.get("anchor_system")
+                    or vset.get("anchor_system")
+                    or vset.get("system")
+                )
+                anchor_code = (
+                    m.get("anchor_code")
+                    or vset.get("anchor_code")
+                    or vset.get("code")
+                )
+                meta_name = m.get("patient_friendly_name") or m.get("name")
+                if source_set and anchor_system not in source_set:
+                    continue
+                if result_type_prefixes and not any(cid.startswith(p) for p in result_type_prefixes):
+                    continue
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
 
-            # Anchor's primary name — what we want to display. For alias hits
-            # (m["is_alias"]=True), m["patient_friendly_name"] is the alias text
-            # (e.g., "Adbry"); we surface the actual anchor name instead
-            # (e.g., "Tralokinumab") so downstream consumers don't see brand and
-            # ingredient as two separate concepts. The alias text goes only in
-            # matched_via_display.
-            primary_name = vset.get("patient_friendly_name") or meta_name
-            results.append(CanonicalSearchResult(
-                canonical_id=cid,
-                domain=vset.get("domain", m.get("domain", [])),
-                anchor_system=anchor_system,
-                anchor_code=anchor_code,
-                patient_friendly_name=primary_name,
-                score=float(score),
-                match_grade=_grade_concept_hit(score, query, meta_name),
-                matched_via_code=f"concept:{anchor_code}",
-                matched_via_display=meta_name,
-                total_member_count=self._total_member_count(vset, m),
-                members=vset.get("members", []),
-                combination_members=vset.get("combination_members", []),
-            ))
+                # Anchor's primary name — what we want to display. For alias hits
+                # (m["is_alias"]=True), m["patient_friendly_name"] is the alias text
+                # (e.g., "Adbry"); we surface the actual anchor name instead
+                # (e.g., "Tralokinumab") so downstream consumers don't see brand and
+                # ingredient as two separate concepts. The alias text goes only in
+                # matched_via_display.
+                primary_name = vset.get("patient_friendly_name") or meta_name
+                results.append(CanonicalSearchResult(
+                    canonical_id=cid,
+                    domain=vset.get("domain", m.get("domain", [])),
+                    anchor_system=anchor_system,
+                    anchor_code=anchor_code,
+                    patient_friendly_name=primary_name,
+                    score=float(score),
+                    match_grade=_grade_concept_hit(score, query, meta_name),
+                    matched_via_code=f"concept:{anchor_code}",
+                    matched_via_display=meta_name,
+                    total_member_count=self._total_member_count(vset, m),
+                    members=vset.get("members", []),
+                    combination_members=vset.get("combination_members", []),
+                ))
+            if not needs_filter or len(results) >= count or complete or k >= cap:
+                break
+            k = min(k * 3, cap)
         # EV02-QA-01 (run 2): do NOT break at count inside the loop — the
         # FAISS-layout-first twin would win the boundary slot BEFORE the
         # tie rule runs (top-1 became index-layout-dependent at count=1).
@@ -2774,6 +2846,7 @@ class SearchService:
         """
         _validate_query(query)
         _validate_count(count)
+        sources = _validate_sources(sources)
         self._ensure_canonical()
         self._ensure_concepts()
 
@@ -2893,6 +2966,7 @@ class SearchService:
         """
         _validate_query(query)
         _validate_count(count)
+        sources = _validate_sources(sources)
         categories = self._restrict_categories(
             self._resolve_categories(sources), result_types
         )
@@ -2908,7 +2982,34 @@ class SearchService:
     ) -> list[SearchResult]:
         """``lexical`` for an already-resolved category list and an
         unbounded ``count``: hybrid and the canonical fallback over-fetch
-        through here with several times the page size."""
+        through here with several times the page size.
+
+        Under a source filter the rows of the other vocabularies are
+        taken out of the ranking BEFORE the page is cut (EV5681-1): the
+        category indexes are shared (ICD-10-CM and SNOMED CT in
+        ``condition``), and a fixed ``max(count * 3, 10)`` pool answered a
+        short page whenever the vocabulary sat behind enough rows of the
+        other vocabularies ('diabetes' in ICD-10-CM, count=5: 2 of 20
+        rows). The semantic mode cannot filter inside the index and grows
+        its fetch instead (``_semantic_impl``); here the filter is free.
+        """
+        allowed = expand_source_aliases(sources) if sources else None
+        return self._filter_by_source(
+            self._lexical_fetch(query, categories, count, allowed), sources
+        )[:count]
+
+    def _lexical_fetch(
+        self,
+        query: str,
+        categories: list[str],
+        fetch_count: int,
+        allowed: set[str] | None = None,
+    ) -> list[SearchResult]:
+        """Score ``fetch_count`` rows per category, sorted.
+
+        ``allowed`` restricts the ranking to these sources (the widened
+        source filter).
+        """
         self._ensure_bm25()
         if not categories:
             return []
@@ -2923,16 +3024,9 @@ class SearchService:
         _typed_by_lower: dict[str, str] = {}
         for typed in re.findall(r"[A-Za-z0-9]{2,}", _strip_accents(query)):
             _typed_by_lower.setdefault(typed.lower(), typed)
-        # QC-124: over-fetch per category when a source filter is set so the
-        # filter doesn't drop the top-N slice down to 0 cross-source hits
-        # (e.g., 'insulin' sources=['RXNORM'] count=1: the first RXNORM hit
-        # ranks #6 in the shared medication index behind 5 SNOMED entries).
-        # Mirrors the semantic (count*3) over-fetch with a floor of 10 — the
-        # measured first-cross-source rank for tight single-token queries.
-        fetch_count = max(count * 3, 10) if sources else count
-
         results: list[SearchResult] = []
         for category in categories:
+            rows_before = len(results)
             index = self._bm25_indexes.get(category)
             if index is None or not isinstance(index, dict) or "postings" not in index:
                 continue
@@ -3219,16 +3313,29 @@ class SearchService:
                     -item[1],
                 )
 
+            scored = scores.items()
+            if allowed is not None:
+                # EV5681-1: rows of a vocabulary outside the filter never
+                # enter the ranking, so the page is cut over the rows the
+                # caller will keep.
+                scored = [
+                    (rid, score) for rid, score in scored
+                    if _source_of_rid(rid, rid_to_system) in allowed
+                ]
             for rid, score in _sorted_lazy_surface_tiebreak(
-                scores.items(),
+                scored,
                 _cheap_key,
                 _row_rank,
-                fetch_count,
-            )[:fetch_count]:
+                # One row past the fetch, so the loop below stops at
+                # exactly the fetch (the helper returns at most ``count``
+                # rows plus the boundary ties).
+                fetch_count + 1,
+            ):
+                if len(results) - rows_before >= fetch_count:
+                    break
                 code = rid_to_code[rid] if rid < len(rid_to_code) else str(rid)
                 display = rid_to_friendly[rid] if rid < len(rid_to_friendly) else code
-                sys_name = (rid_to_system[rid] if rid < len(rid_to_system) else "").upper()
-                source = _SYSTEM_LABELS_REVERSE.get(sys_name, sys_name)
+                source = _source_of_rid(rid, rid_to_system)
                 normalized = min(score / idf_denom, 1.0)
                 row_exact = _row_exact(rid, display)
                 # Orphan-pass-only rows (no posting matched the query)
@@ -3261,7 +3368,7 @@ class SearchService:
                 r.code,
             )
         )
-        return self._filter_by_source(results, sources)[:count]
+        return results
 
     def semantic(
         self,
@@ -3281,12 +3388,12 @@ class SearchService:
         """
         _validate_query(query)
         _validate_count(count)
-        categories = self._restrict_categories(
-            self._resolve_categories(sources), result_types
+        sources = _validate_sources(sources)
+        return self._semantic_impl(
+            query,
+            self._restrict_categories(self._resolve_categories(sources), result_types),
+            sources=sources, count=count,
         )
-        if not categories:
-            return []
-        return self._semantic_impl(query, categories, sources=sources, count=count)
 
     def _categories(
         self, sources: list[str] | None, result_types: str | list[str] | None
@@ -3305,24 +3412,47 @@ class SearchService:
         count: int = 20,
     ) -> list[SearchResult]:
         """``semantic`` for an already-resolved category list and an
-        unbounded ``count``: the ancestor fallback and the old canonical
-        pipeline over-fetch through here with several times the page size."""
+        unbounded ``count``: the ancestor fallback, hybrid and the old
+        canonical pipeline over-fetch through here with several times the
+        page size.
+
+        An empty category list answers [] WITHOUT calling the engine
+        (EV5683-2): ``SemanticSearchEngine.search`` treats an empty list as
+        "search all", so ``sources`` x ``result_types`` = nothing searched
+        every category and the source filter then kept rows of any category.
+        """
+        if not categories:
+            return []
         engine = self._ensure_semantic()
         # Fetch just enough, THEN filter by source. A fixed over-fetch
-        # (the previous ``count * 3``) starves the head of the list: hits
-        # from other vocabularies crowd out the target, so ``count=1``
-        # returned FEWER rows than ``count=5`` and dropped the best answer
-        # exactly where it is most used (WP-68 item 4, measured: for
-        # 'alteplase 50 MG Injection' restricted to SNOMED CT the nearest
-        # SNOMED hit ranked 6th). Grow the fetch until the filter has
-        # ``count`` rows, bounded by MAX_SEARCH_COUNT; without a source
-        # filter nothing is dropped, so one fetch of ``count`` suffices.
+        # alone (the previous ``count * 3``) starved the head of the list:
+        # hits from other vocabularies crowd out the target, so
+        # ``count=1`` returned FEWER rows than ``count=5`` and dropped the
+        # best answer exactly where it is most used (WP-68 item 4,
+        # measured: for 'alteplase 50 MG Injection' restricted to SNOMED CT
+        # the nearest SNOMED hit ranked 6th). So START at the over-fetch
+        # (``count * 3``) and grow it until the filter has ``count`` rows.
+        # The start matters as much as the growth: the internal callers
+        # pass an already-inflated count and need that many rows AFTER the
+        # filter, and a first fetch of ``count`` lost two thirds of their
+        # candidates. Growth is bounded by SOURCE_FILTER_FETCH_CAP or nine
+        # times the first fetch, whichever is larger (the engine caps each
+        # category at its index size); a bound at the first fetch itself
+        # would leave a starved page no room to grow. EV5681-4: the bound
+        # used to be MAX_SEARCH_COUNT (200) raw rows and still answered
+        # short where the vocabulary's first hit ranked near it ('HLD' in
+        # ICD-10-CM, count=5: 4 rows, the first ICD-10-CM hit at rank 92).
+        # The engine's cost is flat over this range (production 2026-12-9-1:
+        # 45 ms at top_k=200, 47 ms at 2000, 68 ms at 6000).
+        # Without a source filter nothing is dropped, so one fetch of
+        # ``count`` suffices.
         if not sources:
             return self._rank_semantic(
                 engine.search(query, categories=categories, top_k=count),
                 query, sources, count,
             )
-        k = max(count, 3)
+        cap = max(SOURCE_FILTER_FETCH_CAP, count * 9)
+        k = max(count * 3, 3)
         while True:
             raw = engine.search(query, categories=categories, top_k=k)
             results = self._rank_semantic(raw, query, sources, count)
@@ -3335,11 +3465,11 @@ class SearchService:
             exhausted = getattr(engine, "search_exhausted", None)
             if (
                 len(results) >= count
-                or k >= MAX_SEARCH_COUNT
+                or k >= cap
                 or (exhausted is not None and exhausted(categories, k))
             ):
                 return results
-            k = min(k * 3, MAX_SEARCH_COUNT)
+            k = min(k * 3, cap)
 
     def _rank_semantic(
         self,
@@ -3422,19 +3552,28 @@ class SearchService:
         """
         _validate_query(query)
         _validate_count(count)
+        sources = _validate_sources(sources)
         categories = self._restrict_categories(
             self._resolve_categories(sources), result_types
         )
         if not categories:
             return []
         self._ensure_bm25()
-        engine = self._ensure_semantic()
+        self._ensure_semantic()
 
         depth = max(HYBRID_CANDIDATE_DEPTH, count)
         bm25_results = self.lexical(
             query, sources=sources, count=depth, result_types=result_types
         )
-        sem_raw = engine.search(query, categories=categories, top_k=depth)
+        # EV5681-1: the semantic side goes through the same source-aware
+        # ladder as ``semantic()`` itself. A fixed ``top_k=depth`` fetch
+        # answered the filter from whatever the pool held, so a vocabulary
+        # crowded out of it lost its semantic evidence entirely and the
+        # fused page fell back to lexical-only rows, short of ``count``
+        # ('pneumonia' in ICD-10-PCS, count=20: 1 row where 20 exist).
+        sem_results = self._semantic_impl(
+            query, categories, sources=sources, count=depth
+        )
 
         # Per-system evidence keyed by (source, code). setdefault keeps
         # the FIRST (best-ranked) occurrence of a duplicate identity — a
@@ -3447,12 +3586,10 @@ class SearchService:
                 "category": r.category, "exact": r._exact_surface,
             })
         sem_ev: dict[tuple, dict] = {}
-        for rank, r in enumerate(sem_raw, start=1):
-            sys_name = r.get("system", "").upper()
-            source = _SYSTEM_LABELS_REVERSE.get(sys_name, sys_name)
-            sem_ev.setdefault((source, r["code"]), {
-                "rank": rank, "cos": float(r["score"]),
-                "display": r["display"], "category": r.get("category", ""),
+        for rank, r in enumerate(sem_results, start=1):
+            sem_ev.setdefault((r.source, r.code), {
+                "rank": rank, "cos": float(r.score),
+                "display": r.display, "category": r.category,
             })
 
         union = set(lex_ev) | set(sem_ev)
@@ -3535,6 +3672,7 @@ class SearchService:
         """
         _validate_query(query)
         _validate_count(count)
+        sources = _validate_sources(sources)
         return self._search_impl(
             query, mode=mode, sources=sources, count=count, engine=engine,
             result_types=result_types,
@@ -3595,21 +3733,26 @@ class SearchService:
 
         Composition per mode (each names what is ACTUALLY loaded):
 
-        * ``semantic`` / ``hybrid``: ``"<space>@<index-dir-name>"`` where
-          space is the embedding space the loaded engine validated from its
-          own model manifest (``SemanticSearchEngine.space_id``) and the
-          index is the directory the per-category FAISS indexes were
-          loaded from.
-        * ``lexical``: ``"bm25@<index-dir-name>"`` — the BM25 index
+        * ``semantic``: ``"<space>@<index-identity>"`` where space is the
+          embedding space the loaded engine validated from its own model
+          manifest (``SemanticSearchEngine.space_id``) and the index is
+          the directory the per-category FAISS indexes were loaded from.
+        * ``hybrid``: ``"bm25@<index-identity>+<space>@<index-identity>"``
+          — hybrid fuses BM25 and semantic candidates, so BOTH indexes
+          that contributed to the row are named (the BM25 half first).
+        * ``lexical``: ``"bm25@<index-identity>"`` — the BM25 index
           directory actually loaded (``MEDTERM4DS_SEARCH_INDEX_DIR`` wins
           over the default). The lexical index has no embedding space.
         * ``canonical``: ``"canonical@<release>"`` — the terminology
           release (canonical artifacts are release-keyed).
 
-        Directory names are used because that is the identity the engine
-        verifiably holds; the configured HF revision is NOT reported, since
-        a pinned index directory can legitimately differ from it and a
-        revision stamp would then be false provenance.
+        ``<index-identity>`` (``_index_dir_identity``) is the directory
+        relative to the cache root, so a directory in the terminology
+        layout reads ``terminology/<release>/lexical/<release>`` and two
+        releases never stamp the same value; a directory outside the cache
+        root is named by its last component. The configured HF revision is
+        NOT reported, since a pinned index directory can legitimately
+        differ from it and a revision stamp would then be false provenance.
 
         For ``semantic``/``hybrid`` a half the engine cannot identify reads
         ``unverified`` — the row is still attributable, and never fails
@@ -3621,12 +3764,22 @@ class SearchService:
 
             return f"canonical@{_release()}"
         if mode == "lexical":
-            return f"bm25@{self._bm25_dir.name}"
+            return f"bm25@{self._index_dir_identity(self._bm25_dir)}"
         if mode in ("semantic", "hybrid"):
             engine = self._ensure_semantic()
             space = getattr(engine, "space_id", None)
             index_dir = getattr(engine, "index_dir", None)
-            index_name = Path(index_dir).name if index_dir is not None else None
+            index_name = (
+                self._index_dir_identity(Path(index_dir))
+                if index_dir is not None
+                else None
+            )
+            if mode == "hybrid":
+                # Both halves of the fusion are loaded for a hybrid row.
+                return (
+                    f"{self.served_index_version('lexical')}"
+                    f"+{space or 'unverified'}@{index_name or 'unverified'}"
+                )
             if space is None and index_name is None:
                 return ""
             return f"{space or 'unverified'}@{index_name or 'unverified'}"
@@ -3634,6 +3787,26 @@ class SearchService:
             f"Unknown search mode: {mode!r}. Use 'lexical', 'semantic', "
             "'hybrid', or 'canonical'."
         )
+
+    @staticmethod
+    def _index_dir_identity(path: Path) -> str:
+        """Identity of a served index directory that survives a release flip.
+
+        The directory's last component is the same for every release in
+        the terminology layout
+        (``<cache>/terminology/<release>/lexical/<release>``); named by it
+        alone, two releases would both read ``bm25@lexical`` — "same
+        index" for a consumer comparing stamps. So inside the cache root
+        the path relative to it is reported
+        (``terminology/<release>/lexical/<release>``);
+        outside it (an operator-pinned directory) the last component is
+        all there is.
+        """
+        root = Path(_terminology_root()).resolve()
+        try:
+            return path.resolve().relative_to(root).as_posix()
+        except ValueError:
+            return path.name
 
     def index_coverage(self, mode: str = "lexical") -> dict[str, Any]:
         """What the serving index actually holds, per vocabulary (WP-68 item 3).
@@ -3725,29 +3898,29 @@ class SearchService:
         """``index_coverage("semantic")`` from the engine's loaded metadata.
 
         Loads the semantic engine (the same lazy load ``semantic()``
-        performs); its metadata is only populated once loaded, so this
-        call pays the model load on a cold process.
+        performs); its metadata is only populated once loaded, so the
+        first call pays the model load on a cold process. Like the BM25
+        twin, the walk is memoized: one engine per service instance, one
+        metadata set per engine.
         """
+
+        def classify(sab: str, code: str) -> str | None:
+            return _loinc_code_class(code) if sab == "LNC" else None
+
         engine = self._ensure_semantic()
-        engine._ensure_loaded()
-        vocab: dict[str, dict[str, Any]] = {
-            sab: {"rows": e["rows"], "categories": dict(e["categories"]), "code_classes": {}}
-            for sab, e in engine.coverage().items()
-        }
+        cached = self._semantic_coverage_memo
+        if cached is not None and cached[0] is engine:
+            return copy.deepcopy(cached[1])
+        vocab = engine.coverage(code_classifier=classify)
         _seed_lnc_classes(vocab)
-        lnc = vocab.get("LNC")
-        if lnc is not None:
-            for rows in engine._metadata.values():
-                for row in rows:
-                    if str(row.get("system") or "").upper() == "LNC":
-                        cls = _loinc_code_class(str(row.get("code", "")))
-                        lnc["code_classes"][cls] = lnc["code_classes"].get(cls, 0) + 1
-        return {
+        result = {
             "mode": "semantic",
             "index_version": self.served_index_version("semantic"),
             "vocabularies": vocab,
-            "categories": sorted(engine._metadata.keys()),
+            "categories": engine.loaded_categories,
         }
+        self._semantic_coverage_memo = (engine, result)
+        return copy.deepcopy(result)
 
 
 # Reverse lookup: lowercase system label → internal source name
@@ -3854,26 +4027,12 @@ def search(
     list[SearchResult]
         Ranked results with score and match_grade (certain/probable/possible).
     """
-    if sources is not None:
-        # QC-425 (MEDIUM): an all-empty source filter (e.g. sources=[''])
-        # previously returned silent 0-row success on the BM25 path while
-        # the LIKE sibling (search_names) WIDENED and source_stats rejected —
-        # one input, three behaviors. Reject, matching get_source_stats'
-        # QC-395 guard; ``sources=None`` still means all.
-        if isinstance(sources, (str, bytes)) or not isinstance(sources, (list, tuple)):
-            raise TypeError(
-                "sources must be a list of vocabulary names, got "
-                f"{type(sources).__name__}"
-            )
-        if not [s for s in sources if isinstance(s, str) and s.strip()]:
-            raise ValueError(
-                "sources must contain at least one non-empty vocabulary name "
-                "(e.g. SNOMEDCT_US) when provided."
-            )
-        # QC-424 note: unknown-source presence for BM25/semantic modes is NOT
-        # validated here — those modes read the search indexes, not the
-        # terminology tables, so a DB probe is the wrong instrument. The LIKE
-    # path (search_names) presence-checks in the engine.
+    # The source filter is validated by the service (``_validate_sources``:
+    # QC-425's rule, once, for every entry point). QC-424 note:
+    # unknown-source presence for BM25/semantic modes is NOT validated:
+    # those modes read the search indexes, not the terminology tables, so a
+    # DB probe is the wrong instrument. The LIKE path (search_names)
+    # presence-checks in the engine.
     return get_search_service().search(
         query, mode=mode, sources=sources, count=count, engine=engine,
         result_types=result_types,

@@ -19,12 +19,18 @@ MAX_BATCH_ENTRIES = 1000
 
 JSON_MEDIA_TYPES = frozenset({"application/json", "application/fhir+json"})
 
-# A ``\uXXXX`` escape that names a surrogate. JSON text cannot carry a lone
-# surrogate any other way: bytes outside ASCII are UTF-8, which the JSON
-# parser rejects when invalid. Cheap prefilter over the raw bytes; a hit is
-# decided by parsing (see ``_has_lone_surrogate``), because the same bytes are
-# an escaped backslash followed by ``ud800`` or one half of a valid pair.
-_SURROGATE_ESCAPE = re.compile(rb"\\u[dD][89a-fA-F][0-9a-fA-F]{2}")
+# A ``\uXXXX`` escape that names a surrogate, or the CESU-8 bytes of one
+# (``ED A0 80`` .. ``ED BF BF``: UTF-8 is not defined there). ``json.loads``
+# reads bytes with ``surrogatepass``, so both forms parse into the same
+# unencodable string; every other invalid byte fails the parse with a
+# UnicodeDecodeError and is answered by the application's own 400. Cheap
+# prefilter over the raw bytes; a hit is decided by parsing (see
+# ``_has_lone_surrogate``), because the same bytes are an escaped backslash
+# followed by ``ud800`` or one half of a valid pair. EV5666-1: the escape
+# form alone was checked, and the CESU-8 form reached DuckDB (500).
+_SURROGATE_BYTES = re.compile(
+    rb"\\u[dD][89a-fA-F][0-9a-fA-F]{2}|\xed[\xa0-\xbf][\x80-\xbf]"
+)
 
 
 def _has_lone_surrogate(value: Any) -> bool:
@@ -42,14 +48,15 @@ def _has_lone_surrogate(value: Any) -> bool:
 
 
 def body_holds_lone_surrogate(body: bytes) -> bool:
-    """True when ``body`` is a JSON document with a lone surrogate escape.
+    """True when ``body`` is a JSON document holding a lone surrogate.
 
-    ``json.loads`` accepts ``"\\ud800"`` and yields a string that cannot be
-    encoded as UTF-8. Every string a client sends is looked up, logged or
-    written by something that encodes it, so it is refused at the boundary
-    instead of failing at whichever of those comes first.
+    Either as a ``"\\ud800"`` escape or as its CESU-8 bytes: ``json.loads``
+    accepts both and yields a string that cannot be encoded as UTF-8. Every
+    string a client sends is looked up, logged or written by something that
+    encodes it, so it is refused at the boundary instead of failing at
+    whichever of those comes first.
     """
-    if _SURROGATE_ESCAPE.search(body) is None:
+    if _SURROGATE_BYTES.search(body) is None:
         return False
     return _has_lone_surrogate(json.loads(body))
 
@@ -143,7 +150,7 @@ class RequestBodyGuard:
         body = b"".join(chunks)
         # EV5660-1: a lone surrogate is a string the server cannot encode.
         # Bytes that are not JSON are left to the application's own 422.
-        if _SURROGATE_ESCAPE.search(body) is not None:
+        if _SURROGATE_BYTES.search(body) is not None:
             try:
                 lone_surrogate = body_holds_lone_surrogate(body)
             except (ValueError, RecursionError):
@@ -154,8 +161,9 @@ class RequestBodyGuard:
                 await self.on_unreadable(
                     scope, receive, send, 400,
                     "Request body holds a string with a lone Unicode surrogate "
-                    "escape (a code from U+D800 to U+DFFF that is not part of "
-                    "a pair); it is not a character and cannot be processed.",
+                    "(a code from U+D800 to U+DFFF that is not part of a pair, "
+                    "written as a \\u escape or as bytes that are not UTF-8); "
+                    "it is not a character and cannot be processed.",
                 )
                 return
         replayed = False

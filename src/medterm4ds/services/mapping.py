@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from medterm4ds.core.models import CodeMapping, CodeRef
 from medterm4ds.core.normalize import (
@@ -10,7 +11,7 @@ from medterm4ds.core.normalize import (
     validate_code_nonempty,
     validate_source_sab,
 )
-from medterm4ds.engines.base import MappingEngine
+from medterm4ds.engines.base import LookupEngine, MappingEngine
 from medterm4ds.services.resolution import effective_code_refs
 
 
@@ -143,5 +144,45 @@ def get_code_mappings(
             continue
         counts[budget_key] = counts.get(budget_key, 0) + 1
         merged.append(m)
+    _prefer_engine_displays(merged, engine=engine)
     return merged
+
+
+def _prefer_engine_displays(
+    mappings: list[CodeMapping], *, engine: MappingEngine,
+) -> None:
+    """Replace the CDC table's descriptions with the engine's preferred
+    terms, where the database holds the code.
+
+    EV5671-1 (MEDIUM): the vendored CDC crosswalk carries the CVX *short
+    name* ("IG", "Influenza, split virus, trivalent, PF") on its CVX side,
+    and that text was served as the display on every surface. The engine's
+    preferred term is the display every other mapping row carries (the
+    QC-258/QC-317 rule), so ``$translate`` then ``$validate-code`` agrees
+    with ``$lookup``. A code the database lacks keeps the CDC text; an
+    engine that cannot look codes up changes nothing.
+    """
+    if not any(m.match_type == "cdc_cpt_cvx" for m in mappings):
+        return
+    if not isinstance(engine, LookupEngine):
+        return
+    from medterm4ds.services.lookup import get_code_infos
+
+    cdc_rows = [m for m in mappings if m.match_type == "cdc_cpt_cvx"]
+    refs = list(dict.fromkeys(ref for m in cdc_rows for ref in (m.source, m.target)))
+    names = {
+        ref: info.name if info is not None else None
+        for ref, info in zip(refs, get_code_infos(refs, engine=engine), strict=True)
+    }
+    for index, m in enumerate(mappings):
+        if m.match_type != "cdc_cpt_cvx":
+            continue
+        source_name = names.get(m.source)
+        target_name = names.get(m.target)
+        if source_name or target_name:
+            mappings[index] = replace(
+                m,
+                source_display=source_name or m.source_display,
+                target_display=target_name or m.target_display,
+            )
 

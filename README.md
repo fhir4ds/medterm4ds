@@ -120,6 +120,50 @@ Valid result types: `condition`, `symptom`, `lab`, `vital`, `medication`,
 `drug_class`, `procedure`, `vaccine`. See
 [`RESULT_TYPES.md`](https://github.com/fhir4ds/medterm4ds-canonical/blob/main/docs/RESULT_TYPES.md).
 
+#### Index provenance and coverage (Python API)
+
+Every search row carries `index_version`: the identity of the index that
+produced it, so a consumer stamps provenance from the row instead of
+probing the deployment. The value is what is **actually served**, not
+what configuration asked for.
+
+```python
+from medterm4ds.services.search import get_search_service
+
+search = get_search_service()
+
+rows = search.search("metformin", mode="lexical", count=5)
+print(rows[0].index_version)                 # bm25@terminology/2026.12.9.1/lexical/2026.12.9.1
+
+print(search.served_index_version("lexical"))   # bm25@<index identity>
+print(search.served_index_version("semantic"))  # <embedding space>@<index identity>
+print(search.served_index_version("hybrid"))    # bm25@<identity>+<space>@<identity>
+print(search.served_index_version("canonical")) # canonical@<terminology release>
+```
+
+An index identity is the index directory relative to the cache root, so
+two terminology releases never stamp the same value; a directory outside
+the cache root (for example one pinned with `MEDTERM4DS_SEARCH_INDEX_DIR`)
+is named by its last path component. A half the engine cannot identify
+reads `unverified`.
+
+`index_coverage()` reports what the serving index holds, per vocabulary, so
+`not indexed` can be told apart from `no such concept`:
+
+```python
+cov = search.index_coverage("lexical")       # or "semantic"
+print(cov["index_version"])
+print(cov["vocabularies"]["LNC"])
+# {'rows': 104334, 'categories': {'lab': 104334},
+#  'code_classes': {'numeric': 104334, 'LA': 0, 'LP': 0, 'other': 0}}
+print(cov["categories"])
+```
+
+A vocabulary absent from `vocabularies` is not indexed at all. System
+names are uppercase UMLS SABs. Both accessors are Python-API only: they
+are methods of the search service and are not exposed on the CLI, MCP or
+FHIR surfaces.
+
 ### Environment
 
 - `MEDTERM4DS_UMLS_DB` (or `MEDTERM4DS_DB`) — path to the UMLS DuckDB
@@ -192,6 +236,58 @@ Environment knobs:
   revision keying, `cache-refresh` refuses rather than delete)
 - `MEDTERM4DS_NER_ALLOW_UNCALIBRATED` — `1` loads a GLiNER config whose
   calibration id is not in the acceptance registry (warns with both ids)
+
+## Terminology enrichment (Python API)
+
+`enrich_codes` validates and normalizes a batch of codings against the
+engine's snapshot: it resolves each code, proposes normalized targets
+according to a policy, and answers one explicit outcome per coding. The
+result shape is a versioned contract (`ENRICHMENT_CONTRACT_VERSION`);
+`enrichment_contract_json_schema()` returns its JSON Schema.
+
+```python
+import medterm4ds as mt
+
+terms = mt.connect("data/umls_current.duckdb")
+
+results = mt.enrich_codes(
+    [
+        {"system": "NDC", "code": "00093726710"},
+        {"system": "http://hl7.org/fhir/sid/icd-10-cm", "code": "E11.9"},
+        {"system": "CPT", "code": "99213"},
+        {"system": "ICD10CM", "code": " "},           # malformed
+    ],
+    terms.engine,
+)
+for r in results:
+    print(r.outcome, r.terminology_release, r.release_verification,
+          [(t.source, t.code, t.relationship) for t in r.targets])
+# auto_enriched   ... [('RXNORM', '6809', 'equivalent')]
+# auto_enriched   ... [('SNOMEDCT_US', '44054006', 'equivalent')]
+# validated       ... []   (a known code with no catalogue target)
+# invalid_code    ... []   (r.invalid_reason says why)
+```
+
+- `system` is a UMLS SAB or a FHIR canonical URI. Outcomes are
+  `auto_enriched`, `candidate`, `validated`, `unresolved`, `ambiguous`,
+  `inactive` and `invalid_code`; a malformed coding yields
+  `invalid_code` and never aborts the batch.
+- Every result carries `terminology_release` and `release_verification`:
+  `manifest_verified` when the engine's prepared-schema manifest was built
+  under the same release, `manifest_mismatch` when it names another, and
+  `unverified` when the database carries no such stamp (the slim
+  `lookup.duckdb`, or a database prepared before the stamp existed).
+- `input.declared_source_version` and `input.service_date` are recorded on
+  the result and never substituted. A declared version names a version of
+  one code system; the served snapshot has no per-vocabulary version, so it
+  is not compared and raises no finding.
+- `findings` is a list of machine-readable codes (`no_mapping_targets`,
+  `code_replaced`, `release_label_mismatch`).
+- What counts as automatic is policy, not code: pass `EnrichmentPolicy`
+  (or `EnrichmentPolicy.from_dict({...})`, which rejects unknown fields)
+  to change the catalogue, the resolve mode or `automatic_max_targets`.
+  `result.policy_digest` identifies the policy that produced a result.
+- `EnrichmentResult.to_dict()` / `from_dict()` round-trip the wire shape.
 
 ## FHIR R4 Terminology Server
 
@@ -294,6 +390,7 @@ Install extras as needed:
 pip install -e '.[duckdb]'
 pip install -e '.[api]'
 pip install -e '.[mcp]'
+pip install -e '.[search]'
 pip install -e '.[fhir]'
 pip install -e '.[dataframe]'
 pip install -e '.[dev]'
@@ -1027,6 +1124,9 @@ callers can use fields such as `relationship`, `depth`, `match_type`,
 `match_depth`, source/target atom metadata, and `matched_via` directly.
 Tools that may produce wider output also accept `output_format="table"` or
 `output_format="tree"` for compact ASCII output.
+The `optimize` tool takes its rule format in `rule_format` (`compact`, the
+default, or `flat`); `output_format="compact"` / `"flat"` is accepted as an
+alias of it, and two different rule formats in one call are refused.
 Domain tools such as `diagnosis_codes`, `lab_codes`, `procedure_codes`,
 `search_drug`, and `vaccine_codes` are wrappers over the same search, lookup,
 map, and hierarchy services.

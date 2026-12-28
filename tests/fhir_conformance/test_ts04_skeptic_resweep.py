@@ -401,7 +401,8 @@ def test_s26_empty_bundle_returns_empty_batch_response(fhir_client):
     resp = r.json()
     assert resp["resourceType"] == "Bundle"
     assert resp["type"] == "batch-response"
-    assert resp.get("entry") == [], resp
+    # EV5693-2: an empty response Bundle omits entry (R4 json: no empty arrays)
+    assert "entry" not in resp, resp
 
 
 # =============================================================================

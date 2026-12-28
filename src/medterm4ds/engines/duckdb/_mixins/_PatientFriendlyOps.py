@@ -23,9 +23,20 @@ class _PatientFriendlyOps:
         self,
         codes: Sequence[CodeRef],
         max_depth: int = 5,
+        resolve_mode: str = "active_only",
     ) -> list[FriendlyNameResult]:
+        # ``resolve_mode`` is part of the PatientFriendlyEngine contract
+        # (EV5676-1). The service resolved ``codes`` before calling; the
+        # walk below reads the refs as given.
         if not codes:
             return []
+        # EV5675-1: the service validates ``max_depth`` for every shipped
+        # surface; a caller of the engine bypassed that rule.
+        from medterm4ds.services.patient_friendly import (
+            validate_patient_friendly_depth,
+        )
+
+        validate_patient_friendly_depth(max_depth)
 
         # Patient-friendly hierarchy policy:
         # - ICD/CPT/HCPCS-like sources walk their own hierarchy first and

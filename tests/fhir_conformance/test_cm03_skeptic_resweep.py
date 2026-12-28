@@ -242,27 +242,27 @@ def test_s11_init_with_hostile_name_then_add_then_check_roundtrip(fhir_client):
     )
 
 
-def test_s12_init_with_whitespace_only_name_accepted(fhir_client):
+def test_s12_init_with_whitespace_only_name_refused(fhir_client):
     """SKEPTIC (item 1, hostile name edge): ``name="    "`` (whitespace
-    only). The implementation uses ``if not name`` which treats a
-    whitespace-only string as truthy — so it's accepted as a valid
-    name. Probe documents current behavior.
+    only) is refused with 400.
 
-    Adversarial: a client bug producing whitespace-only names would
-    silently create a closure named "    " — collision-prone across
-    independent client sessions.
+    Until EV5693-3 the implementation used ``if not name``, which treats a
+    whitespace-only string as truthy, so a client bug producing
+    whitespace-only names silently created a closure named "    " —
+    collision-prone across independent client sessions. An explicitly blank
+    value is "not given" (``closure_name_missing``): the answer is the
+    direct route's missing-name 400.
     """
     r = fhir_client.post(
         "/fhir/CodeSystem/$closure",
         json=_closure_param_name_only(WHITESPACE_ONLY_NAME),
     )
-    # Current behavior: whitespace-only is accepted (truthy).
-    # This probe asserts the CURRENT shape — when the implementation
-    # adds a `.strip()` guard, tighten to assert 400.
-    assert r.status_code == 200, (
-        f"whitespace-only name — expected 200 (current behavior; truthy "
-        f"non-empty string); got {r.status_code}: {r.text}"
+    assert r.status_code == 400, (
+        f"whitespace-only name — expected 400 (a blank name is not given); "
+        f"got {r.status_code}: {r.text}"
     )
+    assert r.json()["issue"][0]["diagnostics"] == \
+        "name parameter is required for $closure."
 
 
 def test_s13_init_with_null_byte_name_does_not_500(fhir_client):
@@ -1382,8 +1382,10 @@ def test_s86_closure_post_handler_validates_name_before_run_db():
     src_app = inspect.getsource(create_fhir_app)
     src = _get_func_source(src_app, "closure_post")
     assert src
-    # The `if not name:` check MUST appear BEFORE `_run_db`.
-    name_check_idx = src.find("if not name")
+    # The name check MUST appear BEFORE `_run_db`. Since EV5693-3 it is the
+    # one rule of both paths, `closure_name_missing(name)` (an absent or
+    # blank name).
+    name_check_idx = src.find("if closure_name_missing(name)")
     # QC-16 EV5663-6: the handler calls `_run_lane`, the funnel that wraps
     # `_run_db`; either name is the database hand-off.
     run_db_idx = min(

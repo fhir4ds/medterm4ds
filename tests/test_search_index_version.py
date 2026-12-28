@@ -62,7 +62,21 @@ class TestServedIndexVersion:
 
         service._semantic_engine = _Engine()  # type: ignore[assignment]
         assert service.served_index_version("semantic") == "esp_abc@rel-9"
-        assert service.served_index_version("hybrid") == "esp_abc@rel-9"
+
+    def test_hybrid_names_both_halves_of_the_fusion(
+        self, service: SearchService
+    ) -> None:
+        # CR5-010: a hybrid row is produced by the BM25 AND the semantic
+        # index; a pinned MEDTERM4DS_SEARCH_INDEX_DIR must be visible in
+        # its provenance. Before the fix only the semantic half was named.
+        class _Engine:
+            space_id = "esp_abc"
+            index_dir = Path("/x/semantic/rel-9")
+
+        service._semantic_engine = _Engine()  # type: ignore[assignment]
+        assert service.served_index_version("hybrid") == (
+            "bm25@pinned-bm25+esp_abc@rel-9"
+        )
 
     def test_semantic_before_index_load_is_unverified_not_guessed(
         self, service: SearchService, monkeypatch: pytest.MonkeyPatch
@@ -105,6 +119,44 @@ class TestServedIndexVersion:
     def test_unknown_mode_is_rejected(self, service: SearchService) -> None:
         with pytest.raises(ValueError, match="Unknown search mode"):
             service.served_index_version("bogus")
+
+
+class TestIndexIdentityNamesTheRelease:
+    """CR5-001: the stamp must differ across terminology releases.
+
+    The default layout serves ``<cache>/terminology/<release>/lexical``:
+    the directory's last component is ``lexical`` for EVERY release, so
+    ``bm25@lexical`` was the same stamp before and after a release flip.
+    """
+
+    def test_two_releases_never_stamp_the_same_lexical_index(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(search_mod, "_terminology_root", lambda: tmp_path)
+
+        def stamp(release: str) -> str:
+            s = SearchService.__new__(SearchService)
+            s._bm25_dir = (
+                tmp_path / "terminology" / release / "lexical" / release
+            )
+            return s.served_index_version("lexical")
+
+        assert stamp("2026.11.14.2") == "bm25@terminology/2026.11.14.2/lexical/2026.11.14.2"
+        assert stamp("2026.12.9.1") == "bm25@terminology/2026.12.9.1/lexical/2026.12.9.1"
+
+    def test_semantic_index_identity_relative_to_the_cache_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(search_mod, "_terminology_root", lambda: tmp_path)
+
+        class _Engine:
+            space_id = "esp_abc"
+            index_dir = tmp_path / "terminology" / "2026.12.9.1" / "semantic" / "2026.12.9.1"
+
+        s = SearchService.__new__(SearchService)
+        s._semantic_engine = _Engine()  # type: ignore[assignment]
+        s._ensure_semantic = lambda: s._semantic_engine  # type: ignore[method-assign]
+        assert s.served_index_version("semantic") == "esp_abc@terminology/2026.12.9.1/semantic/2026.12.9.1"
 
 
 class TestStamping:
@@ -323,13 +375,16 @@ class TestSemanticSourceFilterMonotonic:
         got = s._semantic_impl("q", ["medication"], sources=None, count=2)
         assert seen_k == [2] and len(got) == 2
 
-    def test_growth_is_capped_at_max_search_count(self) -> None:
+    def test_growth_is_capped_at_the_fetch_cap(self) -> None:
         # The engine holds nothing from the target vocabulary: must stop
         # at the cap rather than loop, returning an honest empty list.
+        # EV5681-4: the cap is SOURCE_FILTER_FETCH_CAP (2000 raw rows; it
+        # was MAX_SEARCH_COUNT, which answered short where the vocabulary's
+        # first hit ranked near 200).
         s, seen_k = self._service(self._raw(1000, 0))
         got = s._semantic_impl("q", ["medication"], sources=["SNOMEDCT_US"], count=1)
         assert got == []
-        assert max(seen_k) <= search_mod.MAX_SEARCH_COUNT
+        assert max(seen_k) <= search_mod.SOURCE_FILTER_FETCH_CAP
 
     def test_stops_as_soon_as_the_index_is_exhausted(self) -> None:
         # Regression against inferring exhaustion from the row count: the
@@ -342,31 +397,82 @@ class TestSemanticSourceFilterMonotonic:
         assert seen_k == [3, 9, 27], seen_k  # 27 >= 10 rows -> exhausted
 
 
+class TestSemanticSourceFilterOverFetch:
+    """CR5-002: internal callers keep their over-fetch.
+
+    ``_ancestor_fallback`` (``count=max(count * 3, 10)``, SNOMED only) and
+    the legacy canonical pipeline (``count=max(count * 5, 50)``) reach
+    ``_semantic_impl`` with an already-inflated count and need that many
+    rows AFTER the source filter. Starting the fetch at ``count`` and
+    stopping the growth at MAX_SEARCH_COUNT silently cut their recall: a
+    request for 150 rows got 150 raw rows, a third of what it used to.
+    """
+
+    @staticmethod
+    def _target_every_sixth_row(n: int) -> list[dict]:
+        return [
+            (
+                {"code": f"S{i}", "system": "snomedct_us", "display": "target",
+                 "score": 0.9, "match_grade": "probable"}
+                if i % 6 == 5
+                else {"code": f"R{i}", "system": "rxnorm", "display": "other",
+                      "score": 0.99, "match_grade": "certain"}
+            )
+            for i in range(n)
+        ]
+
+    def test_ancestor_fallback_count_gets_its_full_page(self) -> None:
+        # Outer count=50 -> the fallback asks for 150 SNOMED rows. With
+        # the target on every 6th row that takes 900 raw rows; before the
+        # fix the loop stopped at 200 raw rows and returned 33.
+        s, seen_k = TestSemanticSourceFilterMonotonic()._service(
+            self._target_every_sixth_row(1000)
+        )
+        got = s._semantic_impl(
+            "q", ["condition"], sources=["SNOMEDCT_US"], count=150
+        )
+        assert len(got) == 150
+        assert seen_k[0] == 450  # the count * 3 over-fetch, first fetch
+
+    def test_first_fetch_is_three_times_the_count(self) -> None:
+        s, seen_k = TestSemanticSourceFilterMonotonic()._service(
+            self._target_every_sixth_row(1000)
+        )
+        s._semantic_impl("q", ["condition"], sources=["SNOMEDCT_US"], count=50)
+        assert seen_k[0] == 150
+
+    def test_growth_is_bounded_by_one_tripling_of_the_first_fetch(self) -> None:
+        # Nothing from the target vocabulary: the loop must end — after
+        # the first fetch (3 x count) and one tripling of it, never
+        # looping on toward the index size.
+        s, seen_k = TestSemanticSourceFilterMonotonic()._service(
+            [{"code": "R", "system": "rxnorm", "display": "other",
+              "score": 0.9, "match_grade": "certain"}] * 1000
+        )
+        got = s._semantic_impl(
+            "q", ["condition"], sources=["SNOMEDCT_US"], count=150
+        )
+        assert got == []
+        assert seen_k == [450, 1350]
+
+
 class TestSemanticCoverage:
     """CR-02: the LOINC gap is reportable for the semantic index too."""
 
+    @staticmethod
+    def _engine(metadata: dict) -> SemanticSearchEngine:
+        # The real engine with seeded metadata: the walk under test is
+        # SemanticSearchEngine.coverage(), not a copy of it.
+        eng = SemanticSearchEngine(model_dir=None, space_id="esp_x",
+                                   index_dir="/x/semantic/rel-1")
+        eng._metadata = metadata
+        eng._loaded = True
+        return eng
+
     def _service(self, metadata: dict) -> SearchService:
         s = SearchService.__new__(SearchService)
-
-        class _Engine:
-            space_id = "esp_x"
-            index_dir = Path("/x/semantic/rel-1")
-            _metadata = metadata
-
-            def _ensure_loaded(self):
-                pass
-
-            def coverage(self):
-                counts: dict = {}
-                for cat, rows in self._metadata.items():
-                    for row in rows:
-                        sab = str(row.get("system") or "").upper()
-                        e = counts.setdefault(sab, {"rows": 0, "categories": {}})
-                        e["rows"] += 1
-                        e["categories"][cat] = e["categories"].get(cat, 0) + 1
-                return counts
-
-        s._semantic_engine = _Engine()
+        s._semantic_engine = self._engine(metadata)
+        s._semantic_coverage_memo = None
         s._ensure_semantic = lambda: s._semantic_engine  # type: ignore[method-assign]
         return s
 
@@ -383,6 +489,7 @@ class TestSemanticCoverage:
             "numeric": 1, "LA": 1, "LP": 0, "other": 0,
         }
         assert cov["vocabularies"]["SNOMEDCT_US"]["rows"] == 1
+        assert cov["vocabularies"]["SNOMEDCT_US"]["code_classes"] == {}
         assert cov["categories"] == ["lab"]
 
     def test_both_modes_agree_on_what_lnc_holds(self) -> None:
@@ -394,3 +501,71 @@ class TestSemanticCoverage:
         ]}).index_coverage("semantic")
         assert (lex["vocabularies"]["LNC"]["rows"], lex["vocabularies"]["LNC"]["code_classes"]) == (
             sem["vocabularies"]["LNC"]["rows"], sem["vocabularies"]["LNC"]["code_classes"])
+
+
+class TestSemanticCoverageOwnership:
+    """CR5-011: the engine owns the metadata walk; the service memoizes."""
+
+    ROWS = {"lab": [{"code": "24876-5", "system": "lnc"},
+                    {"code": "1", "system": "snomedct_us"}]}
+
+    def test_engine_coverage_counts_code_classes_itself(self) -> None:
+        eng = TestSemanticCoverage()._engine(self.ROWS)
+        from medterm4ds.services.search import _loinc_code_class
+
+        cov = eng.coverage(
+            code_classifier=lambda sab, code: (
+                _loinc_code_class(code) if sab == "LNC" else None
+            )
+        )
+        assert cov["LNC"] == {"rows": 1, "categories": {"lab": 1},
+                              "code_classes": {"numeric": 1}}
+        assert cov["SNOMEDCT_US"]["code_classes"] == {}
+        assert eng.loaded_categories == ["lab"]
+
+    def test_engine_coverage_without_a_classifier_leaves_classes_empty(self) -> None:
+        cov = TestSemanticCoverage()._engine(self.ROWS).coverage()
+        assert cov["LNC"] == {"rows": 1, "categories": {"lab": 1},
+                              "code_classes": {}}
+
+    def test_service_walks_the_metadata_once_and_returns_copies(self) -> None:
+        s = TestSemanticCoverage()._service(self.ROWS)
+        walks = []
+        real = s._semantic_engine.coverage
+
+        def counting(*a, **k):
+            walks.append(1)
+            return real(*a, **k)
+
+        s._semantic_engine.coverage = counting  # type: ignore[method-assign]
+        first = s.index_coverage("semantic")
+        first["vocabularies"]["LNC"]["rows"] = 999
+        second = s.index_coverage("semantic")
+        assert len(walks) == 1  # recomputed on every call before the fix
+        assert second["vocabularies"]["LNC"]["rows"] == 1
+
+    def test_service_needs_only_the_engine_public_surface(self) -> None:
+        # The service used to call engine._ensure_loaded() and walk
+        # engine._metadata itself. An engine that offers the public
+        # contract (coverage, loaded_categories, space_id, index_dir) and
+        # no private layout must be enough.
+        class _PublicOnly:
+            space_id = "esp_x"
+            index_dir = Path("/x/semantic/rel-1")
+
+            def coverage(self, code_classifier=None):
+                return {"LNC": {"rows": 1, "categories": {"lab": 1},
+                                "code_classes": {"numeric": 1}}}
+
+            loaded_categories = ["lab"]
+
+        s = SearchService.__new__(SearchService)
+        s._semantic_coverage_memo = None
+        s._semantic_engine = _PublicOnly()
+        s._ensure_semantic = lambda: s._semantic_engine  # type: ignore[method-assign]
+        cov = s.index_coverage("semantic")
+        assert cov["vocabularies"]["LNC"]["code_classes"] == {
+            "numeric": 1, "LA": 0, "LP": 0, "other": 0,
+        }
+        assert cov["categories"] == ["lab"]
+        assert cov["index_version"] == "esp_x@rel-1"

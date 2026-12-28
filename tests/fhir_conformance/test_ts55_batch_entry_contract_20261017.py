@@ -193,7 +193,8 @@ class TestTS55Controls:
         assert r.status_code == 200
         body = r.json()
         assert body["type"] == "batch-response"
-        assert body["entry"] == []
+        # EV5693-2: an empty response Bundle omits entry (R4 json: no empty arrays)
+        assert "entry" not in body
 
     def test_c14_post_entry_with_resource(self, fhir_client):
         """POST entries take the Parameters body from entry.resource

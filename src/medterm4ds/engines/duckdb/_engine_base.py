@@ -172,7 +172,7 @@ _DEFAULT_OPTIMIZE_REL = {
     "SNOMEDCT_US": "isa",
     "ATC": "isa",
 }
-_PAR_HIERARCHY_SOURCES = frozenset({"ICD10CM", "ICD10PCS", "HCPCS", "LNC"})
+_PAR_HIERARCHY_SOURCES = frozenset({"ICD10CM", "ICD10PCS", "ICD10", "ICD9CM", "HCPCS", "LNC"})
 _RELA_ISA_HIERARCHY_SOURCES = frozenset({"ATC", "CPT", "MSH", "RXNORM"})
 # UMLS-only hierarchy traversal policy: never infer parent/child relationships
 # from code strings or ranges. Hierarchy comes only from source data normalized

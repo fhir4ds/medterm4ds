@@ -7,10 +7,149 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.18] - 2026-12-16
+## [0.0.18] - 2026-12-26
+
+### Added
+
+- **Terminology enrichment (Python API).** `enrich_codes` validates and
+  normalizes a batch of codings against the engine's snapshot and answers
+  one explicit outcome per coding (`auto_enriched`, `candidate`,
+  `validated`, `unresolved`, `ambiguous`, `inactive`, `invalid_code`); a
+  malformed coding never aborts a batch. The result is a versioned
+  contract (`EnrichmentInput`, `EnrichmentResult`, `EnrichmentTarget`,
+  `ENRICHMENT_CONTRACT_VERSION`, with a JSON Schema); what counts as
+  automatic is decided by `EnrichmentPolicy`. Every result carries the
+  terminology release that produced it and whether the engine's
+  manifest was built under that release. It is available from
+  `medterm4ds` and `medterm4ds.services` only: there is no CLI, MCP or
+  FHIR command for it. The README has a section with an example.
+- **`index_version` on every search row.** A lexical, semantic or
+  hybrid search result names the index that produced it.
+  `SearchResult.to_dict()` gains the key, so it appears in every payload
+  built from it: the Python facade's rows, the MCP search results and
+  the CLI `search` JSON. The FHIR `$search` Bundle does not carry it. A consumer that compares the keys of a search row between
+  0.0.17 and 0.0.18 sees one new key; its value is a string, empty only
+  when the mode never reached an index. The lexical index reads
+  `bm25@<index identity>`, the semantic index
+  `<embedding space>@<index identity>`, a hybrid row names both halves,
+  and canonical search reads `canonical@<terminology release>`. An index
+  identity is the index directory relative to the cache root, so it
+  changes with the terminology release. `SearchService.served_index_version`
+  answers the same value for a mode without running a search.
+- **Per-vocabulary index coverage.** `SearchService.index_coverage`
+  reports, for the lexical or the semantic index, how many rows each
+  vocabulary has and — for LOINC — how many codes are numeric, `LA`,
+  `LP` or other, so `not indexed` can be told apart from
+  `no such concept`. `index_coverage("semantic")` is computed once per
+  service; `SemanticSearchEngine.coverage(code_classifier=)` and
+  `loaded_categories` are new.
+- **ICD-10 (WHO) and ICD-9-CM are walkable**, and `$subsumes` is
+  advertised for them, on a database that has run `data prepare-derived`
+  since this release.
+- **`terminology_snapshot.umls_release`** reports the UMLS release of the
+  database (`2026AB`); it is reported, never compared.
+- **Public validators.** `services.hierarchy.validate_walk_max_depth`
+  and `validate_walk_limit`, `services.patient_friendly.
+  validate_patient_friendly_depth`, and `outputs.flatten_optimize_rule_row`
+  are public.
 
 ### Changed
 
+- **`expansion.parameter` replaces `expansion.params` (breaking).** A
+  ValueSet `$expand` echoes its input parameters as the R4 element, a
+  typed list (`activeOnly` valueBoolean, `url` valueUri, `filter`
+  valueString, `offset` and `count` valueInteger, `date` valueDateTime).
+  A reader of the old `expansion.params` string reads the list.
+- **`PatientFriendlyEngine.get_patient_friendly_names` takes
+  `resolve_mode`** (a protocol change). `get_patient_friendly_names(...
+  resolve_mode=)` reaches the walk locally and over `connect_remote`; an
+  engine written to the older signature gets a `TypeError` through the
+  service.
+- **`hierarchy(limit=N)` is N rows in total** over a multi-source request
+  (it was N per source), on `get_code_relations` and on both the raw and
+  the prepared path. The context walk of `diagnosis_codes` /
+  `procedure_codes` is capped at 200 rows per list and its payload
+  carries `descendants_truncated` / `ancestors_truncated`.
+- **`resolve_codes(..., resolve_mode="active_only")`:** a same-source
+  obsolete code beside an NDC answers `not_found` (it was `replaced` or
+  `historical`); the active row carries `input_tty` / `resolved_tty`, and
+  so do REST `/resolve` rows and `connect_remote`.
+- **Optimize is active-only.** The is-a walk prunes retired concepts like
+  the hierarchy walk, and a source the prepared `walk_edges` table holds
+  no row for falls back to the raw relationship table. `relationship=""`
+  is refused; a bare string or a non-pair code input is a named
+  `TypeError`. MCP `optimize` takes its rule format in `rule_format`
+  (`output_format="compact"` / `"flat"` is an alias; two different rule
+  formats in one call are a `ValueError`), and its table joins covered and
+  excluded codes with `;`.
+- **Known limitation — `optimize` on ICD-10 / ICD-9-CM until
+  `data prepare-derived` is re-run.** A database prepared before this
+  release has no walk table for these two vocabularies, so every
+  `optimize` on them reads the raw relationship table: correct, but it
+  can take minutes per call (observed: 161 s for three ICD-10 codes, 592 s
+  for one chapter node), on every surface, and no surface bounds that cost.
+  The call logs one WARNING per source naming the rebuild; the warning and
+  the cost go away with `medterm4ds data prepare-derived --db <db>`.
+- **REST answers 503 at shutdown.** Once the lifespan has exited, every
+  handler answers `503 {"detail": "Service is shutting down."}` (it was a
+  500 from the shut worker). A call in flight is served to the end, the
+  calls still queued are answered, none is cancelled, and `/health`
+  reports `starting` after exit.
+- **REST request models are strict.** `HierarchyRequest.max_depth`,
+  `limit` and `include_retired`, `MappingRequest.max_depth` and
+  `max_results_per_code`, `ConceptMapRequest.batch_size`,
+  `SampleCodesRequest.per_source` and `SearchNamesRequest.limit` refuse `"true"`, `1.0` and `"5"` with 422.
+- **Search: source filter and page.** A source-filtered page is filled
+  before it is cut on lexical, hybrid and canonical search (hits of other
+  vocabularies no longer push the best match of the requested one out of
+  a `count=1` page); a semantic fetch starts at three times the count and
+  grows, bounded, until the filter has its rows; `sources` ×
+  `result_types` = ∅ answers `[]` without loading the semantic engine.
+  In every mode an explicitly empty `sources` (`[]`, `['']`), a bare
+  string or a non-string entry is refused, and a `result_types` that is
+  not a string or a sequence is a named `TypeError`. CLI `search
+  --sources` / `--result-types` split on commas and refuse a value with
+  no usable name.
+- **Extraction.** The lexical mode's default floor is `probable` (it was
+  the configured `certain`); semantic and hybrid keep `certain`; an
+  explicit `min_grade` wins in every mode, and
+  `MEDTERM4DS_EXTRACTION_MIN_GRADE` is read on the batch path too. A NER
+  label is read stripped and a comma-separated string is split. `$extract`
+  with `text` as `valueInteger` answers 400; `format=annotated` refuses
+  CSV / JSONL output.
+- **Input validation on the Python API.** `validate_source_sab` /
+  `validate_code_nonempty` and every service that calls them (lookup,
+  mapping, resolution, patient-friendly, optimize, discovery, name search)
+  refuse a lone UTF-16 surrogate with a named `ValueError`. `CodeRef.
+  from_pair` raises a named `TypeError` for anything but a 2-item
+  sequence; `terms.lookup(None)` raises `TypeError`; a call on a closed
+  `Terminology` raises `RuntimeError`. `drugs_for_indication` validates
+  `relationship_types`, `limit ≥ 1` and `max_depth` 0..8 by name;
+  `descendant_depth` is 1..3; `discover` with a code refuses a source the
+  database does not carry; `iter_concept_map(target_source=...)` refuses a
+  registered code-system name and `terminology_search` / `cross_reference`
+  refuse a `sources` / `to_sources` that is not a sequence (a generator or
+  a set no longer serves). In a batch, one invalid element is a not-found
+  row and one WARNING; a single invalid ref still raises.
+- **FHIR.** `$lookup` merges the patient-friendly artifact files of one
+  source (a code in two files logs a WARNING), skips a non-regular file,
+  emits no property for a whitespace-only value, never emits
+  `canonical-code` without `canonical-system`, and answers for the ATC
+  OID and for `http://www.nlm.nih.gov/research/rxnorm` (the advertised
+  RxNorm URI is unchanged). `$translate` to a target the database lacks
+  answers 400 (it was 500); POST `$translate` refuses unknown query
+  parameters. ValueSet `$validate-code` refuses a malformed `date` with
+  400 and accepts `version` / `systemVersion` as no-ops in a batch like
+  on the route. `$closure` without a `name` answers 400 on both paths. A
+  batch entry whose url does not parse is one 400 entry; an empty batch
+  response has no `entry`; a batch `$expand` entry accepts a Parameters
+  `valueSet` body. Request bodies carrying a lone surrogate as raw CESU-8
+  bytes answer 400.
+- **CLI.** `bulk map` / `conceptmap mapping` refuse a target source the
+  database lacks with one `Error:` line before any output file;
+  `--source` / `--code` with a non-UTF-8 argv byte is a clean `Error:`
+  line. `data prepare-derived` stamps `terminology_release` in the
+  manifest.
 - **The DuckDB range admits 2.0.1: `duckdb>=0.9.0,<2.0.2`** (was
   `<2.0.1`). The earlier cap mirrored fhir4ds, whose DuckDB extension needs
   an exact version; medterm4ds loads no DuckDB extension, so it follows
@@ -18,6 +157,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   full suite on 1.5.6 and 2.0.1 (it ran on 1.5.5, 1.5.6 and 2.0.0), so an
   install of medterm4ds and fhir4ds resolves one DuckDB. 1.5.5 and 2.0.0
   are no longer tested. The floor is unchanged.
+- **`torch` is capped below 2.14** (`torch>=2.0.0,<2.14` in the `search`,
+  `all` and `dev` extras). torch 2.14 removes `torch.jit.script`, which
+  the GLiNER model load path uses. The cap goes once GLiNER supports
+  torch 2.14; the development lock is unaffected.
+- **A semantic search with a source filter fetches what the filter
+  needs.** It fetched a fixed three times the requested count and applied
+  the filter afterwards, so hits from other vocabularies could push the
+  best match of the requested vocabulary out of the page (`count=1`
+  returned nothing where `count=5` found it). The fetch now starts at
+  three times the count and grows, bounded, until the filter has its rows.
+  Internal callers that ask for several times a page keep that over-fetch.
+
+### Fixed
+
+- **Enrichment contract.** `declared_source_version` is recorded, never
+  compared: the finding codes `declared_version_differs` and
+  `mapping_targets_truncated` no longer exist. `EnrichmentResult.from_dict`
+  round-trips an `invalid_code` result. `terminology_snapshot` compares
+  `terminology_release`; **a database prepared before this release answers
+  `unverified` until `data prepare-derived` is re-run**, and a
+  `manifest_mismatch` finding appears after a terminology release flip
+  until the rebuild.
+- **Hierarchy.** An edge counts when both codes are active (UMLS hangs
+  part of the ICD-10 hierarchy on a suppressed atom of an active code, so
+  true pairs answered `not-subsumed`); the walk keeps one row per concept
+  and depth and stops at the true depth of the hierarchy, cycles
+  included (one code's ancestors at depth 40 reached 23 GB and now answer
+  in under a second, whatever `max_depth` asks); `get_ancestors_bfs` rows
+  carry the BFS layer as `depth`. CDC CPT↔CVX mappings carry the engine's
+  preferred terms; `get_code_ttys` lists the lookup's atom first;
+  `resolve_df([])` carries the 19 record columns.
+- **Patient-friendly names over `connect_remote` keep the caller's
+  `resolve_mode`** (the server ran its own copy in `active_only`), and a
+  remote miss row reads `name=""`.
 
 ## [0.0.17] - 2026-12-14
 

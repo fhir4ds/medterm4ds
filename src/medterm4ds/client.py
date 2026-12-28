@@ -11,7 +11,7 @@ from typing import Any
 
 from medterm4ds.core.config import MemoryProfile, local_duckdb_config
 from medterm4ds.core.env import env_bool, env_int, env_str
-from medterm4ds.core.models import CodeRef, CodeRelation
+from medterm4ds.core.models import CodeRef, CodeRelation, CodeResolution
 from medterm4ds.engines.api import RemoteApiEngine
 from medterm4ds.engines.api.engine import DEFAULT_REMOTE_TIMEOUT
 from medterm4ds.engines.base import TerminologyEngine
@@ -74,6 +74,16 @@ def _one_call_at_a_time(func):
 
     @functools.wraps(func)
     def call(self, *args, **kwargs):
+        # EV5668-3 (LOW): after close() the call reached DuckDB and raised
+        # its own ConnectionException. Name the state instead (QC-468 family).
+        # CR6-004: close() is exempt by its own name (functools.wraps keeps
+        # it through a second decorator), not by the ``__wrapped__`` object,
+        # and answers a second call at once itself; a decorator that does
+        # not set ``__wrapped__`` cannot make close() raise "closed".
+        if getattr(self, "_closed", False) and func.__name__ != "close":
+            raise RuntimeError(
+                "This Terminology is closed; open a new one with mt.connect()."
+            )
         lock = self._call_lock
         if lock is _LOCK_UNSET:
             lock = _make_call_lock(self)
@@ -123,6 +133,7 @@ class Terminology:
 
     # Not set until the first call on an instance built without ``__init__``.
     _call_lock: Any = _LOCK_UNSET
+    _closed: bool = False
 
     def __init__(self, engine: TerminologyEngine, *, connection: Any | None = None):
         self.engine = engine
@@ -135,9 +146,14 @@ class Terminology:
     @_one_call_at_a_time
     def close(self) -> None:
         """Close the underlying connection when this client owns one."""
+        if self._closed:
+            # CR6-004: closing twice is harmless; the wrapper reads the same
+            # flag, so this runs before its refusal.
+            return
         if self._connection is not None:
             self._connection.close()
             self._connection = None
+        self._closed = True
 
     def __enter__(self) -> Terminology:
         return self
@@ -1127,7 +1143,9 @@ def _code_refs_from_args(
             f"{type(code).__name__} ({code!r}){hint}"
         )
 
-    if isinstance(source_or_codes, str):
+    if isinstance(source_or_codes, str) or source_or_codes is None:
+        # EV5666-3 (LOW): ``lookup(None)`` reached the iteration below and
+        # failed with "'NoneType' object is not iterable".
         raise TypeError("Pass both source and code, or pass CodeRef/list inputs.")
 
     if _is_single_code_input(source_or_codes):
@@ -1396,26 +1414,24 @@ def _empty_name_search_frame(backend: str):
     raise ValueError("backend must be 'pandas' or 'polars'")
 
 
-# Canonical 18-column CodeResolution schema for empty-result DataFrames.
-# Mirrors CodeResolution.to_dict() key order. Found by QC-100 (EDGE_CASE
-# MEDIUM): pre-fix, resolve_df([]) produced a 0x0 frame because there were no
-# records to infer schema from, causing downstream df['status'] to KeyError.
-# Sibling of EC-01 FIX-007 / EC-02 FIX-006 / EC-03 FIX-002 / EC-04 FIX-002.
-_RESOLUTION_COLUMNS: tuple[str, ...] = (
-    "source", "code",
-    "resolved_source", "resolved_code",
-    "status", "match_type",
-    "input_display", "resolved_display",
-    "input_cui", "resolved_cui",
-    "input_aui", "resolved_aui",
-    "input_suppress", "resolved_suppress",
-    "replacement_relationship", "normalized_code",
-    "candidates", "matched_via",
+# Column schema for empty resolution DataFrames (QC-100, EDGE_CASE MEDIUM:
+# resolve_df([]) produced a 0x0 frame and downstream df['status'] raised
+# KeyError). The schema is the record's: the keys CodeResolution.to_dict()
+# writes, read from one instance, so a field the record gains (EV5647-2's
+# candidates_truncated was missed by a hand-kept list, EV5680-1) reaches the
+# empty frame with it. Sibling of the empty-frame helpers above.
+_RESOLUTION_COLUMNS: tuple[str, ...] = tuple(
+    CodeResolution(
+        input=CodeRef(source="SOURCE", code="CODE"),
+        resolved=None,
+        status="status",
+        match_type="match_type",
+    ).to_dict()
 )
 
 
 def _empty_resolution_frame(backend: str):
-    """Return an empty DataFrame with the canonical 18-column CodeResolution schema."""
+    """Return an empty DataFrame with the CodeResolution record's columns."""
     if backend == "pandas":
         try:
             import pandas as pd

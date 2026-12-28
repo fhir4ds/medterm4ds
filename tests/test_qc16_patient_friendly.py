@@ -36,7 +36,7 @@ class _MissEngine:
     def get_code_infos(self, codes, engine=None, resolve_mode="active_only"):  # noqa: ANN001, ANN201, ARG002
         return [None] * len(codes)
 
-    def get_patient_friendly_names(self, codes, max_depth=5):  # noqa: ANN001, ANN201, ARG002
+    def get_patient_friendly_names(self, codes, max_depth=5, resolve_mode="active_only"):  # noqa: ANN001, ANN201, ARG002
         return []
 
 

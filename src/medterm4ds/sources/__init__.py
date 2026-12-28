@@ -46,6 +46,12 @@ SOURCE_STRATEGIES: dict[str, SourceStrategy] = {
     "SNOMEDCT_US": SnomedStrategy(),
     "ICD10CM": IcdStrategy("ICD10CM"),
     "ICD10PCS": IcdStrategy("ICD10PCS"),
+    # EV5672-1 (HIGH): ICD-10 (WHO) and ICD-9-CM carry the same PAR/CHD
+    # hierarchy as ICD-10-CM (blank RELA). Unregistered, they took the
+    # generic strategy (RELA = 'isa'), so no path could see their 12,297 and
+    # 22,402 edges while TerminologyCapabilities promised subsumption.
+    "ICD10": IcdStrategy("ICD10"),
+    "ICD9CM": IcdStrategy("ICD9CM"),
     "HCPCS": HcpcsStrategy(),
     "CPT": CptStrategy(),
     "LNC": LoincStrategy(),

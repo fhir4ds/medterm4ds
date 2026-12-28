@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from medterm4ds.core.normalize import reject_lone_surrogate
 from medterm4ds.core.sql import sql_literal
 from medterm4ds.services.discovery import (
     MAX_DISCOVERY_LIMIT,
@@ -916,8 +917,10 @@ def search_athena_concepts(
     (design §2): domain_id, vocabulary_id, invalid_reason."""
     # EV5658-4 (QC-122/217/218 drift): the discovery validators, as on
     # search_names. None used to be searched as the text "None" and an
-    # unbounded limit materialized the whole table.
+    # unbounded limit materialized the whole table. EV5691-1: the lone
+    # surrogate check search_names gained (EV5690-1) belongs here too.
     query = _require_str("query", query)
+    reject_lone_surrogate("query", query)
     if not query.strip():
         raise ValueError("query must be a non-empty string")
     if len(query.strip()) < MIN_SEARCH_QUERY_CHARS:

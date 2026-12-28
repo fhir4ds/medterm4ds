@@ -10,7 +10,8 @@ Design invariants verified here (FEATURE_TERMINOLOGY_ENRICHMENT.md §7):
 1. release + contract_version on every result
 2. ambiguous is never automatic
 3. source codings preserved (input echoed per occurrence)
-4. version mismatch is a finding, not an error/substitution
+4. a declared version is recorded, never substituted and never compared
+   across id kinds (no finding)
 5. repeat runs idempotent
 6. automatic enrichment carries provenance
 7. the service performs no SQL of its own (AST source audit)
@@ -95,6 +96,31 @@ class TestContractModels:
         restored = EnrichmentResult.from_dict(res.to_dict())
         assert restored == res
         assert restored.contract_version == ENRICHMENT_CONTRACT_VERSION
+
+    def test_invalid_result_round_trips(self, engine: LocalDuckDBEngine) -> None:
+        # CR5-003: a malformed coding yields input=None ("input": null on
+        # the wire). The loader dereferenced it unconditionally, so a
+        # consumer could not round-trip any batch holding one.
+        (res,) = enrich_codes([{"system": "ICD10CM", "code": " "}], engine)
+        assert res.input is None and res.outcome == "invalid_code"
+        wire = res.to_dict()
+        assert wire["input"] is None
+        assert EnrichmentResult.from_dict(wire) == res
+
+    def test_every_finding_code_is_one_the_service_can_emit(self) -> None:
+        # CR5-012: FINDING_TARGETS_TRUNCATED was defined and never
+        # produced (the automatic cap downgrades to `candidate`), so a
+        # consumer waiting on it would wait forever. The contract exports
+        # exactly the codes the service raises.
+        from medterm4ds.core import enrichment_contract as contract
+
+        exported = {
+            name: value for name, value in vars(contract).items()
+            if name.startswith("FINDING_")
+        }
+        assert sorted(exported.values()) == [
+            "code_replaced", "no_mapping_targets", "release_label_mismatch",
+        ]
 
     def test_schema_declares_every_outcome_and_required_fields(self) -> None:
         schema = enrichment_contract_json_schema()
@@ -279,18 +305,24 @@ class TestInvariants:
         assert a.targets == b.targets
         assert a.outcome == b.outcome == "auto_enriched"
 
-    def test_invariant_4_version_mismatch_is_finding_not_substitution(
+    def test_invariant_4_declared_version_is_recorded_not_compared(
         self, engine: LocalDuckDBEngine
     ) -> None:
-        (res,) = enrich_codes(
-            [EnrichmentInput(system="ICD10CM", code="E11.9",
-                             declared_source_version="2024-ICD-10-CM")],
-            engine,
-        )
-        assert "declared_version_differs" in res.findings
-        # the answer is still served against the live release, unchanged
-        assert res.terminology_release == RELEASE
-        assert res.outcome == "auto_enriched"
+        # CR5-004: the declaration is a CODE-SYSTEM version; the release
+        # stamp is a terminology release. The service compared the two,
+        # so every real declaration raised `declared_version_differs` — a
+        # finding that could never be absent. The declaration rides on
+        # the result; the answer is served against the live release.
+        for declared in ("2024-ICD-10-CM", "2025", RELEASE):
+            (res,) = enrich_codes(
+                [EnrichmentInput(system="ICD10CM", code="E11.9",
+                                 declared_source_version=declared)],
+                engine,
+            )
+            assert res.findings == ()
+            assert res.input.declared_source_version == declared
+            assert res.terminology_release == RELEASE
+            assert res.outcome == "auto_enriched"
 
     def test_invariant_5_repeat_run_idempotent(self, engine: LocalDuckDBEngine) -> None:
         inputs = [
@@ -315,6 +347,52 @@ class TestInvariants:
                 }, f"raw SQL access: {ast.dump(node)}"
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 assert node.func.id != "duckdb_connect"
+
+
+class TestPublicApi:
+    """CR5-007: the contract and the service are reachable from the package."""
+
+    NAMES = (
+        "enrich_codes", "EnrichmentPolicy", "EnrichmentInput", "EnrichmentResult",
+        "EnrichmentTarget", "CatalogueEntry", "DEFAULT_CATALOGUE",
+        "ENRICHMENT_CONTRACT_VERSION", "enrichment_contract_json_schema",
+    )
+
+    def test_exported_from_services_and_top_level(self) -> None:
+        import medterm4ds
+        from medterm4ds import services
+
+        for name in self.NAMES:
+            assert name in services.__all__, name
+            assert getattr(services, name) is not None
+            assert name in medterm4ds.__all__, name
+            assert getattr(medterm4ds, name) is getattr(services, name)
+        assert len(medterm4ds.__all__) == len(set(medterm4ds.__all__))
+        assert len(services.__all__) == len(set(services.__all__))
+
+    def test_readme_example_runs_on_the_public_path(
+        self, engine: LocalDuckDBEngine
+    ) -> None:
+        import medterm4ds as mt
+
+        results = mt.enrich_codes(
+            [
+                {"system": "NDC", "code": "00093726710"},
+                {"system": "http://hl7.org/fhir/sid/icd-10-cm", "code": "E11.9"},
+                {"system": "ICD10CM", "code": " "},           # malformed
+            ],
+            engine,
+        )
+        assert [r.outcome for r in results] == [
+            "auto_enriched", "auto_enriched", "invalid_code",
+        ]
+        assert [(t.source, t.code) for t in results[0].targets] == [("RXNORM", "6809")]
+        assert [(t.source, t.code) for t in results[1].targets] == [
+            ("SNOMEDCT_US", "44054006"),
+        ]
+        assert results[2].invalid_reason
+        wire = [r.to_dict() for r in results]
+        assert [mt.EnrichmentResult.from_dict(d) for d in wire] == results
 
 
 class TestPolicy:
@@ -404,8 +482,7 @@ class TestReviewMT35R01:
         for r in (a, b):
             assert r.outcome == single.outcome == "auto_enriched"
             assert r.targets == single.targets and len(r.targets) == 1
-            # per-occurrence version finding, both differ from the release
-            assert "declared_version_differs" in r.findings
+            assert r.findings == single.findings == ()
         assert a.input.declared_source_version == "2024"
         assert b.input.declared_source_version == "2025"
 
@@ -476,56 +553,124 @@ class TestReviewMT35R02:
 
 
 class TestReviewMT35R03:
-    """Release stamp provenance: verified against the engine manifest."""
+    """Release stamp provenance: verified against the engine manifest.
+
+    The seam is ``prepared.read_release_manifest`` (one manifest row).
+    ``test_prepared_schema.py`` covers that the stamp is written.
+    """
+
+    READER = "medterm4ds.engines.duckdb.prepared.read_release_manifest"
+
+    def _patch_manifest(
+        self, monkeypatch: pytest.MonkeyPatch, value: dict, calls: list | None = None
+    ) -> None:
+        def fake_read(con):
+            if calls is not None:
+                calls.append(1)
+            return dict(value)
+
+        monkeypatch.setattr(self.READER, fake_read)
 
     def test_slim_db_stamp_is_unverified(self, engine) -> None:
+        # No mt4ds schema at all: the real reader answers None, and
+        # nothing heavier than one manifest lookup runs.
         (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert res.release_verification == "unverified"
+        assert engine._enrichment_release_manifest == {
+            "terminology_release": None, "umls_release": None,
+        }
+
+    def test_umls_release_alone_is_reported_never_compared(
+        self, engine, monkeypatch
+    ) -> None:
+        # CR5-006: 2026AB is a UMLS release, not a terminology release.
+        # Comparing it with the label answered manifest_mismatch (plus the
+        # release_label_mismatch finding) on every production row.
+        self._patch_manifest(
+            monkeypatch, {"terminology_release": None, "umls_release": "2026AB"}
+        )
+        (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert res.release_verification == "unverified"
+        assert res.findings == ()
 
     def test_manifest_match_and_mismatch(self, engine, monkeypatch) -> None:
-        prepared = "medterm4ds.engines.duckdb.prepared"
-
-        def fake_verify(con, _release=RELEASE):
-            return {"umls_release": _release}
-
-        monkeypatch.setattr(f"{prepared}.verify_mt4ds_schema", fake_verify)
+        self._patch_manifest(
+            monkeypatch,
+            {"terminology_release": RELEASE, "umls_release": "2026AB"},
+        )
         (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert res.release_verification == "manifest_verified"
         assert "release_label_mismatch" not in res.findings
 
         # clear the per-engine manifest memo to observe a new manifest
-        if hasattr(engine, "_enrichment_manifest_release"):
-            del engine._enrichment_manifest_release
-        monkeypatch.setattr(
-            f"{prepared}.verify_mt4ds_schema",
-            lambda con: {"umls_release": "other-release"},
+        del engine._enrichment_release_manifest
+        self._patch_manifest(
+            monkeypatch,
+            {"terminology_release": "2026.11.14.2", "umls_release": "2026AB"},
         )
         (res2,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert res2.release_verification == "manifest_mismatch"
         assert "release_label_mismatch" in res2.findings
 
-    def test_manifest_probe_failure_is_unverified(self, engine, monkeypatch) -> None:
-        prepared = "medterm4ds.engines.duckdb.prepared"
+    def test_probe_failure_is_unverified_and_not_memoized(
+        self, engine, monkeypatch, caplog
+    ) -> None:
+        # CR5-005: a transient duckdb.Error is logged, answers unverified
+        # for THAT call, and is retried on the next one — it used to be
+        # memoized for the engine's life.
+        import logging as _logging
 
-        def boom(con):
-            raise RuntimeError("probe failure")
+        calls: list = []
 
-        monkeypatch.setattr(f"{prepared}.verify_mt4ds_schema", boom)
+        def flaky(con):
+            calls.append(1)
+            if len(calls) == 1:
+                raise duckdb.ConnectionException("probe failure")
+            return {"terminology_release": RELEASE, "umls_release": None}
+
+        monkeypatch.setattr(self.READER, flaky)
+        with caplog.at_level(_logging.WARNING):
+            (first,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+            (second,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert first.release_verification == "unverified"
+        assert first.outcome == "auto_enriched"  # identity probe never blocks
+        assert second.release_verification == "manifest_verified"
+        assert len(calls) == 2
+        assert "manifest identity probe failed" in caplog.text
+
+    def test_probe_programming_error_propagates(self, engine, monkeypatch) -> None:
+        # CR5-005: only duckdb.Error is an operational probe failure; a
+        # bug in the reader must not be swallowed as "unverified".
+        def bug(con):
+            raise TypeError("programming bug")
+
+        monkeypatch.setattr(self.READER, bug)
+        with pytest.raises(TypeError, match="programming bug"):
+            enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
+        assert not hasattr(engine, "_enrichment_release_manifest")
+
+    def test_probe_does_not_run_the_schema_verification(
+        self, engine, monkeypatch
+    ) -> None:
+        # CR5-005: verify_mt4ds_schema COUNT(*)s every source table; the
+        # first enrich_codes call must not pay for it.
+        def heavy(con):
+            raise AssertionError("schema verification ran for a release stamp")
+
+        monkeypatch.setattr(
+            "medterm4ds.engines.duckdb.prepared.verify_mt4ds_schema", heavy
+        )
         (res,) = enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert res.release_verification == "unverified"
-        assert res.outcome == "auto_enriched"  # identity probe never blocks
 
     def test_manifest_probe_memoized_per_engine(self, engine, monkeypatch) -> None:
         # RR-1: the manifest identity is probed once per engine, not per
         # enrich_codes call (label stays live, manifest does not).
-        prepared = "medterm4ds.engines.duckdb.prepared"
-        calls = []
-
-        def counting_verify(con):
-            calls.append(1)
-            return {"umls_release": RELEASE}
-
-        monkeypatch.setattr(f"{prepared}.verify_mt4ds_schema", counting_verify)
+        calls: list = []
+        self._patch_manifest(
+            monkeypatch, {"terminology_release": RELEASE, "umls_release": None},
+            calls,
+        )
         for _ in range(3):
             enrich_codes([{"system": "ICD10CM", "code": "E11.9"}], engine)
         assert len(calls) == 1
@@ -552,11 +697,7 @@ class TestReviewMT35R03:
         self, engine, monkeypatch
     ) -> None:
         # RR-3: invalid_code results carry the snapshot mismatch finding too.
-        prepared = "medterm4ds.engines.duckdb.prepared"
-        monkeypatch.setattr(
-            f"{prepared}.verify_mt4ds_schema",
-            lambda con: {"umls_release": "other-release"},
-        )
+        self._patch_manifest(monkeypatch, {"terminology_release": "other-release"})
         (res,) = enrich_codes(
             [{"system": "ICD10CM", "code": " "}], engine
         )

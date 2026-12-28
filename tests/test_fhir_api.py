@@ -578,7 +578,7 @@ class TestFhirEndpoints:
 
     def test_expand_batch_params_echo_parity_ev06qa03(self, fhir_app):
         """EV06-QA-03 (MEDIUM): batch $expand must emit the same
-        ``expansion.params`` echo as the direct route (single-vs-batch
+        ``expansion.parameter`` echo as the direct route (single-vs-batch
         parity; R4 §4.9.2 — the response self-describes which params
         took effect). Pre-fix the batch dispatcher called ``_do_expand``
         directly, skipping ``_expand_with_params_echo``."""
@@ -604,13 +604,14 @@ class TestFhirEndpoints:
             assert batch.status_code == 200
             entry = batch.json()["entry"][0]
             assert entry["response"]["status"] == "200", entry
-            direct_params = direct.json()["expansion"].get("params")
-            batch_params = entry["resource"]["expansion"].get("params")
+            # EV5695-1: the echo is expansion.parameter (R4), name / value[x]
+            direct_params = direct.json()["expansion"]["parameter"]
+            batch_params = entry["resource"]["expansion"]["parameter"]
             assert batch_params == direct_params, (
                 f"batch params echo {batch_params!r} != direct "
                 f"{direct_params!r}"
             )
-            assert batch_params and "url=" in batch_params
+            assert batch_params and {"name": "url", "valueUri": url} in batch_params
 
     def test_expand_context_direction_and_kebab_params_ev06qa04(self, fhir_app):
         """EV06-QA-04 (LOW): the R4-declared ``contextDirection`` param

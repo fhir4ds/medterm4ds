@@ -8,7 +8,7 @@ from collections.abc import Sequence
 import duckdb
 
 from medterm4ds.core.models import CodeRef, OptimizeResult
-from medterm4ds.core.normalize import validate_source_sab
+from medterm4ds.core.normalize import validate_code_nonempty, validate_source_sab
 from medterm4ds.engines.duckdb._engine_base import *  # noqa: F401,F403
 
 # QC-208/QC-214 (HIGH): production hierarchies reach depth 18 (SNOMED,
@@ -48,6 +48,14 @@ class _OptimizeOps:
                 "relationship must be a string or None, got "
                 f"{type(relationship).__name__} ({relationship!r})"
             )
+        # EV5687-2 (LOW): an explicitly empty value never adopts the default
+        # (QC-378/387/389/395); `relationship=""` answered `isa` on every
+        # surface. None keeps the default.
+        if relationship is not None and not relationship.strip():
+            raise ValueError(
+                "relationship must be a non-empty UMLS relationship or None "
+                f"(the default), got {relationship!r}"
+            )
         # EV5654-3 (MEDIUM): an empty code list returned a success payload
         # with source='' on the facade and REST while MCP raised. An empty
         # valueset is not an invocation, on any surface.
@@ -65,9 +73,11 @@ class _OptimizeOps:
         # also names a URI/OID-form source, which used to fall through to
         # the generic "has no codes" message here (MCP had the diagnostic).
         validate_source_sab(source)
+        # EV5667-1 (MEDIUM): this was an inline copy of the canonical
+        # check's wording; it did not grow with the validator (EV5666-2), so
+        # a lone surrogate reached the first bound parameter.
         for ref in refs:
-            if not ref.code.strip():
-                raise ValueError(f"code must be a non-empty string, got {ref.code!r}")
+            validate_code_nonempty(ref.code)
         rel = relationship or _DEFAULT_OPTIMIZE_REL.get(source, "isa")
         if str(rel).lower() == "prefix":
             raise ValueError("prefix optimize is not supported; use UMLS hierarchy relationships")

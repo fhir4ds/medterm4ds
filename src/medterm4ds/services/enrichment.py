@@ -22,10 +22,13 @@ DEFAULT_CATALOGUE via config, not via code changes.
 Batch identity (MT35-R01): the *clinical* answer is computed once per
 unique :class:`CodeRef` (system + code) — repeated occurrences and
 different declared versions share it. Per-occurrence identity (declared
-version, service date, context) is bound onto the shared answer, and the
-declared-version finding is evaluated per occurrence. Mapping targets
-are deduplicated by target identity + relationship before the automatic
-cap is applied.
+version, service date, context) is bound onto the shared answer. A
+declared version is recorded, never compared: it names a version of one
+code system while the only version the served snapshot can name is the
+terminology release, so comparing the two could only ever differ
+(see :mod:`medterm4ds.core.enrichment_contract`). Mapping targets are
+deduplicated by target identity + relationship before the automatic cap
+is applied.
 """
 
 from __future__ import annotations
@@ -42,7 +45,6 @@ from medterm4ds.core.enrichment_contract import (
     FINDING_CODE_REPLACED,
     FINDING_NO_TARGETS,
     FINDING_RELEASE_LABEL_MISMATCH,
-    FINDING_VERSION_MISMATCH,
     OUTCOME_AMBIGUOUS,
     OUTCOME_AUTO_ENRICHED,
     OUTCOME_CANDIDATE,
@@ -373,7 +375,7 @@ def enrich_codes(
     * the clinical answer is computed once per unique
       ``(system, code)``; repeated occurrences and differently-versioned
       declarations of the same coding share it, each occurrence carrying
-      its own input, context and declared-version finding;
+      its own input (the declared version included) and context;
     * mapping targets are deduplicated by target identity before the
       automatic cap, so repetition never fabricates ambiguity.
 
@@ -433,8 +435,7 @@ def enrich_codes(
     unique_refs = list(dict.fromkeys(ref for _, ref in pending))
     answers = _clinical_answers(unique_refs, engine, pol)
 
-    # Bind the shared clinical answer onto each occurrence, evaluating
-    # the per-occurrence declared-version finding (MT35-R01).
+    # Bind the shared clinical answer onto each occurrence (MT35-R01).
     out: list[EnrichmentResult] = []
     pending_iter = iter(pending)
     for slot in results:
@@ -445,12 +446,6 @@ def enrich_codes(
             continue
         inp, ref = occurrence
         base = answers[ref]
-        findings = tuple(f for f in base.findings if f != FINDING_VERSION_MISMATCH)
-        if (
-            inp.declared_source_version is not None
-            and inp.declared_source_version != release
-        ):
-            findings = (FINDING_VERSION_MISMATCH,) + findings
         out.append(
             EnrichmentResult(
                 input=inp,
@@ -459,7 +454,7 @@ def enrich_codes(
                 canonical_display=base.canonical_display,
                 targets=base.targets,
                 terminology_release=release,
-                findings=findings + snapshot_findings,
+                findings=base.findings + snapshot_findings,
                 policy_digest=digest,
                 release_verification=snapshot["verification"],
             )

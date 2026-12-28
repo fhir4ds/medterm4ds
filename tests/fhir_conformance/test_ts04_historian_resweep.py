@@ -1306,7 +1306,8 @@ def test_h103_empty_bundle_returns_empty_batch_response(fhir_client):
     body = r.json()
     assert body["resourceType"] == "Bundle"
     assert body["type"] == "batch-response"
-    assert body["entry"] == []
+    # EV5693-2: an empty response Bundle omits entry (R4 json: no empty arrays)
+    assert "entry" not in body
 
 
 def test_h104_bundle_transaction_accepted_as_batch(fhir_client):

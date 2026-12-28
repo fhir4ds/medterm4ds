@@ -58,7 +58,7 @@ class StaticEngine:
             for code in codes
         ]
 
-    def get_patient_friendly_names(self, codes, max_depth=5):
+    def get_patient_friendly_names(self, codes, max_depth=5, resolve_mode="active_only"):
         self.friendly_batches.append(list(codes))
         return [
             FriendlyNameResult(

@@ -121,6 +121,13 @@ from .core.config import (
     local_duckdb_config,
     local_lite_config,
 )
+from .core.enrichment_contract import (
+    ENRICHMENT_CONTRACT_VERSION,
+    EnrichmentInput,
+    EnrichmentResult,
+    EnrichmentTarget,
+    enrichment_contract_json_schema,
+)
 
 # ============================================================================
 # Types — what most call sites need
@@ -204,6 +211,12 @@ from .services.data_setup import (
     verify_umls_duckdb,
 )
 from .services.discovery import get_code_ttys, get_source_stats, sample_source_codes, search_names
+from .services.enrichment import (
+    DEFAULT_CATALOGUE,
+    CatalogueEntry,
+    EnrichmentPolicy,
+    enrich_codes,
+)
 from .services.hierarchy import (
     get_ancestors,
     get_children,
@@ -221,6 +234,13 @@ from .services.resolution import resolve_codes
 
 __all__ = [
     "__version__",
+    "DEFAULT_CATALOGUE",
+    "ENRICHMENT_CONTRACT_VERSION",
+    "CatalogueEntry",
+    "EnrichmentInput",
+    "EnrichmentPolicy",
+    "EnrichmentResult",
+    "EnrichmentTarget",
     # Primary API
     "Terminology",
     "connect",
@@ -230,6 +250,8 @@ __all__ = [
     "find_terms",
     "resolve_spans",
     "create_fhir_app",
+    "enrich_codes",
+    "enrichment_contract_json_schema",
     "cache_clear",
     "cache_info",
     "cache_versions",
